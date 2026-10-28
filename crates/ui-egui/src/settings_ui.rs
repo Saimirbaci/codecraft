@@ -778,7 +778,10 @@ fn run_configs_window(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
             ui.horizontal(|ui| {
                 ui.menu_button("+ Add", |ui| {
                     for kind in RunKind::ALL {
-                        if ui.button(kind.label()).on_hover_text(format!("New {} configuration", kind.label())).clicked() {
+                        if run_kind_row(ui, &theme, kind, kind.label(), false)
+                            .on_hover_text(format!("New {} configuration", kind.label()))
+                            .clicked()
+                        {
                             cmds.push((
                                 "runConfig.create",
                                 json!({ "name": kind.label(), "kind": run_kind_id(kind), "command": kind.default_command() }),
@@ -810,11 +813,7 @@ fn run_configs_window(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
                 }
                 for (i, c) in dialog.draft.iter().enumerate() {
                     let sel = dialog.selected == Some(Selection { derived: false, index: i });
-                    let icon = if c.kind == RunKind::Cargo { "◆" } else { "▶" };
-                    if ui
-                        .add(egui::Button::selectable(sel, format!("{icon} {}", c.name)).frame_when_inactive(false))
-                        .clicked()
-                    {
+                    if run_kind_row(ui, &theme, c.kind, &c.name, sel).clicked() {
                         cmds.push(("runConfig.select", json!({ "index": i })));
                     }
                 }
@@ -919,6 +918,51 @@ fn run_target_row(ui: &mut egui::Ui, target: &mut codecraft_engine::run_targets:
     }
 }
 
+/// The short mark and theme colour of a configuration type's language badge.
+fn run_kind_badge(kind: RunKind, theme: &Theme) -> (&'static str, Color32) {
+    match kind {
+        RunKind::Cargo => ("Rs", theme.macro_),
+        RunKind::Command => (">_", theme.text_muted),
+        RunKind::Python => ("Py", theme.link),
+        RunKind::Cpp => ("C++", theme.type_),
+        RunKind::Zig => ("Zg", theme.warning),
+        RunKind::Npm => ("JS", theme.number),
+        RunKind::Django => ("Dj", theme.success),
+        RunKind::FastApi => ("Fa", theme.function),
+        RunKind::Flask => ("Fl", theme.string),
+        RunKind::Dockerfile => ("Dk", theme.accent),
+        RunKind::DockerCompose => ("Dc", theme.keyword),
+    }
+}
+
+/// A full-width row: the type's language badge, then `text`. Used by the + Add menu, the
+/// configuration list and the Type chooser so a type looks the same everywhere.
+fn run_kind_row(ui: &mut egui::Ui, theme: &Theme, kind: RunKind, text: &str, selected: bool) -> egui::Response {
+    let (mark, color) = run_kind_badge(kind, theme);
+    let row_h = 22.0;
+    let width = ui.available_width().max(140.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, 4.0, theme.list_selection);
+        } else if resp.hovered() {
+            painter.rect_filled(rect, 4.0, theme.hover);
+        }
+        let chip = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, rect.center().y - 8.0), vec2(26.0, 16.0));
+        painter.rect_filled(chip, 4.0, color.gamma_multiply(0.22));
+        painter.text(chip.center(), Align2::CENTER_CENTER, mark, FontId::proportional(10.0), color);
+        painter.text(
+            egui::pos2(chip.right() + 8.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(13.0),
+            theme.text,
+        );
+    }
+    resp
+}
+
 /// The id `runConfig.create/update` take for a kind.
 fn run_kind_id(kind: RunKind) -> &'static str {
     match kind {
@@ -944,7 +988,10 @@ fn run_form(ui: &mut egui::Ui, theme: &Theme, f: &mut RunForm, root: &std::path:
         ui.label("Type:");
         egui::ComboBox::from_id_salt("run-config-kind").selected_text(f.kind.label()).show_ui(ui, |ui| {
             for kind in RunKind::ALL {
-                ui.selectable_value(&mut f.kind, kind, kind.label());
+                if run_kind_row(ui, theme, kind, kind.label(), f.kind == kind).clicked() {
+                    f.kind = kind;
+                    ui.close();
+                }
             }
         });
         ui.end_row();
@@ -984,5 +1031,18 @@ fn run_form(ui: &mut egui::Ui, theme: &Theme, f: &mut RunForm, root: &std::path:
     ui.label(RichText::new(preview).monospace().color(theme.text_muted));
     if let Some(e) = error {
         ui.label(RichText::new(e).color(theme.error));
+    }
+}
+
+#[cfg(test)]
+mod run_kind_badge_tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_has_its_own_mark() {
+        let theme = Theme::dark();
+        let marks: std::collections::HashSet<_> = RunKind::ALL.iter().map(|k| run_kind_badge(*k, &theme).0).collect();
+        assert_eq!(marks.len(), RunKind::ALL.len());
+        assert!(marks.iter().all(|m| !m.is_empty() && m.chars().count() <= 3));
     }
 }
