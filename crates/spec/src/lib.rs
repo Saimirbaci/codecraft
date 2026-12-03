@@ -11,13 +11,16 @@
 //! ([`Baseline`], kept in `.codecraft/spec-state.json`, private to this checkout). Nothing here
 //! changes code or rewrites a spec file.
 
+mod bootstrap;
 mod code;
+mod config;
 mod coverage;
 mod edit;
 mod feature;
 mod hash;
 mod index;
 mod links;
+mod marker;
 mod markdown;
 mod model;
 mod prompt;
@@ -25,7 +28,10 @@ mod requirements;
 mod store;
 mod tasks;
 
+pub use bootstrap::{Inventory, InventoryItem, TestItem, inventory};
 pub use code::{Symbol, Syntax, attach_symbols};
+pub use config::{Autonomy, CONFIG_FILE, Mode, SpecConfig, Verification, parse_config, render_config};
+pub use marker::insert_marker;
 pub use coverage::{PublicItem, requires_spec, unspecified_items};
 pub use edit::{add_requirement, edit_requirement, set_task_state};
 pub use feature::{load_feature, load_features, parse_feature};
@@ -36,7 +42,7 @@ pub use index::{
 };
 pub use links::{is_feature_name, mentions_spec, scan_links};
 pub use model::{CodeLink, Diagnostic, EarsKind, Feature, Heading, LinkKind, Requirement, Severity, Task, TaskState};
-pub use prompt::{implement_prompt, reconcile_prompt};
+pub use prompt::{bootstrap_prompt, implement_prompt, reconcile_prompt};
 pub use requirements::{RequirementsDoc, ears_kind, parse_requirements};
 pub use store::{
     Baseline, SpecError, baseline_path, load_baseline, mark_synced, new_feature, next_requirement_number,

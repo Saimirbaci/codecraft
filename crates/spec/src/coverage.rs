@@ -74,6 +74,25 @@ impl Lang {
 
 /// The public items of the file `text` that none of `links` (its references) covers.
 pub fn unspecified_items(text: &str, path: &Path, links: &[CodeLink]) -> Vec<PublicItem> {
+    scan_public(text, path, links, usize::MAX, MAX_UNSPECIFIED)
+        .into_iter()
+        .filter_map(|(item, covered)| (!covered).then_some(item))
+        .collect()
+}
+
+/// Every public item of the file (whether or not the file opted in with `// spec: required`),
+/// each with whether one of `links` covers it. At most `max_items` are returned.
+pub(crate) fn public_items(text: &str, path: &Path, links: &[CodeLink], max_items: usize) -> Vec<(PublicItem, bool)> {
+    scan_public(text, path, links, max_items, usize::MAX)
+}
+
+fn scan_public(
+    text: &str,
+    path: &Path,
+    links: &[CodeLink],
+    max_total: usize,
+    max_uncovered: usize,
+) -> Vec<(PublicItem, bool)> {
     let lang = Lang::of(path);
     if lang == Lang::Other {
         return Vec::new();
@@ -91,6 +110,7 @@ pub fn unspecified_items(text: &str, path: &Path, links: &[CodeLink]) -> Vec<Pub
         links.iter().filter_map(|l| l.symbol.as_ref()).map(|s| (s.start_line, s.end_line)).collect();
 
     let mut out = Vec::new();
+    let mut uncovered = 0usize;
     let mut work = 0usize;
     for (i, m) in masked.iter().enumerate() {
         if tests.iter().any(|(from, to)| (*from..=*to).contains(&i)) {
@@ -116,10 +136,11 @@ pub fn unspecified_items(text: &str, path: &Path, links: &[CodeLink]) -> Vec<Pub
             || links.iter().any(|l| start_line <= l.line && l.line <= end_line)
             || covering.iter().any(|(from, to)| *from <= start_line && start_line <= *to);
         if !covered {
-            out.push(PublicItem { line: start_line, end_line, kind, name });
-            if out.len() >= MAX_UNSPECIFIED {
-                break;
-            }
+            uncovered += 1;
+        }
+        out.push((PublicItem { line: start_line, end_line, kind, name }, covered));
+        if out.len() >= max_total || uncovered >= max_uncovered {
+            break;
         }
     }
     out
@@ -146,7 +167,7 @@ fn test_ranges(lines: &[&str], masked: &[String]) -> Vec<(usize, usize)> {
 }
 
 /// Python lines with the inside of triple-quoted strings emptied.
-fn python_masked(lines: &[&str]) -> Vec<String> {
+pub(crate) fn python_masked(lines: &[&str]) -> Vec<String> {
     let mut inside: Option<&str> = None;
     lines
         .iter()
