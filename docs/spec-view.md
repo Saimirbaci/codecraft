@@ -228,6 +228,48 @@ with Agent*. The row then carries a chip such as `Implement · reviewing` that o
 Not built: starting either by itself when a requirement or its code changes. That would be a
 setting, off by default; today every run starts from a click or a command.
 
+## Bootstrapping a spec from code
+
+For a project that has code but no spec, an agent can draft one. Nothing here writes code: the agent
+writes only under `specs/<feature>/`, and CodeCraft inserts the `// spec: REQ-n` markers itself.
+
+**The brief** (`codecraft_spec::bootstrap_prompt`) is built from an inventory
+(`codecraft_spec::inventory`: public items, tests and README headings, capped at 500 / 500 / 200 and
+listed at most 120 per list with a `(+N more)` line). It tells the agent to read tests first, then docs,
+then code as evidence; to write at most about 15 requirements in EARS form, one observable behaviour
+each, with ids continuing from `REQ-<first number>`; to flag unclear or suspicious behaviour on an
+`Open question:` line instead of inventing intent; and to touch nothing outside `specs/<feature>/`.
+With `extend`, it only appends requirements for public items no reference covers yet and never
+rewords existing ones.
+
+**Inferred requirements and evidence.** Every drafted requirement is tagged `[inferred]` in its heading
+and cites where it comes from, one line per piece of evidence, exactly:
+
+```markdown
+## REQ-7: Saving [inferred]
+WHEN the user saves a document, THE SYSTEM SHALL write it to disk.
+- Evidence: src/save.rs: pub fn save(doc: &Document)
+- Evidence: tests/save.rs: saves_the_document
+```
+
+`<path>` is relative to the project root; `<symbol>` is an item name or its signature. Placing a marker
+(`codecraft_spec::insert_marker`) puts `// spec: REQ-7` (or `#` / `--` by file type) on the line above
+the item, above its doc comments and attributes or decorators, with the item's indentation and the
+file's line endings. It is idempotent, and it refuses (changes nothing) when the symbol is missing, matches
+several items or the file type has no known comment syntax.
+
+**`specs/config.toml`** (`codecraft_spec::parse_config` / `render_config`) holds a few optional
+`key = "value"` lines; a missing file, unknown key or bad value means the default:
+
+| Key | Values | Default |
+|---|---|---|
+| `mode` | `off`, `assist`, `driven` | `off` |
+| `verification` | `tests`, `strong`, `formal` | `tests` |
+| `autonomy` | `manual`, `guided`, `autonomous` | `guided` |
+| `max_rounds` | 1 to 10 | `3` |
+
+The commands that use all this (`spec.bootstrap`, `spec.link`, `spec.confirm`) come in the next step.
+
 ## How it works
 
 - `crates/spec` (`codecraft-spec`, L0, std + serde): parsers, the reference scanner, link

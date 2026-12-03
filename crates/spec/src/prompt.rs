@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::bootstrap::{Inventory, InventoryItem};
 use crate::index::{CodeChange, CodeChangeKind, LinkRef};
 use crate::model::{Feature, Requirement, Task, TaskState};
 use crate::{DESIGN_FILE, REQUIREMENTS_FILE, SPEC_DIR, TASKS_FILE};
@@ -337,5 +338,231 @@ mod tests {
         let req = f.requirement("REQ-4").unwrap();
         let prompt = implement_prompt(Path::new("/p"), &f, req, None, &[]);
         assert!(prompt.contains("REQ-4: THE SYSTEM SHALL log in."), "{prompt}");
+    }
+}
+
+// ---------------------------------------------------------------- bootstrap
+
+/// Most entries per inventory list in the bootstrap brief.
+const MAX_BOOTSTRAP_LISTED: usize = 120;
+/// Most requirements the agent is asked for.
+pub const MAX_BOOTSTRAP_REQUIREMENTS: u32 = 15;
+
+fn listed<T>(out: &mut String, title: &str, all: &[T], line: impl Fn(&T) -> String) {
+    let _ = writeln!(out, "### {title} ({})", all.len());
+    if all.is_empty() {
+        out.push_str("(none found)\n\n");
+        return;
+    }
+    for entry in all.iter().take(MAX_BOOTSTRAP_LISTED) {
+        let _ = writeln!(out, "- {}", line(entry));
+    }
+    if all.len() > MAX_BOOTSTRAP_LISTED {
+        let _ = writeln!(out, "(+{} more)", all.len() - MAX_BOOTSTRAP_LISTED);
+    }
+    out.push('\n');
+}
+
+/// The brief for drafting `specs/<feature>/requirements.md` from code that already exists.
+///
+/// `scope` says which part of the project the feature covers (a path or a free description),
+/// `inv` is what [`crate::inventory`] found, requirement ids continue from `REQ-{first_number}`,
+/// `other_features` are the features that already exist (not to be touched). With `extend` the
+/// feature exists too: the agent only appends requirements for what is not covered yet.
+pub fn bootstrap_prompt(
+    root: &Path,
+    feature: &str,
+    scope: &str,
+    inv: &Inventory,
+    first_number: u32,
+    other_features: &[String],
+    extend: bool,
+) -> String {
+    let dir = format!("{SPEC_DIR}/{feature}");
+    let requirements = format!("{dir}/{REQUIREMENTS_FILE}");
+    let design = format!("{dir}/{DESIGN_FILE}");
+    let scope = scope.trim();
+    let scope = if scope.is_empty() { "the whole project" } else { scope };
+    let n = first_number;
+    let mut out = String::new();
+    if extend {
+        let _ = writeln!(
+            out,
+            "Extend the spec of the feature `{feature}` of this project with the behaviour that is not specified yet.\n\
+             The feature already exists in {requirements}. Scope: {scope}.\n"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Draft a spec for the feature `{feature}` of this project from the code that already exists. \
+             Write {requirements}. Scope: {scope}.\n"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "## What to produce\n\
+         Requirements that describe what the system does today, each backed by evidence in the code. \
+         CodeCraft, not you, links the code to the requirements afterwards (it inserts the `// spec: REQ-n` \
+         markers itself): do not add markers.\n"
+    );
+    let _ = writeln!(
+        out,
+        "## Where to look, in this order\n\
+         1. Tests first: they state intended behaviour. Each test name and assertion tells you what is promised.\n\
+         2. Then the docs (README and the headings listed below, doc comments).\n\
+         3. Then the code, as evidence for what the tests and docs say and for behaviour they do not mention.\n"
+    );
+    let _ = write!(
+        out,
+        "## The format\n\
+         Use EARS form: `WHEN <trigger>, THE SYSTEM SHALL <response>`, `WHILE <state>, THE SYSTEM SHALL ...`, \
+         `IF <condition>, THEN THE SYSTEM SHALL ...`, `WHERE <feature is included>, THE SYSTEM SHALL ...`.\n\
+         - One observable behaviour per requirement. Describe what a user or caller can see, not how it is implemented.\n\
+         - At most {MAX_BOOTSTRAP_REQUIREMENTS} requirements, grouped under section headings by theme. Prefer the behaviour that matters over completeness.\n\
+         - Ids continue from `REQ-{n}` (then `REQ-{next}`, ...). Never reuse an id, never renumber.\n\
+         - EVERY requirement is tagged `[inferred]` in its heading, because a person has not confirmed it yet, and carries at least one evidence line.\n\
+         \n\
+         Exactly this shape:\n\
+         \n\
+         ```markdown\n\
+         ## REQ-{n}: Short title [inferred]\n\
+         WHEN the user saves a document, THE SYSTEM SHALL write it to disk.\n\
+         - Evidence: src/save.rs: pub fn save(doc: &Document)\n\
+         - Evidence: tests/save.rs: saves_the_document\n\
+         ```\n\
+         \n\
+         The evidence line format is exactly `- Evidence: <path>: <symbol>`, one per line. `<path>` is relative to the \
+         project root; `<symbol>` is the name or signature of a function or type (copy it from the inventory below when it is \
+         there). CodeCraft uses these lines to place the markers, so a path or symbol that does not exist is an error.\n",
+        next = n.saturating_add(1)
+    );
+    let others = if other_features.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", other_features.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", "))
+    };
+    let _ = writeln!(
+        out,
+        "## Rules\n\
+         - Never invent behaviour without evidence. If you cannot point at a test, doc or code, leave it out.\n\
+         - When something is unclear, say so in the requirement body on a line `Open question: <what you could not tell>`.\n\
+         - When behaviour looks suspicious or buggy, flag it (`Open question: this looks like a bug because ...`) instead of \
+         writing it up as intended.\n\
+         - Write ONLY under `{dir}/`: {REQUIREMENTS_FILE}, and optionally a short outline in {design}. \
+         NEVER edit code or tests, and write nothing else.\n\
+         - Do not touch other features{others}.\n"
+    );
+    if extend {
+        let _ = writeln!(
+            out,
+            "## Extending an existing feature\n\
+             {requirements} already holds requirements. Only append new requirements, for the items listed below that no \
+             requirement covers yet. Never edit, reword, renumber or delete an existing requirement. New ids continue from `REQ-{n}`.\n"
+        );
+    }
+
+    let _ = writeln!(out, "## Inventory\nWhat the scan of the project found ({} files).\n", inv.files);
+    let shown = |p: &str| -> String { rel(root, Path::new(p)) };
+    listed(&mut out, "Tests", &inv.tests, |t| format!("{}:{} {}", shown(&t.path), t.line, t.name));
+    listed(&mut out, "Documentation headings", &inv.headings, |(p, h)| format!("{}: {h}", shown(p)));
+    let items: Vec<&InventoryItem> = inv.public_items.iter().filter(|i| !extend || !i.covered).collect();
+    let title = if extend { "Public items not covered yet" } else { "Public items" };
+    listed(&mut out, title, &items, |i| {
+        format!("{}:{} {} {}", shown(&i.path), i.item.line, i.item.kind, i.item.name)
+    });
+
+    out.push_str(
+        "## When you are done\n\
+         End with a short summary: how many requirements you wrote, which areas of the inventory they cover, what you did \
+         not cover (and why), and the open questions.\n",
+    );
+    out
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    use super::*;
+    use crate::bootstrap::TestItem;
+    use crate::coverage::PublicItem;
+
+    fn inv() -> Inventory {
+        Inventory {
+            files: 3,
+            public_items: vec![
+                InventoryItem {
+                    path: "/p/src/save.rs".into(),
+                    item: PublicItem { line: 4, end_line: 9, kind: "fn".into(), name: "save".into() },
+                    covered: false,
+                },
+                InventoryItem {
+                    path: "/p/src/open.rs".into(),
+                    item: PublicItem { line: 1, end_line: 2, kind: "fn".into(), name: "open".into() },
+                    covered: true,
+                },
+            ],
+            tests: vec![TestItem { path: "/p/tests/save.rs".into(), name: "saves_it".into(), line: 3 }],
+            headings: vec![("/p/README.md".into(), "Usage".into())],
+        }
+    }
+
+    fn brief(extend: bool) -> String {
+        bootstrap_prompt(Path::new("/p"), "editor", "crates/editor", &inv(), 7, &["login".to_string()], extend)
+    }
+
+    #[test]
+    fn the_brief_carries_the_required_phrases() {
+        let p = brief(false);
+        for phrase in [
+            "THE SYSTEM SHALL",
+            "`WHEN <trigger>",
+            "`WHILE <state>",
+            "`IF <condition>, THEN THE SYSTEM SHALL",
+            "`WHERE <feature",
+            "## REQ-7: Short title [inferred]",
+            "`REQ-8`",
+            "- Evidence: <path>: <symbol>",
+            "tagged `[inferred]`",
+            "Open question:",
+            "Never invent behaviour without evidence",
+            "Write ONLY under `specs/editor/`",
+            "NEVER edit code or tests",
+            "(`login`)",
+            "At most 15 requirements",
+            "Never reuse an id",
+            "do not add markers",
+            "1. Tests first",
+            "## When you are done",
+        ] {
+            assert!(p.contains(phrase), "{phrase}\n{p}");
+        }
+        assert!(p.find("1. Tests first") < p.find("2. Then the docs"));
+        assert!(p.find("2. Then the docs") < p.find("3. Then the code"));
+        assert!(p.contains("src/save.rs:4 fn save"), "paths are relative to the root: {p}");
+        assert!(p.contains("tests/save.rs:3 saves_it"));
+        assert!(p.contains("README.md: Usage"));
+        assert!(p.contains("src/open.rs:1 fn open"), "covered items are listed when drafting");
+        assert!(!p.contains("Extending an existing feature"));
+    }
+
+    #[test]
+    fn extending_lists_only_uncovered_items_and_forbids_rewording() {
+        let p = brief(true);
+        assert!(p.contains("Never edit, reword, renumber or delete an existing requirement"));
+        assert!(p.contains("src/save.rs:4 fn save"));
+        assert!(!p.contains("src/open.rs:1"), "{p}");
+        assert!(p.contains("continue from `REQ-7`"));
+    }
+
+    #[test]
+    fn lists_are_bounded() {
+        let mut big = inv();
+        big.tests = (0..300).map(|i| TestItem { path: "/p/t.rs".into(), name: format!("t{i}"), line: i + 1 }).collect();
+        let p = bootstrap_prompt(Path::new("/p"), "f", "", &big, 1, &[], false);
+        assert!(p.contains("(+180 more)"), "{p}");
+        assert!(p.contains(" t119\n") && !p.contains(" t120\n"));
+        assert!(p.contains("the whole project"));
+        assert!(p.contains("Do not touch other features."));
+        let empty = bootstrap_prompt(Path::new("/p"), "f", "x", &Inventory::default(), u32::MAX, &[], false);
+        assert!(empty.contains("(none found)"));
     }
 }
