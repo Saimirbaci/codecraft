@@ -491,6 +491,7 @@ fn project_view_inner(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     let mut open: Option<PathBuf> = None;
     let mut preview: Option<PathBuf> = None;
     let mut cmd: Option<(&'static str, Value)> = None;
+    let mut draft_scope: Option<std::path::PathBuf> = None;
     ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
         for (id, depth) in rows.get(range).unwrap_or(&[]) {
             let Some(node) = project.tree.node(*id) else { continue };
@@ -592,6 +593,10 @@ fn project_view_inner(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
                     cmd = Some(("file.new.directory", Value::Null));
                     ui.close();
                 }
+                if node.is_dir && ui.button("Draft Spec from Code…").clicked() {
+                    draft_scope = Some(node.path.clone());
+                    ui.close();
+                }
                 if *depth > 0 {
                     ui.separator();
                     for (label, id) in [
@@ -646,6 +651,17 @@ fn project_view_inner(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     }
     if let Some((c, params)) = cmd {
         run_command(s, st, c, &params);
+    }
+    if let Some(dir) = draft_scope {
+        let shown = match s.project_root() {
+            Some(root) => dir
+                .strip_prefix(&root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| dir.to_string_lossy().into_owned()),
+            None => dir.to_string_lossy().into_owned(),
+        };
+        crate::spec_draft_ui::request_form(ui.ctx(), shown);
+        s.ws.layout.show(codecraft_workspace::ToolWindowId::Spec);
     }
     if truncated {
         ui.label(RichText::new("The project tree was truncated (too many files).").color(theme.warning).size(11.0));
