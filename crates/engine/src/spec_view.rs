@@ -534,7 +534,8 @@ fn list_json(s: &Session) -> Value {
         // Still reading: `codecraft_execute` with `waitMs` waits for this to clear.
         "pending": s.spec.busy(),
         "truncated": s.spec.truncated,
-        "specDir": root.map(|r| r.join(sp::SPEC_DIR)),
+        "specDir": root.as_ref().map(|r| r.join(sp::SPEC_DIR)),
+        "config": crate::spec_confirm::config_json(root.as_deref()),
         "features": s.spec.features.iter().map(|f| feature_json(s, f)).collect::<Vec<_>>(),
         "counts": counts,
         "codeReferences": s.spec.link_count(),
@@ -610,7 +611,7 @@ fn cmd_error(e: &sp::SpecError) -> CommandError {
     }
 }
 
-fn project_root(s: &Session) -> Result<PathBuf, CommandError> {
+pub(crate) fn project_root(s: &Session) -> Result<PathBuf, CommandError> {
     s.ws.project.as_ref().map(|p| p.root.clone()).ok_or_else(|| CommandError::Disabled("no project is open".into()))
 }
 
@@ -663,7 +664,7 @@ fn new_feature(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Fail while the scan the answer depends on is not there yet (starting it if none ran).
-fn require_scan(s: &mut Session) -> Result<(), CommandError> {
+pub(crate) fn require_scan(s: &mut Session) -> Result<(), CommandError> {
     if s.spec.scanned() {
         return Ok(());
     }
@@ -674,13 +675,18 @@ fn require_scan(s: &mut Session) -> Result<(), CommandError> {
 }
 
 fn mark_synced(s: &mut Session, p: &Value) -> CmdResult {
+    // The code is recorded as the scan has it: do not record a scan that is not there yet.
+    require_scan(s)?;
+    record_synced(s, p)
+}
+
+/// `spec.markSynced` without waiting for the scan (the caller checked it before its own edits).
+pub(crate) fn record_synced(s: &mut Session, p: &Value) -> CmdResult {
     let root = project_root(s)?;
     let name = req_str(p, "feature")?;
     if !sp::is_feature_name(name) {
         return Err(CommandError::BadParams(format!("`{name}` is not a feature name")));
     }
-    // The code is recorded as the scan has it: do not record a scan that is not there yet.
-    require_scan(s)?;
     // The spec files as they are on disk now, not the (possibly older) scan.
     let feature = sp::load_feature(&root.join(sp::SPEC_DIR).join(name))
         .ok_or_else(|| CommandError::BadParams(format!("no feature `{name}`")))?;
@@ -702,7 +708,7 @@ fn mark_synced(s: &mut Session, p: &Value) -> CmdResult {
 
 /// The text of `path` as the editor has it (unsaved edits included), else from disk; a file
 /// that does not exist yet reads as empty.
-fn current_text(s: &Session, path: &Path) -> Result<String, CommandError> {
+pub(crate) fn current_text(s: &Session, path: &Path) -> Result<String, CommandError> {
     if let Some(od) = s.ws.doc_by_path(path).and_then(|id| s.ws.doc(id)) {
         return Ok(od.doc.text());
     }
@@ -714,7 +720,7 @@ fn current_text(s: &Session, path: &Path) -> Result<String, CommandError> {
 
 /// Write an edited spec file (through the open document, else atomically) and read the specs
 /// again.
-fn write_spec_file(s: &mut Session, path: &Path, text: &str) -> Result<(), CommandError> {
+pub(crate) fn write_spec_file(s: &mut Session, path: &Path, text: &str) -> Result<(), CommandError> {
     crate::ide_server::apply_edit(s, path, text).map_err(CommandError::Failed)?;
     if let Some(root) = s.spec.project.clone().filter(|_| s.spec.started) {
         reload_features(s, root);
@@ -723,7 +729,7 @@ fn write_spec_file(s: &mut Session, path: &Path, text: &str) -> Result<(), Comma
 }
 
 /// The feature a command names, from the last scan.
-fn named_feature<'a>(s: &'a Session, p: &Value) -> Result<&'a sp::Feature, CommandError> {
+pub(crate) fn named_feature<'a>(s: &'a Session, p: &Value) -> Result<&'a sp::Feature, CommandError> {
     let name = req_str(p, "feature")?;
     s.spec.feature(name).ok_or_else(|| CommandError::BadParams(format!("no feature `{name}` (scan not finished?)")))
 }

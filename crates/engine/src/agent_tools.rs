@@ -412,6 +412,7 @@ const READ_COMMANDS: &[&str] = &[
     "runConfig.generate.list",
     "runConfig.list",
     "runConfig.templates.list",
+    "spec.config",
     "spec.list",
     "spec.open",
     "spec.openLink",
@@ -485,6 +486,8 @@ pub fn command_capability(id: &str) -> Option<Capability> {
         || id.starts_with("agent.")
         // These start agents of their own.
         || matches!(id, "spec.implement" | "spec.reconcile")
+        // Human decisions: confirming inferred requirements, switching the spec mode or autonomy.
+        || matches!(id, "spec.confirm" | "spec.setConfig")
         || id.starts_with("ide.")
         || id.starts_with("feedback.")
         || OUTWARD_COMMANDS.contains(&id)
