@@ -153,13 +153,17 @@ changed*; the link rows list them. Limits:
 | `spec.unspecified {path?}` | Public items no requirement covers, in files that carry `// spec: required` (`waitMs` waits for the scan over MCP) |
 | `spec.new {name}` | Create `specs/<name>/` with the three files and open `requirements.md`. Never overwrites |
 | `spec.markSynced {feature, id?}` | Record the current text and the code that points at it as implemented. Fails while the scan is running |
+| `spec.link {feature, id?}` | Put `// spec: <id>` above the item each evidence entry names (all requirements with evidence when `id` is omitted). Result `{feature, linked, alreadyLinked, skipped: [{id, path, symbol, reason}]}`. Paths must stay inside the project (no `..`, absolute, symlink escapes, `specs/`, `.codecraft/`); files over 1 MiB, unknown languages and missing or ambiguous symbols are skipped with the reason, never guessed. One editor edit (one undo step, saved) per open file. Fails while the scan runs |
+| `spec.confirm {feature, id?}` | Human decision that inferred requirements are right: removes the `[inferred]` tag (one edit each) and records them as in sync like `spec.markSynced`. Result `{confirmed, feature}`. `id` must be inferred. Fails while the scan runs |
+| `spec.config {}` | `specs/config.toml` as `{mode, verification, autonomy, maxRounds, exists, path}`; defaults when missing or unreadable. `spec.list` carries it as `config` |
+| `spec.setConfig {mode?, verification?, autonomy?, maxRounds?}` | Merge into `specs/config.toml` (atomic; through the editor when open). Bad values are refused naming the allowed ones |
 | `spec.implement {feature, id? \| task?, backend?, mode?}` | Hand a requirement (or the requirement a task names) to a coding agent; returns the job. See *Implement and Reconcile* |
 | `spec.reconcile {feature, id, backend?, mode?}` | For "Code changed": an agent classifies the change and proposes the edit to the spec |
 
-Lines in results are 1-based. Agent capability: `spec.list/show/open/openLink/refresh/unspecified` are `read`;
-`spec.new`, `spec.markSynced`, `spec.addRequirement`, `spec.editRequirement` and `spec.setTask`
+Lines in results are 1-based. Agent capability: `spec.list/show/open/openLink/refresh/unspecified/config` are `read`;
+`spec.new`, `spec.link`, `spec.markSynced`, `spec.addRequirement`, `spec.editRequirement` and `spec.setTask`
 need `write`. `spec.implement` and `spec.reconcile` start agents, so an agent may not run them
-(the same rule as `agent.start`). `spec.list` and `spec.show` carry `agentJob` for each requirement:
+(the same rule as `agent.start`); `spec.confirm` and `spec.setConfig` are human decisions (confirming inferred requirements, switching mode or autonomy), so an agent may not run them either. `spec.list` and `spec.show` carry `agentJob` for each requirement:
 `{id, kind: implement|reconcile, status, backend, mode, working}` or `null`.
 
 ## Unspecified code

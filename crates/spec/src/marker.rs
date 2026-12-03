@@ -129,9 +129,18 @@ fn find_item(lines: &[&str], masked: &[String], syntax: Syntax, symbol: &str) ->
         [] => {}
         _ => return invalid(format!("`{symbol}` matches {} items; name one exactly", exact.len())),
     }
-    if wanted.is_empty() || !wanted.chars().all(is_word) {
+    // By name: a bare name (`sign_in`) or a keyword and a name (`fn sign_in`, `pub struct Gate`),
+    // never something with parameters, which must match a signature exactly.
+    let wanted = if !wanted.is_empty() && wanted.chars().all(is_word) {
+        wanted
+    } else if !wanted.is_empty() && !wanted.contains(['(', '{', ':', '<', '=']) {
+        match item_name(&wanted) {
+            Some(name) => name,
+            None => return invalid(format!("no item with the signature `{symbol}`")),
+        }
+    } else {
         return invalid(format!("no item with the signature `{symbol}`"));
-    }
+    };
     let by_name: Vec<usize> = masked
         .iter()
         .enumerate()
@@ -324,6 +333,20 @@ mod tests {
             Some("-- spec: REQ-1")
         );
         let _ = insert_marker(sql, Path::new("a.sql"), Some("users"), "REQ-1");
+    }
+
+    #[test]
+    fn a_keyword_and_a_name_find_the_item() {
+        let p = Path::new("a.rs");
+        let text = "/// Docs\n#[inline]\npub fn sign_in(user: &str) -> bool {\n    true\n}\n\nstruct Gate;\n";
+        for symbol in ["fn sign_in", "pub fn sign_in", "sign_in"] {
+            let out = insert_marker(text, p, Some(symbol), "REQ-1").unwrap();
+            assert!(out.starts_with("// spec: REQ-1\n/// Docs\n"), "{symbol}: {out}");
+        }
+        let out = insert_marker(text, p, Some("struct Gate"), "REQ-2").unwrap();
+        assert!(out.contains("// spec: REQ-2\nstruct Gate;"), "{out}");
+        // Parameters mean an exact signature, which this is not.
+        assert!(insert_marker(text, p, Some("fn sign_in(user: u8)"), "REQ-1").is_err());
     }
 
     #[test]
