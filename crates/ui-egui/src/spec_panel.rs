@@ -494,6 +494,7 @@ fn requirement_row(
                     let kind = match sj.work {
                         AgentWork::Implement => "Implement",
                         AgentWork::Reconcile => "Reconcile",
+                        AgentWork::Bootstrap => "Draft",
                     };
                     let color = match job.status {
                         JobStatus::Failed | JobStatus::Interrupted => theme.error,
