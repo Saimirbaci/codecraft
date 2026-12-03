@@ -27,7 +27,7 @@ mod tasks;
 
 pub use code::{Symbol, Syntax, attach_symbols};
 pub use coverage::{PublicItem, requires_spec, unspecified_items};
-pub use edit::{add_requirement, edit_requirement, set_task_state};
+pub use edit::{add_requirement, confirm_requirement, edit_requirement, set_task_state};
 pub use feature::{load_feature, load_features, parse_feature};
 pub use hash::{fingerprint, fnv1a};
 pub use index::{
@@ -35,7 +35,7 @@ pub use index::{
     code_items, requirement_key, status,
 };
 pub use links::{is_feature_name, mentions_spec, scan_links};
-pub use model::{CodeLink, Diagnostic, EarsKind, Feature, Heading, LinkKind, Requirement, Severity, Task, TaskState};
+pub use model::{CodeLink, Diagnostic, EarsKind, Evidence, Feature, Heading, LinkKind, Requirement, Severity, Task, TaskState};
 pub use prompt::{implement_prompt, reconcile_prompt};
 pub use requirements::{RequirementsDoc, ears_kind, parse_requirements};
 pub use store::{

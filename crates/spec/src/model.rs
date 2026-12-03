@@ -63,6 +63,22 @@ pub struct Requirement {
     pub ears: EarsKind,
     /// Fingerprint of title and text (whitespace-insensitive), 16 hex digits.
     pub hash: String,
+    /// Drafted by an agent from existing code and not yet confirmed by a human (`[inferred]`).
+    #[serde(default)]
+    pub inferred: bool,
+    /// `- Evidence: <path>[: <symbol>]` lines: where in the code the requirement was derived from.
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+}
+
+/// A place in the code a requirement was inferred from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Evidence {
+    pub path: String,
+    /// A function or type name, or a signature such as `fn sign_in`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
 }
 
 impl Requirement {

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::hash::fingerprint;
 use crate::markdown::{self, Line};
-use crate::model::{Diagnostic, EarsKind, Requirement, Severity};
+use crate::model::{Diagnostic, EarsKind, Evidence, Requirement, Severity};
 use crate::{MAX_REQUIREMENTS, MAX_TEXT_CHARS};
 
 /// What `requirements.md` parsed into.
@@ -31,11 +31,84 @@ struct Start {
     number: u32,
     /// Heading: the rest of the heading. Bullet: the first line of the text.
     rest: String,
+    /// Tagged `[inferred]`.
+    inferred: bool,
+}
+
+/// The tag that marks a requirement an agent drafted and no human has confirmed yet.
+pub(crate) const INFERRED_TAG: &str = "[inferred]";
+/// Most evidence lines kept per requirement, and the longest path and symbol.
+const MAX_EVIDENCE: usize = 20;
+const MAX_EVIDENCE_PATH: usize = 512;
+const MAX_EVIDENCE_SYMBOL: usize = 200;
+
+/// `s` without a leading `[inferred]` (any case).
+fn strip_tag(s: &str) -> Option<&str> {
+    markdown::strip_prefix_ci(s, INFERRED_TAG)
+}
+
+/// `s` without a trailing `[inferred]` (any case) and the whitespace before it.
+fn strip_trailing_tag(s: &str) -> Option<&str> {
+    let t = s.trim_end();
+    let from = t.len().checked_sub(INFERRED_TAG.len())?;
+    let tail = t.get(from..)?;
+    tail.eq_ignore_ascii_case(INFERRED_TAG).then(|| t.get(..from).unwrap_or_default().trim_end())
+}
+
+/// Byte range of the `[inferred]` tag in a requirement's first line (heading or bullet), with the
+/// whitespace before it, or `None` when the line carries none. Mirrors where the parser reads it.
+pub(crate) fn tag_span(line: &str) -> Option<(usize, usize)> {
+    let base = line.as_ptr() as usize;
+    let off = |sub: &str| (sub.as_ptr() as usize).checked_sub(base);
+    let heading = markdown::heading(line).map(|(_, h)| h);
+    let content = heading.or_else(|| markdown::bullet(line))?;
+    let prefix = ref_prefix(content);
+    if prefix.is_empty() {
+        return None;
+    }
+    let prefix_end = off(prefix)?.checked_add(prefix.len())?;
+    let after = line.get(prefix_end..)?;
+    let skipped = after.len().saturating_sub(after.trim_start_matches(['*', '_']).trim_start().len());
+    let tag_at = if strip_tag(after.get(skipped..)?).is_some() {
+        prefix_end.checked_add(skipped)?
+    } else if heading.is_some() {
+        let end = off(content)?.checked_add(content.len())?;
+        let from = end.checked_sub(INFERRED_TAG.len())?;
+        if from < prefix_end || !line.get(from..end)?.eq_ignore_ascii_case(INFERRED_TAG) {
+            return None;
+        }
+        from
+    } else {
+        return None;
+    };
+    let tag_end = tag_at.checked_add(INFERRED_TAG.len())?;
+    let start = line.get(..tag_at)?.trim_end().len().max(prefix_end);
+    Some((start, tag_end))
+}
+
+/// `- Evidence: path` / `- Evidence: path: symbol` → the entry. Malformed or over-long entries
+/// are `None`.
+fn parse_evidence(line: &str) -> Option<Evidence> {
+    let item = markdown::bullet(line)?.trim_start();
+    let rest = markdown::strip_prefix_ci(item, "Evidence:")?.trim();
+    let (path, symbol) = match rest.split_once(": ") {
+        Some((p, s)) => (p.trim(), s.trim()),
+        None => (rest, ""),
+    };
+    if path.is_empty() || path.chars().count() > MAX_EVIDENCE_PATH || symbol.chars().count() > MAX_EVIDENCE_SYMBOL {
+        return None;
+    }
+    Some(Evidence { path: path.to_string(), symbol: (!symbol.is_empty()).then(|| symbol.to_string()) })
+}
+
+/// Whether `line` is a well-formed evidence line.
+pub(crate) fn is_evidence_line(line: &str) -> bool {
+    parse_evidence(line).is_some()
 }
 
 /// `REQ-12: Title` / `Requirement 12 - Title` → `(12, "Title")`. The prefix must be followed by
 /// digits and then the end or a non-alphanumeric character (`REQ-12b` is not a requirement).
-fn parse_ref(text: &str) -> Option<(u32, String)> {
+fn parse_ref(text: &str) -> Option<(u32, String, bool)> {
     let t = text.trim_start_matches(['*', '_']).trim_start();
     let rest = markdown::strip_prefix_ci(t, "REQ-")
         .or_else(|| markdown::strip_prefix_ci(t, "REQ "))
@@ -49,9 +122,14 @@ fn parse_ref(text: &str) -> Option<(u32, String)> {
     if after.chars().next().is_some_and(char::is_alphanumeric) {
         return None;
     }
+    // The tag directly follows the id (`REQ-4 [inferred]: …`).
+    let (after, inferred) = match strip_tag(after.trim_start_matches(['*', '_']).trim_start()) {
+        Some(r) => (r, true),
+        None => (after, false),
+    };
     let title =
         after.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '–' | '—' | '.' | '*' | '_'));
-    Some((number, title.trim().to_string()))
+    Some((number, title.trim().to_string(), inferred))
 }
 
 /// The reference as written at the start of `text` (`REQ-12`, `Requirement 12`), without the
@@ -101,12 +179,19 @@ pub fn parse_requirements(text: &str) -> RequirementsDoc {
         }
         if let Some((level, h)) = markdown::heading(l.text) {
             match parse_ref(h) {
-                Some((number, rest)) => starts.push(Start { index, level, number, rest }),
+                Some((number, rest, inferred)) => {
+                    // In a heading the tag may also trail it (`## REQ-4: Title [inferred]`).
+                    let (rest, trailing) = match strip_trailing_tag(&rest) {
+                        Some(r) => (r.to_string(), true),
+                        None => (rest, false),
+                    };
+                    starts.push(Start { index, level, number, rest, inferred: inferred || trailing });
+                }
                 None if level == 1 && doc.title.is_none() && !h.is_empty() => doc.title = Some(h.to_string()),
                 None => {}
             }
-        } else if let Some((number, rest)) = markdown::bullet(l.text).and_then(parse_ref) {
-            starts.push(Start { index, level: 0, number, rest });
+        } else if let Some((number, rest, inferred)) = markdown::bullet(l.text).and_then(parse_ref) {
+            starts.push(Start { index, level: 0, number, rest, inferred });
         }
     }
 
@@ -123,7 +208,7 @@ pub fn parse_requirements(text: &str) -> RequirementsDoc {
         }
         let next_start = starts.get(n + 1).map(|s| s.index);
         let end = body_end(&lines, start, next_start);
-        let (title, body) = split(&lines, start, end);
+        let (title, body, evidence) = split(&lines, start, end);
         let line = lines.get(start.index).map_or(0, |l| l.no);
         let end_line = last_content_line(&lines, start.index, end);
         let id = format!("REQ-{}", start.number);
@@ -137,7 +222,18 @@ pub fn parse_requirements(text: &str) -> RequirementsDoc {
         }
         let hash = fingerprint(&[&title, &body]);
         let ears = ears_kind(&body);
-        doc.requirements.push(Requirement { id, number: start.number, title, text: body, line, end_line, ears, hash });
+        doc.requirements.push(Requirement {
+            id,
+            number: start.number,
+            title,
+            text: body,
+            line,
+            end_line,
+            ears,
+            hash,
+            inferred: start.inferred,
+            evidence,
+        });
     }
     doc
 }
@@ -169,20 +265,30 @@ fn body_end(lines: &[Line<'_>], start: &Start, next_start: Option<usize>) -> usi
     limit
 }
 
-/// Title and text of the requirement spanning `lines[start.index..end]`.
-fn split(lines: &[Line<'_>], start: &Start, end: usize) -> (String, String) {
+/// Title, text and evidence of the requirement spanning `lines[start.index..end]`. Evidence
+/// lines are metadata: they are not part of the text.
+fn split(lines: &[Line<'_>], start: &Start, end: usize) -> (String, String, Vec<Evidence>) {
+    let mut evidence: Vec<Evidence> = Vec::new();
     let body_from = start.index.saturating_add(1);
     let mut body: Vec<&str> = Vec::new();
     if start.level == 0 && !start.rest.is_empty() {
         body.push(start.rest.as_str());
     }
     for l in lines.get(body_from..end).unwrap_or_default() {
+        if !l.fenced
+            && let Some(e) = parse_evidence(l.text)
+        {
+            if evidence.len() < MAX_EVIDENCE {
+                evidence.push(e);
+            }
+            continue;
+        }
         body.push(l.text.trim_end());
     }
     let joined = body.join("\n");
     let text: String = joined.trim_matches(|c| c == '\n' || c == '\r').trim().chars().take(MAX_TEXT_CHARS).collect();
     let title = if start.level == 0 { String::new() } else { start.rest.chars().take(200).collect() };
-    (title, dedent(&text))
+    (title, dedent(&text), evidence)
 }
 
 /// Remove the indentation the lines share (a bullet's continuation lines are indented).
@@ -327,5 +433,122 @@ mod tests {
         let long = "word ".repeat(crate::MAX_TEXT_CHARS);
         let doc = parse_requirements(&format!("## REQ-1: T\n{long}\n"));
         assert!(doc.requirements[0].text.chars().count() <= crate::MAX_TEXT_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod inferred_tests {
+    use super::*;
+
+    fn one(text: &str) -> Requirement {
+        parse_requirements(text).requirements.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn the_tag_in_heading_form_trails_the_heading() {
+        let r = one("## REQ-4: Lockout [inferred]\nTHE SYSTEM SHALL lock.\n");
+        assert!(r.inferred);
+        assert_eq!(r.title, "Lockout");
+        assert_eq!(r.text, "THE SYSTEM SHALL lock.");
+        let r = one("### REQ-4 [INFERRED]\nx\n");
+        assert!(r.inferred);
+        assert_eq!(r.title, "");
+        assert!(one("## REQ-4: Lockout [Inferred] ##\nx\n").inferred);
+        assert!(!one("## REQ-4: Lockout\nx\n").inferred);
+        assert!(!one("## REQ-4: Lockout [inferred] more\nx\n").inferred, "only a trailing tag counts in a title");
+    }
+
+    #[test]
+    fn the_tag_in_bullet_form_follows_the_id() {
+        let r = one("- REQ-4 [inferred]: WHEN a THE SYSTEM SHALL b.\n  more\n");
+        assert!(r.inferred);
+        assert_eq!(r.text, "WHEN a THE SYSTEM SHALL b.\nmore");
+        assert!(one("- **REQ-4** [Inferred]: THE SYSTEM SHALL b.\n").inferred);
+        assert!(!one("- REQ-4: THE SYSTEM SHALL b [inferred].\n").inferred);
+    }
+
+    #[test]
+    fn the_tag_is_not_part_of_the_hash() {
+        let plain = one("## REQ-4: Lockout\nTHE SYSTEM SHALL lock.\n");
+        let heading = one("## REQ-4: Lockout [inferred]\nTHE SYSTEM SHALL lock.\n");
+        assert_eq!(plain.hash, heading.hash);
+        let a = one("- REQ-4: THE SYSTEM SHALL lock.\n");
+        let b = one("- REQ-4 [inferred]: THE SYSTEM SHALL lock.\n");
+        assert_eq!(a.hash, b.hash);
+        assert_eq!(a.text, b.text);
+    }
+
+    #[test]
+    fn evidence_lines_are_metadata() {
+        let src = "## REQ-1: A\nTHE SYSTEM SHALL a.\n- Evidence: src/auth.rs\n- evidence: src/lock.rs: fn sign_in(user: &str)\n  - Evidence: a b/c.rs:  Type \n";
+        let r = one(src);
+        assert_eq!(r.text, "THE SYSTEM SHALL a.");
+        assert_eq!(
+            r.evidence,
+            [
+                Evidence { path: "src/auth.rs".into(), symbol: None },
+                Evidence { path: "src/lock.rs".into(), symbol: Some("fn sign_in(user: &str)".into()) },
+                Evidence { path: "a b/c.rs".into(), symbol: Some("Type".into()) },
+            ]
+        );
+        let bare = one("## REQ-1: A\nTHE SYSTEM SHALL a.\n");
+        assert_eq!(r.hash, bare.hash, "evidence is not wording");
+        assert!(bare.evidence.is_empty());
+    }
+
+    #[test]
+    fn evidence_in_bullet_form_and_malformed_evidence() {
+        let r = one("- REQ-1: THE SYSTEM SHALL a.\n  - Evidence: src/a.rs: fn a\n- REQ-2: x\n");
+        assert_eq!(r.evidence.len(), 1);
+        assert_eq!(r.text, "THE SYSTEM SHALL a.");
+        let r = one("## REQ-1\n- Evidence:\n- Evidence:   \nEvidence: no bullet\n");
+        assert!(r.evidence.is_empty(), "{:?}", r.evidence);
+        assert!(r.text.contains("no bullet"));
+    }
+
+    #[test]
+    fn evidence_is_capped() {
+        let many: String = (0..30).map(|n| format!("- Evidence: f{n}.rs\n")).collect();
+        let r = one(&format!("## REQ-1\nx\n{many}"));
+        assert_eq!(r.evidence.len(), 20);
+        assert_eq!(r.evidence[19].path, "f19.rs");
+        assert_eq!(r.text, "x", "the surplus lines are metadata too");
+        let long_path = "p".repeat(513);
+        let long_sym = "s".repeat(201);
+        let ok_path = "p".repeat(512);
+        let ok_sym = "s".repeat(200);
+        let r = one(&format!(
+            "## REQ-1\nx\n- Evidence: {long_path}\n- Evidence: a.rs: {long_sym}\n- Evidence: {ok_path}: {ok_sym}\n"
+        ));
+        assert_eq!(r.evidence.len(), 1);
+        assert_eq!(r.evidence[0].path.len(), 512);
+    }
+
+    #[test]
+    fn evidence_in_a_code_fence_is_ignored() {
+        let r = one("## REQ-1\nx\n```\n- Evidence: src/a.rs\n```\n");
+        assert!(r.evidence.is_empty());
+        assert!(r.text.contains("- Evidence: src/a.rs"));
+    }
+
+    #[test]
+    fn odd_input_does_not_panic() {
+        for input in [
+            "## REQ-1 [inferred]",
+            "## REQ-1: [inferred]",
+            "- REQ-1 [inferred]",
+            "- REQ-1 [inferred",
+            "## REQ-1 [INFERRÉD]\n- Evidence: é: é\n",
+            "## REQ-1\n- Evidence: \u{0}\n- Evidence: é: ",
+            "- Evidence: x\n## REQ-1\n",
+        ] {
+            let _ = parse_requirements(input);
+        }
+        let huge = format!("## REQ-1\n- Evidence: {}\n", "é".repeat(100_000));
+        assert!(one(&huge).evidence.is_empty());
+        assert!(one("## REQ-1 [inferred] [inferred]\n").inferred);
+        assert_eq!(tag_span(""), None);
+        assert_eq!(tag_span("## REQ-1 [inferred]"), Some((8, 19)));
+        assert_eq!(tag_span("é## REQ-1 [inferred]"), None);
     }
 }

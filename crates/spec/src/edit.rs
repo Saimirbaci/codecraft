@@ -7,7 +7,7 @@
 use crate::hash::fingerprint;
 use crate::markdown;
 use crate::model::{Requirement, Severity, TaskState};
-use crate::requirements::{RequirementsDoc, parse_requirements, ref_prefix};
+use crate::requirements::{INFERRED_TAG, RequirementsDoc, is_evidence_line, parse_requirements, ref_prefix, tag_span};
 use crate::store::SpecError;
 use crate::tasks::parse_tasks;
 use crate::{MAX_REQUIREMENTS, MAX_TEXT_CHARS};
@@ -69,6 +69,48 @@ fn body_lines(body: &str) -> Result<Vec<String>, SpecError> {
     Ok(lines)
 }
 
+/// Mark an inferred requirement as confirmed: remove its `[inferred]` tag and nothing else (every
+/// other byte of the file, line endings included, stays).
+pub fn confirm_requirement(text: &str, id: &str) -> Result<String, SpecError> {
+    let before = parse_requirements(text);
+    let req = before.requirements.iter().find(|r| r.id == id).ok_or_else(|| invalid(format!("no requirement {id}")))?;
+    if !req.inferred {
+        return Err(invalid(format!("{id} is not inferred")));
+    }
+    let outside = || invalid("the requirement is outside the file");
+    let index = usize::try_from(req.line.saturating_sub(1)).map_err(|_| outside())?;
+    let mut offset = 0usize;
+    let mut out = None;
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        if i == index {
+            let content = raw.trim_end_matches(['\r', '\n']);
+            let (from, to) = tag_span(content).ok_or_else(|| invalid(format!("cannot find the tag of {id}")))?;
+            let (a, b) = (offset.saturating_add(from), offset.saturating_add(to));
+            out = text.get(..a).zip(text.get(b..)).map(|(h, t)| format!("{h}{t}"));
+            break;
+        }
+        offset = offset.saturating_add(raw.len());
+    }
+    let after = out.ok_or_else(outside)?;
+    let read = parse_requirements(&after);
+    let ok = read.requirements.len() == before.requirements.len()
+        && read.requirements.iter().find(|r| r.id == id).is_some_and(|r| !r.inferred && r.hash == req.hash);
+    if !ok {
+        return Err(invalid(format!("could not confirm {id}")));
+    }
+    Ok(after)
+}
+
+/// The evidence lines inside `lines[first+1..=last]` of `text`, as written.
+fn evidence_lines(text: &str, first: usize, last: usize) -> Vec<String> {
+    markdown::lines(text)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, l)| *i > first && *i <= last && !l.fenced && is_evidence_line(l.text))
+        .map(|(_, l)| l.text.to_string())
+        .collect()
+}
+
 /// Change a requirement's title and/or text (`None` keeps it). A bullet requirement has no title.
 pub fn edit_requirement(text: &str, id: &str, title: Option<&str>, body: Option<&str>) -> Result<String, SpecError> {
     let before = parse_requirements(text);
@@ -87,7 +129,12 @@ pub fn edit_requirement(text: &str, id: &str, title: Option<&str>, body: Option<
             let title = title.map_or_else(|| req.title.clone(), clean_title);
             let prefix = ref_prefix(h);
             let prefix = if prefix.is_empty() { format!("REQ-{}", req.number) } else { prefix.to_string() };
-            let mut block = vec![heading_line(level, &prefix, &title)];
+            let mut head = heading_line(level, &prefix, &title);
+            if req.inferred {
+                head.push(' ');
+                head.push_str(INFERRED_TAG);
+            }
+            let mut block = vec![head];
             let existing: Vec<String> = doc.lines.get(first + 1..=last).unwrap_or_default().to_vec();
             let rest = if body.is_some() {
                 // Keep the blank line a heading is followed by, if it had one.
@@ -97,6 +144,7 @@ pub fn edit_requirement(text: &str, id: &str, title: Option<&str>, body: Option<
                     rest.push(String::new());
                 }
                 rest.extend(new_body.clone());
+                rest.extend(evidence_lines(text, first, last));
                 rest
             } else {
                 existing
@@ -117,8 +165,12 @@ pub fn edit_requirement(text: &str, id: &str, title: Option<&str>, body: Option<
                 Some(_) => new_body.clone(),
                 None => req.text.lines().map(str::to_string).collect(),
             };
-            let text = sentence.join("\n");
-            (bullet_block(&marker, &prefix, &sentence), String::new(), text)
+            let joined = sentence.join("\n");
+            let mut block = bullet_block(&marker, &prefix, &sentence, req.inferred);
+            if body.is_some() {
+                block.extend(evidence_lines(text, first, last));
+            }
+            (block, String::new(), joined)
         }
     };
     doc.lines.splice(first..=last, block);
@@ -133,12 +185,13 @@ fn heading_line(level: u8, prefix: &str, title: &str) -> String {
 }
 
 /// `- REQ-3: first line` and the rest indented under it.
-fn bullet_block(marker: &str, prefix: &str, sentence: &[String]) -> Vec<String> {
+fn bullet_block(marker: &str, prefix: &str, sentence: &[String], inferred: bool) -> Vec<String> {
+    let tag = if inferred { format!(" {INFERRED_TAG}") } else { String::new() };
     let indent = " ".repeat(marker.chars().count().max(2));
     let mut block = Vec::new();
     for (i, line) in sentence.iter().enumerate() {
         if i == 0 {
-            block.push(format!("{marker}{prefix}: {line}"));
+            block.push(format!("{marker}{prefix}{tag}: {line}"));
         } else if line.is_empty() {
             block.push(String::new());
         } else {
@@ -146,7 +199,7 @@ fn bullet_block(marker: &str, prefix: &str, sentence: &[String]) -> Vec<String> 
         }
     }
     if block.is_empty() {
-        block.push(format!("{marker}{prefix}"));
+        block.push(format!("{marker}{prefix}{tag}"));
     }
     block
 }
@@ -182,7 +235,7 @@ pub fn add_requirement(text: &str, number: u32, title: &str, body: &str) -> Resu
             .and_then(|l| markdown::bullet(l).map(|c| l.get(..l.len().saturating_sub(c.len())).unwrap_or("- ")))
             .unwrap_or("- ")
             .to_string();
-        (bullet_block(&marker, &prefix, &sentence), String::new(), sentence.join("\n"))
+        (bullet_block(&marker, &prefix, &sentence, false), String::new(), sentence.join("\n"))
     } else {
         let spaced =
             last.and_then(|r| doc.index(r.line)).and_then(|i| doc.lines.get(i + 1)).is_none_or(|l| l.trim().is_empty());
@@ -239,6 +292,10 @@ fn verify(before: &RequirementsDoc, after_text: &str, id: &str, title: &str, bod
     }
     verify_unchanged_others(&before.requirements, &after.requirements, id)?;
     let edited = after.requirements.iter().find(|r| r.id == id).ok_or_else(refuse)?;
+    let original = before.requirements.iter().find(|r| r.id == id).ok_or_else(refuse)?;
+    if edited.inferred != original.inferred || edited.evidence != original.evidence {
+        return Err(refuse());
+    }
     if fingerprint(&[&edited.title, &edited.text]) != fingerprint(&[title, body]) {
         return Err(refuse());
     }
@@ -421,5 +478,84 @@ mod tests {
             let _ = add_requirement(text, 7, "é", "é");
             let _ = set_task_state(text, 1, TaskState::Done);
         }
+    }
+}
+
+#[cfg(test)]
+mod inferred_tests {
+    use super::*;
+
+    const HEAD: &str = "# T\n\n## REQ-1: Sign in [inferred]\nTHE SYSTEM SHALL open.\n- Evidence: src/a.rs: fn sign_in\n\n## REQ-2: Plain\nTHE SYSTEM SHALL b.\n";
+    const BULLETS: &str =
+        "- REQ-1: THE SYSTEM SHALL a.\n- REQ-2 [inferred]: THE SYSTEM SHALL b.\n  - Evidence: src/b.rs\n";
+
+    fn req(text: &str, id: &str) -> Requirement {
+        parse_requirements(text).requirements.into_iter().find(|r| r.id == id).unwrap()
+    }
+
+    #[test]
+    fn confirm_removes_only_the_tag() {
+        let out = confirm_requirement(HEAD, "REQ-1").unwrap();
+        assert_eq!(out, HEAD.replace(" [inferred]", ""));
+        let r = req(&out, "REQ-1");
+        assert!(!r.inferred);
+        assert_eq!(r.evidence.len(), 1, "evidence stays");
+        assert_eq!(r.hash, req(HEAD, "REQ-1").hash);
+    }
+
+    #[test]
+    fn confirm_in_bullet_form() {
+        let out = confirm_requirement(BULLETS, "REQ-2").unwrap();
+        assert_eq!(out, BULLETS.replace(" [inferred]", ""));
+        assert!(!req(&out, "REQ-2").inferred);
+    }
+
+    #[test]
+    fn confirm_keeps_line_endings_case_and_trailing_text() {
+        let crlf = "## REQ-1: A [Inferred]  \r\nx\r\n\r\n## REQ-2: B\nmixed\n";
+        assert_eq!(confirm_requirement(crlf, "REQ-1").unwrap(), "## REQ-1: A  \r\nx\r\n\r\n## REQ-2: B\nmixed\n");
+        let no_eol = "- **REQ-3** [INFERRED]: THE SYSTEM SHALL x.";
+        assert_eq!(confirm_requirement(no_eol, "REQ-3").unwrap(), "- **REQ-3**: THE SYSTEM SHALL x.");
+        let closing = "### REQ-1 [inferred] ###\r\nx";
+        assert_eq!(confirm_requirement(closing, "REQ-1").unwrap(), "### REQ-1 ###\r\nx");
+        assert_eq!(confirm_requirement("## REQ-1 [inferred]", "REQ-1").unwrap(), "## REQ-1");
+    }
+
+    #[test]
+    fn confirm_refuses_missing_and_not_inferred() {
+        assert!(confirm_requirement(HEAD, "REQ-9").is_err());
+        assert!(confirm_requirement(HEAD, "REQ-2").is_err());
+        assert!(confirm_requirement("", "REQ-1").is_err());
+        assert!(confirm_requirement("\0\u{e9}", "REQ-1").is_err());
+        let once = confirm_requirement(HEAD, "REQ-1").unwrap();
+        assert!(confirm_requirement(&once, "REQ-1").is_err(), "already confirmed");
+    }
+
+    #[test]
+    fn edits_keep_the_tag_and_the_evidence() {
+        let out = edit_requirement(HEAD, "REQ-1", Some("Log in"), Some("THE SYSTEM SHALL log in.")).unwrap();
+        let r = req(&out, "REQ-1");
+        assert!(r.inferred);
+        assert_eq!(r.title, "Log in");
+        assert_eq!(r.text, "THE SYSTEM SHALL log in.");
+        assert_eq!(r.evidence, req(HEAD, "REQ-1").evidence);
+        assert_eq!(req(&out, "REQ-2"), req(HEAD, "REQ-2"));
+
+        let out = edit_requirement(HEAD, "REQ-1", Some("Only title"), None).unwrap();
+        assert!(req(&out, "REQ-1").inferred);
+        assert_eq!(req(&out, "REQ-1").evidence.len(), 1);
+
+        let out = edit_requirement(BULLETS, "REQ-2", None, Some("THE SYSTEM SHALL c.\nand d.")).unwrap();
+        let r = req(&out, "REQ-2");
+        assert!(r.inferred);
+        assert_eq!(r.text, "THE SYSTEM SHALL c.\nand d.");
+        assert_eq!(r.evidence.len(), 1);
+        assert_eq!(req(&out, "REQ-1"), req(BULLETS, "REQ-1"));
+    }
+
+    #[test]
+    fn edits_cannot_smuggle_a_tag_or_evidence_in() {
+        assert!(edit_requirement(HEAD, "REQ-2", Some("X [inferred]"), None).is_err());
+        assert!(edit_requirement(HEAD, "REQ-2", None, Some("a\n- Evidence: x.rs")).is_err());
     }
 }

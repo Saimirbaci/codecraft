@@ -72,6 +72,7 @@ and the spec disagree); a bare id defined by several features under **Ambiguous 
 
 | Status | Meaning |
 |---|---|
+| **Inferred** | An agent drafted it from existing code and no human has confirmed it (`[inferred]`). Wins over every other state. |
 | **Spec changed** | Its text differs from the text recorded at the last sync. The code may no longer match. |
 | **Code changed** | The text is as recorded, but the code that points at it differs from the code recorded at the last sync. The spec may no longer describe the code. |
 | **Unlinked** | No code points at it. |
@@ -83,6 +84,34 @@ It records the requirement's text and the code that points at it. The fingerprin
 so re-wrapping a paragraph is not a change. The baseline is `.codecraft/spec-state.json`: private to
 the checkout, not committed, so each clone starts with everything *Linked* or *Unlinked*. Unreadable
 or hostile state files read as empty. A spec change wins over a code change in the chip.
+
+## Inferred requirements and evidence
+
+A requirement an agent drafted from existing code is **inferred** until a human confirms it. It
+carries a tag that is not part of its wording:
+
+```markdown
+## REQ-4: Lockout [inferred]
+IF there are five failures THEN THE SYSTEM SHALL lock the account.
+- Evidence: src/auth.rs: fn sign_in
+- Evidence: src/lock.rs
+
+- REQ-5 [inferred]: WHEN a file is saved THE SYSTEM SHALL format it.
+  - Evidence: src/save.rs: fn save_document
+```
+
+- **Tag**: `[inferred]` (any case). In heading form it trails the heading; in bullet form it
+  directly follows the id. It is not part of the title, the text or the fingerprint, so
+  confirming a requirement (deleting the tag, or `confirm_requirement` in `codecraft_spec`) never
+  makes it *Spec changed*.
+- **Evidence**: list items `- Evidence: <path>` or `- Evidence: <path>: <symbol>` in the
+  requirement's body (split at the first `: `; the symbol is a name or a signature such as
+  `fn sign_in`). They are metadata: not part of the text or the fingerprint, and ignored inside
+  code fences. At most 20 per requirement, a path of at most 512 and a symbol of at most 200
+  characters; malformed or longer entries are ignored without a diagnostic.
+- **Status**: *Inferred* (`inferred` in `spec.list`/`spec.show`, which also carry `inferred` and
+  `evidence`) is reported before every other state, whatever the links or the last sync. Editing an
+  inferred requirement keeps its tag and its evidence lines.
 
 ### Code fingerprints
 
