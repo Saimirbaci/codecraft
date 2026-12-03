@@ -72,6 +72,7 @@ and the spec disagree); a bare id defined by several features under **Ambiguous 
 
 | Status | Meaning |
 |---|---|
+| **Inferred** | An agent drafted it from existing code and no human has confirmed it (`[inferred]`). Wins over every other state. |
 | **Spec changed** | Its text differs from the text recorded at the last sync. The code may no longer match. |
 | **Code changed** | The text is as recorded, but the code that points at it differs from the code recorded at the last sync. The spec may no longer describe the code. |
 | **Unlinked** | No code points at it. |
@@ -83,6 +84,34 @@ It records the requirement's text and the code that points at it. The fingerprin
 so re-wrapping a paragraph is not a change. The baseline is `.codecraft/spec-state.json`: private to
 the checkout, not committed, so each clone starts with everything *Linked* or *Unlinked*. Unreadable
 or hostile state files read as empty. A spec change wins over a code change in the chip.
+
+## Inferred requirements and evidence
+
+A requirement an agent drafted from existing code is **inferred** until a human confirms it. It
+carries a tag that is not part of its wording:
+
+```markdown
+## REQ-4: Lockout [inferred]
+IF there are five failures THEN THE SYSTEM SHALL lock the account.
+- Evidence: src/auth.rs: fn sign_in
+- Evidence: src/lock.rs
+
+- REQ-5 [inferred]: WHEN a file is saved THE SYSTEM SHALL format it.
+  - Evidence: src/save.rs: fn save_document
+```
+
+- **Tag**: `[inferred]` (any case). In heading form it trails the heading; in bullet form it
+  directly follows the id. It is not part of the title, the text or the fingerprint, so
+  confirming a requirement (deleting the tag, or `confirm_requirement` in `codecraft_spec`) never
+  makes it *Spec changed*.
+- **Evidence**: list items `- Evidence: <path>` or `- Evidence: <path>: <symbol>` in the
+  requirement's body (split at the first `: `; the symbol is a name or a signature such as
+  `fn sign_in`). They are metadata: not part of the text or the fingerprint, and ignored inside
+  code fences. At most 20 per requirement, a path of at most 512 and a symbol of at most 200
+  characters; malformed or longer entries are ignored without a diagnostic.
+- **Status**: *Inferred* (`inferred` in `spec.list`/`spec.show`, which also carry `inferred` and
+  `evidence`) is reported before every other state, whatever the links or the last sync. Editing an
+  inferred requirement keeps its tag and its evidence lines.
 
 ### Code fingerprints
 
@@ -198,6 +227,48 @@ with Agent*. The row then carries a chip such as `Implement · reviewing` that o
 
 Not built: starting either by itself when a requirement or its code changes. That would be a
 setting, off by default; today every run starts from a click or a command.
+
+## Bootstrapping a spec from code
+
+For a project that has code but no spec, an agent can draft one. Nothing here writes code: the agent
+writes only under `specs/<feature>/`, and CodeCraft inserts the `// spec: REQ-n` markers itself.
+
+**The brief** (`codecraft_spec::bootstrap_prompt`) is built from an inventory
+(`codecraft_spec::inventory`: public items, tests and README headings, capped at 500 / 500 / 200 and
+listed at most 120 per list with a `(+N more)` line). It tells the agent to read tests first, then docs,
+then code as evidence; to write at most about 15 requirements in EARS form, one observable behaviour
+each, with ids continuing from `REQ-<first number>`; to flag unclear or suspicious behaviour on an
+`Open question:` line instead of inventing intent; and to touch nothing outside `specs/<feature>/`.
+With `extend`, it only appends requirements for public items no reference covers yet and never
+rewords existing ones.
+
+**Inferred requirements and evidence.** Every drafted requirement is tagged `[inferred]` in its heading
+and cites where it comes from, one line per piece of evidence, exactly:
+
+```markdown
+## REQ-7: Saving [inferred]
+WHEN the user saves a document, THE SYSTEM SHALL write it to disk.
+- Evidence: src/save.rs: pub fn save(doc: &Document)
+- Evidence: tests/save.rs: saves_the_document
+```
+
+`<path>` is relative to the project root; `<symbol>` is an item name or its signature. Placing a marker
+(`codecraft_spec::insert_marker`) puts `// spec: REQ-7` (or `#` / `--` by file type) on the line above
+the item, above its doc comments and attributes or decorators, with the item's indentation and the
+file's line endings. It is idempotent, and it refuses (changes nothing) when the symbol is missing, matches
+several items or the file type has no known comment syntax.
+
+**`specs/config.toml`** (`codecraft_spec::parse_config` / `render_config`) holds a few optional
+`key = "value"` lines; a missing file, unknown key or bad value means the default:
+
+| Key | Values | Default |
+|---|---|---|
+| `mode` | `off`, `assist`, `driven` | `off` |
+| `verification` | `tests`, `strong`, `formal` | `tests` |
+| `autonomy` | `manual`, `guided`, `autonomous` | `guided` |
+| `max_rounds` | 1 to 10 | `3` |
+
+The commands that use all this (`spec.bootstrap`, `spec.link`, `spec.confirm`) come in the next step.
 
 ## How it works
 

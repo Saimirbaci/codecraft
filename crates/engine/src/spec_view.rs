@@ -471,6 +471,7 @@ pub(crate) fn pump(s: &mut Session) -> bool {
 
 fn status_name(st: sp::SpecStatus) -> &'static str {
     match st {
+        sp::SpecStatus::Inferred => "inferred",
         sp::SpecStatus::SpecChanged => "specChanged",
         sp::SpecStatus::CodeChanged => "codeChanged",
         sp::SpecStatus::Unlinked => "unlinked",
@@ -494,6 +495,8 @@ fn feature_json(s: &Session, f: &sp::Feature) -> Value {
                 "title": r.display_title(),
                 "status": status_name(s.spec.status_of(f, r)),
                 "ears": r.ears,
+                "inferred": r.inferred,
+                "evidence": r.evidence,
                 "line": r.line,
                 "links": s.spec.index.links_of(&f.name, &r.id).len(),
                 "codeChanges": s.spec.code_changes_of(&f.name, &r.id).len(),
@@ -558,6 +561,8 @@ fn show_json(s: &Session, p: &Value) -> CmdResult {
         "line": r.line,
         "endLine": r.end_line,
         "hash": r.hash,
+        "inferred": r.inferred,
+        "evidence": r.evidence,
         "syncedHash": s.spec.baseline.requirements.get(&sp::requirement_key(&f.name, &r.id)),
         "links": s.spec.index.links_of(&f.name, &r.id),
         "codeChanges": s.spec.code_changes_of(&f.name, &r.id),

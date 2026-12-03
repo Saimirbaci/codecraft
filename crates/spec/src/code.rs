@@ -517,7 +517,7 @@ fn extent_indent(lines: &[&str], start: usize) -> Option<Extent> {
 }
 
 /// An item's name: its code up to the body, whitespace collapsed and shortened.
-fn signature(code: &str, syntax: Syntax) -> String {
+pub(crate) fn signature(code: &str, syntax: Syntax) -> String {
     let head = match syntax {
         Syntax::Indent => code.lines().next().unwrap_or(""),
         Syntax::Rust | Syntax::CLike => code.split(['{', ';']).next().unwrap_or(""),

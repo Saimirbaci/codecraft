@@ -186,6 +186,9 @@ pub fn code_changes(synced: Option<&BTreeMap<String, String>>, now: &[CodeItem])
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SpecStatus {
+    /// Drafted from code by an agent (`[inferred]`) and not yet confirmed by a human; wins over
+    /// every other state.
+    Inferred,
     /// Its text changed since the last sync: the code may no longer match (needs implementing).
     SpecChanged,
     /// The code that points at it changed since the last sync (the spec did not): the spec may no
@@ -203,6 +206,7 @@ pub enum SpecStatus {
 /// at the last sync, if any; `code_changed`: the code differs from the code recorded then.
 pub fn status(req: &Requirement, links: usize, synced: Option<&str>, code_changed: bool) -> SpecStatus {
     match synced {
+        _ if req.inferred => SpecStatus::Inferred,
         Some(h) if h != req.hash => SpecStatus::SpecChanged,
         Some(_) if code_changed => SpecStatus::CodeChanged,
         _ if links == 0 => SpecStatus::Unlinked,
@@ -332,5 +336,25 @@ mod tests {
         assert_eq!(changes[2].line, None);
         assert!(code_changes(Some(&BTreeMap::new()), &[]).is_empty());
         assert_eq!(code_changes(Some(&BTreeMap::new()), &now).len(), 3, "everything is new after an empty snapshot");
+    }
+}
+
+#[cfg(test)]
+mod inferred_tests {
+    use super::*;
+    use crate::feature::parse_feature;
+
+    #[test]
+    fn inferred_wins_over_every_other_state() {
+        let text = "## REQ-1: T [inferred]\nTHE SYSTEM SHALL x.\n";
+        let f = parse_feature("a", PathBuf::from("a"), Some(text), None, None);
+        let r = &f.requirements[0];
+        assert!(r.inferred);
+        let h = r.hash.as_str();
+        for (links, synced, changed) in
+            [(0, None, false), (2, None, false), (2, Some(h), false), (2, Some("0"), true), (0, Some(h), true)]
+        {
+            assert_eq!(status(r, links, synced, changed), SpecStatus::Inferred);
+        }
     }
 }

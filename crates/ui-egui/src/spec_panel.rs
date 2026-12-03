@@ -18,6 +18,7 @@ use crate::{UiState, run_command};
 /// What the status chip says and which theme colour it uses.
 fn chip(theme: &Theme, status: SpecStatus) -> (&'static str, Color32) {
     match status {
+        SpecStatus::Inferred => ("Inferred", theme.warning),
         SpecStatus::SpecChanged => ("Spec changed", theme.warning),
         SpecStatus::CodeChanged => ("Code changed", theme.vcs_modified),
         SpecStatus::Unlinked => ("Unlinked", theme.text_muted),
@@ -318,7 +319,7 @@ fn summary(ui: &mut egui::Ui, s: &Session, theme: &Theme) {
                 SpecStatus::SpecChanged => changed += 1,
                 SpecStatus::CodeChanged => code_changed += 1,
                 SpecStatus::Unlinked => unlinked += 1,
-                SpecStatus::Linked | SpecStatus::InSync => {}
+                SpecStatus::Inferred | SpecStatus::Linked | SpecStatus::InSync => {}
             }
         }
     }
