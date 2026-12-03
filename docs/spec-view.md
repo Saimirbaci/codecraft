@@ -199,6 +199,34 @@ back before it is applied: text that would split a requirement, add another one 
 bullet has no title. Editing the text of a synced requirement makes it *Spec changed*, which is
 the point: the code now has to catch up.
 
+### Drafting, linking, confirming and settings
+
+Everything below is a button you press in the view; nothing starts, prompts or polls at project
+open, and with the default config (`mode = off`) a project that has specs looks exactly as before.
+
+- **Draft Spec from Code…** is in the empty state (next to *New Spec…*), in the context menu of a
+  directory in the Project view (scope = that directory) and, as **Extend from code…**, in the
+  context menu of a feature header (`extend: true`). It opens an inline form (directory, default the
+  project root; feature name, default the one the engine picks) whose *Start Drafting* runs
+  `spec.bootstrap` in review mode with the first installed agent. A refusal (name taken, no agent)
+  is written in the form.
+- **Draft · preparing / working / reviewing / failed** is the chip of a draft (`bootstraps[]` in
+  `spec.list`), in the style of the Implement and Reconcile chips; it opens the job in the Agent
+  tool window, and a failure shows its `error` under it. Once the feature exists and the job is not
+  working, **Check draft** runs `spec.verifyDraft` once (press it again to re-check; there is no
+  polling) and shows the counts, `coverage covered/total` and collapsible lists: *Without evidence*,
+  *Bad evidence* (id, path, symbol, reason; click opens the path) and *Not in EARS form*. The same
+  check is **Check Draft** in the feature header's menu.
+- **Link Evidence** (requirement menu, only with evidence) and **Link All Evidence** (feature header)
+  run `spec.link`; **Confirm** (requirement menu, only when inferred) runs `spec.confirm`;
+  **Confirm All Inferred…** first asks "I have read these N requirements" in an inline form, since
+  it is a human decision. The result is one quiet line; "still being scanned" is shown as a wait,
+  not an error. The ◇ toggle of a requirement with evidence lists `path:symbol` (click opens the file).
+- **Spec-driven** (collapsed, at the bottom) shows `specs/config.toml` as combo boxes for Mode (off,
+  assist, driven), Verification, Autonomy and Max rounds; each change runs `spec.setConfig`. While
+  Mode is off it says so in one line. In this version `assist` and `driven` only add a drafting
+  hint to the empty state; they never start anything.
+
 ## Implement and Reconcile
 
 Both hand one requirement to a coding agent as an **ordinary agent job**, the one `agent.start`

@@ -12,6 +12,7 @@ use codecraft_engine::agents::{JobId, JobStatus};
 use codecraft_engine::spec_view::{self, AgentWork};
 use codecraft_spec::{CodeChangeKind, EarsKind, Feature, Requirement, Severity, SpecStatus, TaskState};
 
+use crate::spec_draft_ui::{self, Draft};
 use crate::theme::Theme;
 use crate::{UiState, run_command};
 
@@ -186,6 +187,15 @@ pub fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     let mut editing =
         Editing { editor: ui.data(|d| d.get_temp(editor_id)).unwrap_or(None), outcome: None, open_job: None };
 
+    let mut draft = spec_draft_ui::load(ui.ctx());
+    if has_project {
+        let now = ui.input(|i| i.time);
+        draft.refresh(s, now);
+        if draft.working() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        }
+    }
+
     let mut just_opened = false;
     ui.horizontal(|ui| {
         if ui
@@ -241,26 +251,33 @@ pub fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
         }
     }
 
+    let mut new_spec_from_empty = false;
     if !has_project {
         ui.label(RichText::new("Open a project to see its specs.").color(theme.text_muted));
     } else {
+        draft.top(ui, s, &theme);
         if !s.spec.features.is_empty() {
             summary(ui, s, &theme);
         }
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            draft.pending_rows(ui, s, &theme);
             if s.spec.features.is_empty() {
                 if s.spec.scanned() {
-                    empty_state(ui, &theme);
+                    new_spec_from_empty = draft.empty_state(ui, &theme);
                 } else {
                     ui.label(RichText::new("Scanning…").color(theme.text_muted));
                 }
             }
             for f in &s.spec.features {
-                feature_section(ui, s, &theme, f, &mut cmds, &mut editing);
+                feature_section(ui, s, &theme, f, &mut cmds, &mut editing, &mut draft);
             }
             reference_problems(ui, s, &theme, &mut cmds);
             unspecified_code(ui, s, &theme, &mut cmds);
+            draft.settings(ui, &theme);
         });
+        if new_spec_from_empty {
+            ui.data_mut(|d| d.insert_temp(adding_id, true));
+        }
     }
     match (editing.outcome, editing.editor.as_mut()) {
         (Some(Outcome::Cancel), _) => editing.editor = None,
@@ -294,19 +311,12 @@ pub fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
         st.agent.selected = Some(JobId(job));
     }
     ui.data_mut(|d| d.insert_temp(notice_id, notice));
-}
-
-fn empty_state(ui: &mut egui::Ui, theme: &Theme) {
-    ui.add_space(4.0);
-    ui.label(RichText::new("No specs yet.").strong());
-    ui.label(
-        RichText::new(
-            "A spec is a folder specs/<feature>/ with requirements.md, design.md and tasks.md. \
-             Requirements have ids (REQ-1); code points at them with `// spec: REQ-1` or #[spec(\"REQ-1\")].",
-        )
-        .color(theme.text_muted)
-        .small(),
-    );
+    draft.run(s);
+    if let Some(job) = draft.open_job.take() {
+        s.ws.layout.show(codecraft_workspace::ToolWindowId::Agent);
+        st.agent.selected = Some(JobId(job));
+    }
+    spec_draft_ui::store(ui.ctx(), draft);
 }
 
 /// One line of totals, so a glance says whether anything needs attention.
@@ -343,7 +353,15 @@ fn summary(ui: &mut egui::Ui, s: &Session, theme: &Theme) {
     ui.label(RichText::new(text).color(theme.text_muted).small());
 }
 
-fn feature_section(ui: &mut egui::Ui, s: &Session, theme: &Theme, f: &Feature, cmds: &mut Cmds, editing: &mut Editing) {
+fn feature_section(
+    ui: &mut egui::Ui,
+    s: &Session,
+    theme: &Theme,
+    f: &Feature,
+    cmds: &mut Cmds,
+    editing: &mut Editing,
+    draft: &mut Draft,
+) {
     let (done, total) = f.task_progress();
     let mut header = f.name.clone();
     if total > 0 {
@@ -383,11 +401,12 @@ fn feature_section(ui: &mut egui::Ui, s: &Session, theme: &Theme, f: &Feature, c
                 ui.label(RichText::new("No requirements yet (## REQ-1: Title).").color(theme.text_muted).small());
             }
             for r in &f.requirements {
-                requirement_row(ui, s, theme, f, r, cmds, editing);
+                requirement_row(ui, s, theme, f, r, cmds, editing, draft);
             }
             if let Some(ed) = editing.editor.as_mut().filter(|e| e.target == Target::New { feature: f.name.clone() }) {
                 editing.outcome = editor_form(ui, theme, ed).or(editing.outcome);
             }
+            draft.feature_extras(ui, s, theme, f);
             for d in f.diagnostics.iter().filter(|d| d.severity >= Severity::Warning) {
                 let color = if d.severity == Severity::Error { theme.error } else { theme.warning };
                 let text = if d.line > 0 {
@@ -407,9 +426,11 @@ fn feature_section(ui: &mut egui::Ui, s: &Session, theme: &Theme, f: &Feature, c
             cmds.push(("spec.markSynced", json!({ "feature": f.name })));
             ui.close();
         }
+        draft.feature_menu(ui, f);
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn requirement_row(
     ui: &mut egui::Ui,
     s: &Session,
@@ -418,6 +439,7 @@ fn requirement_row(
     r: &Requirement,
     cmds: &mut Cmds,
     editing: &mut Editing,
+    draft: &mut Draft,
 ) {
     let status = s.spec.status_of(f, r);
     let (label, color) = chip(theme, status);
@@ -472,13 +494,16 @@ fn requirement_row(
                 cmds.push(("spec.reconcile", json!({ "feature": f.name, "id": r.id })));
                 ui.close();
             }
+            draft.requirement_menu(ui, f, r);
         });
-        let has_toggle = !links.is_empty() || !changes.is_empty() || !tasks.is_empty();
+        let has_toggle = !links.is_empty() || !changes.is_empty() || !tasks.is_empty() || !r.evidence.is_empty();
         if has_toggle || agent.is_some() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if has_toggle {
                     let done = tasks.iter().filter(|t| t.state == TaskState::Done).count();
-                    let label = if links.is_empty() {
+                    let label = if links.is_empty() && tasks.is_empty() && !r.evidence.is_empty() {
+                        format!("◇ {}", r.evidence.len())
+                    } else if links.is_empty() {
                         format!("☰ {done}/{}", tasks.len())
                     } else {
                         format!("⛓ {}", links.len())
@@ -528,6 +553,25 @@ fn requirement_row(
                     .clicked()
                 {
                     cmds.push(("spec.openLink", json!({ "path": l.path, "line": l.line })));
+                }
+            });
+        }
+        for e in &r.evidence {
+            ui.horizontal(|ui| {
+                ui.add_space(28.0);
+                let text = match &e.symbol {
+                    Some(sym) => format!("evidence {}:{sym}", e.path),
+                    None => format!("evidence {}", e.path),
+                };
+                let label = egui::Label::new(RichText::new(text).monospace().small().color(theme.link))
+                    .truncate()
+                    .sense(Sense::click());
+                if ui.add(label).on_hover_text("Open the file").clicked() {
+                    let path = match s.project_root() {
+                        Some(root) => root.join(&e.path),
+                        None => std::path::PathBuf::from(&e.path),
+                    };
+                    cmds.push(("spec.openLink", json!({ "path": path, "line": 1 })));
                 }
             });
         }
