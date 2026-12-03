@@ -73,6 +73,8 @@ pub enum AgentWork {
     Implement,
     /// Propose an edit to a requirement the code has moved away from.
     Reconcile,
+    /// Draft the requirements of a feature from existing code (`spec.bootstrap`).
+    Bootstrap,
 }
 
 impl AgentWork {
@@ -80,6 +82,7 @@ impl AgentWork {
         match self {
             Self::Implement => "implement",
             Self::Reconcile => "reconcile",
+            Self::Bootstrap => "bootstrap",
         }
     }
 }
@@ -96,6 +99,9 @@ pub struct SpecState {
     pub features: Vec<sp::Feature>,
     /// The latest agent job started for each requirement (by [`sp::requirement_key`]).
     pub jobs: BTreeMap<String, SpecJob>,
+    /// The latest drafting job of each feature (`spec.bootstrap`).
+    pub bootstraps: BTreeMap<String, SpecJob>,
+    pub(crate) boot: crate::spec_bootstrap::BootState,
     /// References in code, by file.
     pub files: BTreeMap<PathBuf, Vec<sp::CodeLink>>,
     /// Files that ask for their public API to be specified (`// spec: required`), with the public
@@ -464,6 +470,7 @@ pub(crate) fn pump(s: &mut Session) -> bool {
         s.spec.rebuild_index();
         changed = true;
     }
+    changed |= crate::spec_bootstrap::pump(s);
     changed
 }
 
@@ -519,6 +526,7 @@ fn feature_json(s: &Session, f: &sp::Feature) -> Value {
         "design": f.design,
         "tasks": { "done": done, "total": total },
         "diagnostics": f.diagnostics,
+        "bootstrapJob": crate::spec_bootstrap::job_json(s, &f.name),
     })
 }
 
@@ -537,6 +545,7 @@ fn list_json(s: &Session) -> Value {
         "specDir": root.as_ref().map(|r| r.join(sp::SPEC_DIR)),
         "config": crate::spec_confirm::config_json(root.as_deref()),
         "features": s.spec.features.iter().map(|f| feature_json(s, f)).collect::<Vec<_>>(),
+        "bootstraps": crate::spec_bootstrap::list_json(s),
         "counts": counts,
         "codeReferences": s.spec.link_count(),
         "unspecified": { "files": s.spec.required.len(), "items": s.spec.unspecified_count() },
@@ -573,7 +582,7 @@ fn show_json(s: &Session, p: &Value) -> CmdResult {
 }
 
 /// Start the scan if none ran for the open project (a command that reads the results).
-fn ensure_scan(s: &mut Session) {
+pub(crate) fn ensure_scan(s: &mut Session) {
     let current = s.ws.project.as_ref().map(|p| p.root.clone());
     if current.is_some() && (!s.spec.started || s.spec.project != current) {
         refresh(s);
@@ -828,7 +837,7 @@ fn agent_target<'a>(
 }
 
 /// The agent to run: the one asked for, else the first installed that can run `mode`.
-fn pick_backend(s: &mut Session, p: &Value, mode: AgentMode) -> Result<Backend, CommandError> {
+pub(crate) fn pick_backend(s: &mut Session, p: &Value, mode: AgentMode) -> Result<Backend, CommandError> {
     if let Some(id) = opt_str(p, "backend") {
         return Backend::from_id(id).ok_or_else(|| {
             CommandError::BadParams(format!("unknown backend `{id}` (claude, codex, grok, antigravity)"))
@@ -889,10 +898,12 @@ fn start_agent(s: &mut Session, p: &Value, work: AgentWork) -> CmdResult {
             }
             sp::reconcile_prompt(&root, &feature, req, &changes, &links)
         }
+        AgentWork::Bootstrap => return Err(CommandError::Failed("use spec.bootstrap".into())),
     };
     let verb = match work {
         AgentWork::Implement => "Implement",
         AgentWork::Reconcile => "Reconcile",
+        AgentWork::Bootstrap => "Draft",
     };
     let title: String = format!("{verb} {key}: {}", req.display_title()).chars().take(90).collect();
     let id = agents::start(

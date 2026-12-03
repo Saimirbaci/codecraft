@@ -159,10 +159,12 @@ changed*; the link rows list them. Limits:
 | `spec.setConfig {mode?, verification?, autonomy?, maxRounds?}` | Merge into `specs/config.toml` (atomic; through the editor when open). Bad values are refused naming the allowed ones |
 | `spec.implement {feature, id? \| task?, backend?, mode?}` | Hand a requirement (or the requirement a task names) to a coding agent; returns the job. See *Implement and Reconcile* |
 | `spec.reconcile {feature, id, backend?, mode?}` | For "Code changed": an agent classifies the change and proposes the edit to the spec |
+| `spec.bootstrap {path?, feature?, extend?, backend?, mode?}` | Hand the code under `path` to an agent that drafts `specs/<feature>/requirements.md`; answers `{pending: true, feature, ...}`. See *Drafting* |
+| `spec.verifyDraft {feature}` | Deterministic check of a drafted feature: evidence that is missing, outside the project or names no (or several) items, requirements without evidence or not in EARS form, coverage of the public items |
 
-Lines in results are 1-based. Agent capability: `spec.list/show/open/openLink/refresh/unspecified/config` are `read`;
+Lines in results are 1-based. Agent capability: `spec.list/show/open/openLink/refresh/unspecified/config/verifyDraft` are `read`;
 `spec.new`, `spec.link`, `spec.markSynced`, `spec.addRequirement`, `spec.editRequirement` and `spec.setTask`
-need `write`. `spec.implement` and `spec.reconcile` start agents, so an agent may not run them
+need `write`. `spec.implement`, `spec.reconcile` and `spec.bootstrap` start agents, so an agent may not run them
 (the same rule as `agent.start`); `spec.confirm` and `spec.setConfig` are human decisions (confirming inferred requirements, switching mode or autonomy), so an agent may not run them either. `spec.list` and `spec.show` carry `agentJob` for each requirement:
 `{id, kind: implement|reconcile, status, backend, mode, working}` or `null`.
 
@@ -272,7 +274,36 @@ several items or the file type has no known comment syntax.
 | `autonomy` | `manual`, `guided`, `autonomous` | `guided` |
 | `max_rounds` | 1 to 10 | `3` |
 
-The commands that use all this (`spec.bootstrap`, `spec.link`, `spec.confirm`) come in the next step.
+### Drafting (`spec.bootstrap`, `spec.verifyDraft`)
+
+`spec.bootstrap {path?, feature?, extend?, backend?, mode?}` validates at once and answers
+`{pending: true, feature, scope, backend, mode, extend}`: `path` is a project directory (default the
+root; `..`, absolute paths and symlinks leaving the project, and `specs/` are refused), `feature` names
+`specs/<feature>/` (default: the directory's name, or the project's, slugged). The feature must not
+exist yet unless `extend: true` (then it must). A feature with a drafting job still preparing or working
+is refused. The files under `path` are read on a **worker thread** with the project tree's ignore rules
+(no `target/`, `.git`, `.codecraft/`, `specs/`, hidden, binary or over-1-MiB files; at most 5000 files
+and 64 MiB), the inventory and the brief are built there, and `pump()` then starts the ordinary agent
+job `Draft spec: <feature>` (default **review** mode, same backend choice as `spec.implement`). Ids in
+the brief continue from the next free `REQ-n` across all features. CodeCraft creates no file: the agent
+creates `specs/<feature>/`.
+
+The outcome is read from `spec.list`: `bootstraps[]`, one entry per feature drafted in this session,
+`{feature, scope, backend, mode, extend, job, session, counts: {files, publicItems, tests}, error,
+bootstrapJob}`, and `bootstrapJob` (the shape of `agentJob`, `kind: "bootstrap"`; `status: preparing`
+before the job exists, `failed` with `error` when it could not start) on each feature. Agents may not
+call it (it starts agents, like `spec.implement`).
+
+`spec.verifyDraft {feature}` (read) checks the draft on disk, with no agent: `{feature, requirements,
+inferred, withoutEvidence: [ids], badEvidence: [{id, path, symbol, reason}], notEars: [ids], coverage:
+{covered, total}, unchecked, diagnostics}`. Evidence is bad when the path does not exist, is not a text
+file, or resolves outside the project, or when the symbol matches no item or several (the same lookup
+`insert_marker` uses). `withoutEvidence` and `notEars` look at `[inferred]` requirements. Coverage counts
+the public items of the evidence files that a requirement's evidence symbol names or a `// spec:`
+reference covers. At most 200 evidence files are read (the rest count in `unchecked`); bad content is
+reported, never an error.
+
+`spec.link` puts the markers in from the evidence and `spec.confirm` drops the `[inferred]` tags once a human has read them.
 
 ## How it works
 

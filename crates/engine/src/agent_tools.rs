@@ -419,6 +419,7 @@ const READ_COMMANDS: &[&str] = &[
     "spec.refresh",
     "spec.show",
     "spec.unspecified",
+    "spec.verifyDraft",
     "test.summary",
     "test.tree",
     // QA M15: the playbook's `vcs.status` (and the other repository queries) needed `write`.
@@ -485,7 +486,7 @@ pub fn command_capability(id: &str) -> Option<Capability> {
     if id.starts_with("agentAccess.")
         || id.starts_with("agent.")
         // These start agents of their own.
-        || matches!(id, "spec.implement" | "spec.reconcile")
+        || matches!(id, "spec.implement" | "spec.reconcile" | "spec.bootstrap")
         // Human decisions: confirming inferred requirements, switching the spec mode or autonomy.
         || matches!(id, "spec.confirm" | "spec.setConfig")
         || id.starts_with("ide.")

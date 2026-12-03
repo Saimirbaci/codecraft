@@ -138,6 +138,7 @@ pub mod settings;
 mod settings_cmds;
 pub mod snippet;
 mod spec_confirm;
+mod spec_bootstrap;
 pub mod spec_view;
 mod split_cmds;
 pub mod sql_lang;
