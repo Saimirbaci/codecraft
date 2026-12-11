@@ -371,6 +371,7 @@ fn grid(ui: &mut Ui, s: &mut Session, st: &mut UiState, theme: &Theme, actions: 
         ui.memory_mut(|mem| mem.request_focus(id));
     }
     let focused = ui.memory(|mem| mem.has_focus(id));
+    drop_files(ui, rect, focused || hover_pos.is_some_and(|p| rect.contains(p)), theme, actions);
     let Some(tab) = s.terminal.tabs.get_mut(active) else { return };
     if focused != st.terminal.was_focused {
         st.terminal.was_focused = focused;
@@ -632,6 +633,34 @@ fn grid(ui: &mut Ui, s: &mut Session, st: &mut UiState, theme: &Theme, actions: 
                 actions.push(Action::Command("terminal.close", json!({ "tab": tab_id })));
             }
         });
+    }
+}
+
+/// Files dragged in from Finder: their paths are typed into the terminal, as macOS terminals do
+/// (so `claude` attaches a dropped screenshot). The terminal takes them before the editor area
+/// opens them. An OS drag reports no pointer position, so `target` is "the terminal has keyboard
+/// focus, or the last known pointer is over it".
+fn drop_files(ui: &mut Ui, rect: Rect, target: bool, theme: &Theme, actions: &mut Vec<Action>) {
+    if !target {
+        return;
+    }
+    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        // Above the cells, which paint later in the frame.
+        let layer = egui::LayerId::new(egui::Order::Foreground, grid_id().with("drop"));
+        let painter = ui.ctx().layer_painter(layer).with_clip_rect(rect);
+        painter.rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(2.0, theme.accent), egui::StrokeKind::Inside);
+        painter.text(
+            rect.center_top() + egui::vec2(0.0, 6.0),
+            egui::Align2::CENTER_TOP,
+            "Drop to insert the paths",
+            FontId::proportional(13.0),
+            theme.accent,
+        );
+    }
+    let dropped = ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+    let paths: Vec<String> = dropped.iter().map(|f| f.path().to_string_lossy().into_owned()).collect();
+    if !paths.is_empty() {
+        actions.push(Action::Command("terminal.pastePaths", json!({ "paths": paths })));
     }
 }
 

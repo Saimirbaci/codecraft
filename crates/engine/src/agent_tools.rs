@@ -632,7 +632,7 @@ fn remote_reason(s: &mut Session, name: &str, args: &Value) -> Option<String> {
         let terminal = command.is_some_and(|id| {
             id == "terminal.newRemote"
                 || (id == "terminal.new" && params.get("command").is_none_or(Value::is_null))
-                || (matches!(id, "terminal.sendText" | "terminal.sendKey" | "terminal.paste" | "terminal.close")
+                || (matches!(id, "terminal.sendText" | "terminal.sendKey" | "terminal.paste" | "terminal.pastePaths" | "terminal.close")
                     && params
                         .get("tab")
                         .and_then(Value::as_u64)
