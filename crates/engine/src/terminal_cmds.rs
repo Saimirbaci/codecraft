@@ -131,6 +131,32 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             },
         ),
         spec(
+            "terminal.pastePaths",
+            "Paste Paths into Terminal",
+            None,
+            "{paths: [string], tab?: int} — shell-quoted and space-separated, with a trailing space, as \
+             dropping files on a terminal does (TUIs such as `claude` attach dropped images this way)",
+            Context::Global,
+            has_tab,
+            |s, p| {
+                let paths = match p.get("paths") {
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .map(|v| v.as_str().ok_or_else(|| CommandError::BadParams("`paths` must be strings".into())))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => return Err(CommandError::BadParams("`paths` must be an array of strings".into())),
+                };
+                let text = quote_paths(&paths);
+                let i = live_tab_index(s, p)?;
+                if !text.is_empty()
+                    && let Some(t) = s.terminal.tabs.get(i)
+                {
+                    t.term.paste(&text);
+                }
+                Ok(json!({ "text": text }))
+            },
+        ),
+        spec(
             "terminal.copy",
             "Copy Terminal Selection",
             None,
@@ -288,6 +314,30 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             },
         ),
     ]
+}
+
+/// Paths as a terminal types them when files are dropped on it (Terminal.app, iTerm2): each
+/// shell-escaped with backslashes, separated and followed by a space. A path with a control
+/// character is single-quoted instead (a backslash-newline would continue the line).
+pub(crate) fn quote_paths(paths: &[&str]) -> String {
+    let mut out = String::new();
+    for path in paths.iter().filter(|p| !p.is_empty()) {
+        if path.chars().any(char::is_control) {
+            out.push('\'');
+            out.push_str(&path.replace('\'', "'\\''"));
+            out.push('\'');
+        } else {
+            for c in path.chars() {
+                let plain = c.is_alphanumeric() || !c.is_ascii() || "_-./,:+@%=".contains(c);
+                if !plain {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        }
+        out.push(' ');
+    }
+    out
 }
 
 fn has_tab(s: &Session) -> Result<(), String> {
@@ -490,4 +540,22 @@ pub(crate) fn claude_tab(s: &mut Session, resume: Option<&str>, base: NewTab) ->
         claude: Some(session),
         ..base
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_paths;
+
+    #[test]
+    fn dropped_paths_are_shell_escaped() {
+        assert_eq!(quote_paths(&["/tmp/shot.png"]), "/tmp/shot.png ");
+        assert_eq!(
+            quote_paths(&["/Users/me/Screenshot 2026-12-11 at 10.00.00.png", "/tmp/a(1)&b's.jpg"]),
+            "/Users/me/Screenshot\\ 2026-12-11\\ at\\ 10.00.00.png /tmp/a\\(1\\)\\&b\\'s.jpg "
+        );
+        assert_eq!(quote_paths(&["/tmp/café ☕.png"]), "/tmp/café\\ ☕.png ");
+        assert_eq!(quote_paths(&["/tmp/a\nb's"]), "'/tmp/a\nb'\\''s' ");
+        assert_eq!(quote_paths(&["", "/x"]), "/x ");
+        assert_eq!(quote_paths(&[]), "");
+    }
 }

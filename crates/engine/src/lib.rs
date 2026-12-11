@@ -495,7 +495,7 @@ impl Session {
 
     /// Run a command by id. Never panics: a panic inside a command is caught and reported.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
-        if self.remote.project.is_some() && (id.starts_with("editor.") || matches!(id, "terminal.sendText" | "terminal.sendKey" | "terminal.paste" | "file.open")) {
+        if self.remote.project.is_some() && (id.starts_with("editor.") || matches!(id, "terminal.sendText" | "terminal.sendKey" | "terminal.paste" | "terminal.pastePaths" | "file.open")) {
             self.remote.note_activity();
         }
         let independent = id.starts_with("terminal.") || id == "remote.diagnostics" || id.starts_with("remote.host.");

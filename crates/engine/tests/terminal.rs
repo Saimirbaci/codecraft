@@ -315,3 +315,29 @@ fn links_resolve_against_the_tab_directory() {
     assert_eq!(s.terminal.resolve_path(9, "main.rs", Some(&root.join("src"))), Some(root.join("src/main.rs")));
     s.shutdown();
 }
+
+#[test]
+fn dropped_paths_reach_the_shell_as_single_words() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut s = session(&root);
+    assert!(s.execute("terminal.pastePaths", &json!({ "paths": ["/x"] })).is_err(), "no terminal yet");
+    let a = tab_id(&s.execute("terminal.new", &Value::Null).unwrap());
+    assert!(matches!(
+        s.execute("terminal.pastePaths", &json!({ "paths": "/x" })),
+        Err(CommandError::BadParams(_))
+    ));
+    assert!(matches!(s.execute("terminal.pastePaths", &json!({ "paths": [1] })), Err(CommandError::BadParams(_))));
+
+    // What a screenshot dropped from Finder looks like, and a nastier one.
+    s.execute("terminal.sendText", &json!({ "tab": a, "text": "printf '<%s>' " })).unwrap();
+    let r = s
+        .execute(
+            "terminal.pastePaths",
+            &json!({ "tab": a, "paths": ["/tmp/Screenshot 2026-12-11 at 10.00.00.png", "/tmp/a(1)&b's $HOME;*.jpg"] }),
+        )
+        .unwrap();
+    assert!(r["text"].as_str().unwrap().ends_with(' '));
+    s.execute("terminal.sendText", &json!({ "tab": a, "text": "; echo\r" })).unwrap();
+    wait_text(&mut s, a, "</tmp/Screenshot 2026-12-11 at 10.00.00.png></tmp/a(1)&b's $HOME;*.jpg>");
+}

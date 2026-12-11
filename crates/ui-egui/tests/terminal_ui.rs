@@ -176,3 +176,55 @@ fn shift_enter_sends_a_line_feed() {
     h.key_press(Key::Enter);
     settle(&mut h, "the bytes of Shift+Enter, Enter", |a| screen_has_line(a, "bytes: 0a 0d"));
 }
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+fn drop_file(h: &mut Harness<'_, App>, path: &std::path::Path) {
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(path.to_path_buf())));
+    h.run_steps(2);
+}
+
+#[test]
+fn files_dropped_on_the_focused_terminal_type_their_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shot = root.join("Screenshot 2026-12-11 at 10.00.00.png");
+    std::fs::write(&shot, b"\x89PNG").unwrap();
+    let open = root.clone();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |_| App::ephemeral(Some(open)));
+    h.run_steps(2);
+    h.state_mut().session.execute("terminal.new", &json!({})).unwrap();
+    settle(&mut h, "the shell prompt", |a| {
+        a.session.terminal.active_tab().is_some_and(|t| t.screen.text().contains('$'))
+    });
+    h.run_steps(2);
+    assert!(h.ctx.memory(|m| m.has_focus(egui::Id::new("codecraft-terminal-grid"))));
+
+    // As in `claude`: the path arrives as typed text, escaped for the shell; no editor opens.
+    type_text(&mut h, "printf '<%s>' ");
+    drop_file(&mut h, &shot);
+    type_text(&mut h, "; echo");
+    h.key_press(Key::Enter);
+    let line = format!("<{}>", shot.display());
+    settle(&mut h, "the dropped path", |a| screen_has_line(a, &line));
+    assert!(h.state().session.ws.tabs().is_empty(), "the drop did not open an editor");
+
+    // With the focus elsewhere (and no pointer over the terminal) a drop opens the file as before.
+    h.ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("codecraft-terminal-grid")));
+    h.run_steps(1);
+    let notes = root.join("notes.txt");
+    std::fs::write(&notes, "hi\n").unwrap();
+    drop_file(&mut h, &notes);
+    assert_eq!(h.state().session.ws.tabs().len(), 1, "opened in an editor");
+}
