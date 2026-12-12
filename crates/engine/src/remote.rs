@@ -1257,8 +1257,12 @@ pub(crate) fn pump(s: &mut Session) -> bool {
     changed
 }
 
+/// Someone is typing in a remote terminal: background SSH work (refreshing the mirror, starting
+/// the watcher, probing language servers) waits so keystrokes stay snappy. Only typing counts:
+/// output alone, such as a coding agent redrawing its screen, used to hold the refresh off for
+/// as long as the agent ran, so files created on the host never reached the project tree.
 pub(crate) fn interactive_busy(s: &Session) -> bool {
-    s.terminal.tabs.iter().any(|tab| tab.remote && tab.alive() && tab.term.recently_active(Duration::from_secs(3)))
+    s.terminal.tabs.iter().any(|tab| tab.remote && tab.alive() && tab.term.recently_typed(Duration::from_secs(3)))
 }
 
 type ReloadFiles = Vec<(PathBuf, String, Option<std::time::SystemTime>, Vec<(codecraft_workspace::DocId, u64)>)>;
