@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use codecraft_remote::quote::{quote_path, sh_quote};
 
+use crate::terminal_agents::Agent;
 use crate::terminal_shell::{
     BASHRC, CLAUDE_HOOK, CLAUDE_SHIM, ClaudeState, HEADER, ZPROFILE, ZSHENV, ZSHRC, parse_claude_state, valid_id,
 };
@@ -53,7 +54,9 @@ pub(crate) fn launch_script(key: &str, directory: &str) -> String {
     s.push_str(&format!("case $d in *[!A-Za-z0-9/_.-]*) {plain};; esac\n"));
     s.push_str("w() { printf '%s\\n' \"$2\" > \"$1\"; }\n");
     s.push_str("u=$(umask); umask 077\n");
-    let files: [(&str, &str); 6] = [
+    let shims: Vec<(String, String)> =
+        Agent::ALL.into_iter().map(|a| (format!("bin/{}", a.name()), a.shim())).collect();
+    let mut files: Vec<(&str, &str)> = vec![
         ("zsh/.zshenv", ZSHENV),
         ("zsh/.zprofile", ZPROFILE),
         ("zsh/.zshrc", ZSHRC),
@@ -61,6 +64,7 @@ pub(crate) fn launch_script(key: &str, directory: &str) -> String {
         ("bin/claude", CLAUDE_SHIM),
         ("claude-session-hook.sh", CLAUDE_HOOK),
     ];
+    files.extend(shims.iter().map(|(n, t)| (n.as_str(), t.as_str())));
     s.push_str("if mkdir -p \"$d/zsh\" \"$d/bin\" 2>/dev/null");
     for (name, text) in files {
         // The local copies of the executables start with a shebang.
@@ -72,6 +76,9 @@ pub(crate) fn launch_script(key: &str, directory: &str) -> String {
         s.push_str(&format!(" \\\n  && w \"$d/{name}\" {}", sh_quote(&text)));
     }
     s.push_str(" \\\n  && chmod 755 \"$d/bin/claude\" \"$d/claude-session-hook.sh\"");
+    for agent in Agent::ALL {
+        s.push_str(&format!(" \"$d/bin/{}\"", agent.name()));
+    }
     s.push_str(
         " \\\n  && printf '{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"/bin/sh %s/claude-session-hook.sh\"}]}]}}\\n' \"$d\" > \"$d/claude-settings.json\"",
     );
@@ -81,8 +88,11 @@ pub(crate) fn launch_script(key: &str, directory: &str) -> String {
     s.push_str("CODECRAFT_HISTFILE=\"$d/$k.history\"\n");
     s.push_str("CODECRAFT_CLAUDE_STATE=\"$d/$k.claude.json\"\n");
     s.push_str("CODECRAFT_CLAUDE_SETTINGS=\"$d/claude-settings.json\"\n");
+    s.push_str("CODECRAFT_AGENT_STATE=\"$d/$k.agent.json\"\n");
     s.push_str("CODECRAFT_TERMINAL_BIN=\"$d/bin\"\n");
-    s.push_str("export CODECRAFT_HISTFILE CODECRAFT_CLAUDE_STATE CODECRAFT_CLAUDE_SETTINGS CODECRAFT_TERMINAL_BIN\n");
+    s.push_str(
+        "export CODECRAFT_HISTFILE CODECRAFT_CLAUDE_STATE CODECRAFT_CLAUDE_SETTINGS CODECRAFT_AGENT_STATE CODECRAFT_TERMINAL_BIN\n",
+    );
     s.push_str("PATH=\"$d/bin:$PATH\"; export PATH\n");
     s.push_str("sh=${SHELL:-/bin/sh}\n");
     let session: String = key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
@@ -99,18 +109,20 @@ pub(crate) fn launch_script(key: &str, directory: &str) -> String {
 }
 
 /// Prints every tab's session record: a marker line (`key`, and 1 when the `claude` process
-/// still runs) followed by the record.
+/// still runs) followed by the record; then the other agents' start records and candidate
+/// session files ([`crate::terminal_agents::poll_section`]).
 pub(crate) fn poll_script() -> String {
-    format!(
+    let claude = format!(
         "d=\"$HOME/{REMOTE_DIR}\"\nfor f in \"$d\"/*.claude.json; do\n  [ -f \"$f\" ] || continue\n  k=${{f##*/}}; k=${{k%.claude.json}}\n  pid=$(sed -n 's/^{{\"pid\":\"\\([0-9][0-9]*\\)\".*/\\1/p' \"$f\" | head -n 1)\n  alive=0; [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null && alive=1\n  printf '%s %s %s\\n' '{MARKER}' \"$k\" \"$alive\"\n  head -c 65536 \"$f\"\ndone\n"
-    )
+    );
+    format!("{claude}{}", crate::terminal_agents::poll_section())
 }
 
 /// Removes a closed tab's files on the host.
 pub(crate) fn forget_script(key: &str) -> Option<String> {
     valid_id(key).then(|| {
         format!(
-            "d=\"$HOME/{REMOTE_DIR}\"; rm -f \"$d/{key}.history\" \"$d/{key}.claude.json\" \"$d/{key}.claude.json\".*\n"
+            "d=\"$HOME/{REMOTE_DIR}\"; rm -f \"$d/{key}.history\" \"$d/{key}.claude.json\" \"$d/{key}.claude.json\".* \"$d/{key}.agent.json\" \"$d/{key}.agent.json\".*\n"
         )
     })
 }
@@ -134,6 +146,9 @@ pub(crate) fn parse_poll(output: &str) -> Vec<(String, RemoteClaude)> {
             if let (Some(key), Some(alive)) = (words.next(), words.next()) {
                 current = Some((key.to_string(), alive == "1", String::new()));
             }
+        } else if line.starts_with("@@codecraft-") {
+            // Another section of the lookup (the other agents).
+            finish(current.take());
         } else if let Some((_, _, text)) = current.as_mut() {
             text.push_str(line);
             text.push('\n');

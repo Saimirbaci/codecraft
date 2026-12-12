@@ -162,6 +162,7 @@ pub mod target_python;
 pub mod templates;
 pub mod templates_django;
 pub mod terminal;
+mod terminal_agents;
 mod terminal_cmds;
 mod terminal_remote;
 pub mod terminal_shell;

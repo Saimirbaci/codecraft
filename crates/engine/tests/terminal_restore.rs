@@ -276,3 +276,47 @@ fn a_saved_local_claude_shell_keeps_its_machine_in_a_remote_project() {
     assert!(output.contains("--resume shell-session-1") && output.contains("--settings "));
     s.shutdown();
 }
+
+/// A fake Codex: writes its session where the real one keeps it, in the directory it runs in,
+/// and resumes the one it is given.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+echo "fake-codex $*"
+id=; [ "$1" = resume ] && id=$2
+id=${id:-0199aaaa-codex-1}
+d="${CODEX_HOME:-$HOME/.codex}/sessions/2026/12/11"; mkdir -p "$d"
+printf '{"type":"session_meta","payload":{"id":"%s","cwd":"%s"}}\n' "$id" "$PWD" >> "$d/rollout-2026-12-11T10-00-00-$id.jsonl"
+echo "fake-codex ready $id"
+exec sleep 60
+"#;
+
+/// A local tab running Codex: the final save finds its session, and the restored tab resumes
+/// it (`codex resume <id>`) in the shell, which is back at its prompt when Codex exits.
+#[test]
+fn a_local_codex_session_is_resumed() {
+    use std::os::unix::fs::PermissionsExt;
+    if !Path::new("/bin/bash").is_file() {
+        eprintln!("skipped: no /bin/bash");
+        return;
+    }
+    let e = env();
+    std::fs::write(e.bin.join("codex"), FAKE_CODEX).unwrap();
+    std::fs::set_permissions(e.bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut s = session(&e, "/bin/bash");
+    let tab = tab_id(&s.execute("terminal.new", &json!({ "title": "Codex" })).unwrap());
+    run(&mut s, tab, "codex --model x", "fake-codex ready 0199aaaa-codex-1");
+    // The final save looks the session up (no need to wait for the background lookup).
+    codecraft_engine::session_store::save_now(&mut s).unwrap();
+    let snapshot = codecraft_engine::session_store::snapshot(&s);
+    let agent = snapshot.terminals.first().and_then(|t| t.agent.clone()).expect("the Codex session");
+    assert_eq!((agent.agent.as_str(), agent.session.as_str()), ("codex", "0199aaaa-codex-1"));
+    assert!(tab_files(&e).read_dir().unwrap().flatten().any(|f| f.file_name().to_string_lossy().ends_with(".agent.json")));
+    s.shutdown();
+
+    let mut s = session(&e, "/bin/bash");
+    codecraft_engine::session_store::restore(&mut s, &snapshot);
+    let id = s.terminal.tabs.first().expect("the restored tab").id;
+    let out = wait_text(&mut s, id, "fake-codex ready 0199aaaa-codex-1");
+    assert!(out.contains("fake-codex resume 0199aaaa-codex-1"), "{out}");
+    assert!(!out.contains("restored from the previous session"), "a resumed agent shows its own conversation:\n{out}");
+    s.shutdown();
+}

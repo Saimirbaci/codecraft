@@ -218,3 +218,111 @@ fn remote_tabs_keep_their_history_on_the_host_and_resume_claude_there() {
     run(&mut s, notes, "echo \"cc=$(history | grep -v cc= | grep -c 'claude --model')\"", "cc=0");
     s.shutdown();
 }
+
+/// Fake agents: they write their session where the real ones keep it (on the "host": `HOME` is
+/// the host's), in the directory they run in, and resume the one they are given.
+const FAKE_CODEX: &str = r#"#!/bin/sh
+echo "fake-codex $*"
+id=; [ "$1" = resume ] && id=$2
+id=${id:-0199aaaa-codex-1}
+d="${CODEX_HOME:-$HOME/.codex}/sessions/2026/12/11"; mkdir -p "$d"
+printf '{"type":"session_meta","payload":{"id":"%s","cwd":"%s"}}\n' "$id" "$PWD" >> "$d/rollout-2026-12-11T10-00-00-$id.jsonl"
+echo "fake-codex ready $id"
+exec sleep 60
+"#;
+
+const FAKE_AGY: &str = r#"#!/bin/sh
+echo "fake-agy $*"
+id=; [ "$1" = --conversation ] && id=$2
+id=${id:-d51f77e9-agy-1}
+d="$HOME/.gemini/antigravity-cli/conversations"; mkdir -p "$d"
+printf 'sqlite' >> "$d/$id.db"
+echo "fake-agy ready $id"
+exec sleep 60
+"#;
+
+const FAKE_PRIME: &str = r#"#!/bin/sh
+echo "fake-prime $*"
+id=; [ "$1" = -r ] && id=$2
+id=${id:-01a0909f-prime-1}
+d="$HOME/.prime/agent/sessions"; mkdir -p "$d"
+[ -f "$d/$id.jsonl" ] || printf '{"type":"session","version":3,"id":"%s","cwd":"%s"}\n' "$id" "$PWD" > "$d/$id.jsonl"
+printf '{"type":"message"}\n' >> "$d/$id.jsonl"
+echo "fake-prime ready $id"
+exec sleep 60
+"#;
+
+/// Codex, `agy` and `prime-agent` sessions started in remote tabs are found on the host and
+/// resumed there after a restart, like Claude Code's.
+#[test]
+fn remote_tabs_resume_codex_agy_and_prime_agent_on_the_host() {
+    if !Path::new("/bin/bash").is_file() {
+        eprintln!("skipped: no /bin/bash");
+        return;
+    }
+    let e = env();
+    for (name, body) in [("codex", FAKE_CODEX), ("agy", FAKE_AGY), ("prime-agent", FAKE_PRIME)] {
+        std::fs::write(e.bin.join(name), body).unwrap();
+        std::fs::set_permissions(e.bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // An older Codex session in the same directory: not the one this tab runs.
+    let old = e.rhome.join(".codex/sessions/2026/01/01");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(
+        old.join("rollout-old.jsonl"),
+        format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"old-session\",\"cwd\":\"{}\"}}}}\n", e.rhome.join("app").display()),
+    )
+    .unwrap();
+    let mut s = session(&e);
+    let mut tabs = Vec::new();
+    for (title, line, ready) in [
+        ("Codex", "cd ~/app && codex --model x", "fake-codex ready 0199aaaa-codex-1"),
+        ("Agy", "cd ~/app && agy", "fake-agy ready d51f77e9-agy-1"),
+        ("Prime", "cd ~/app && prime-agent", "fake-prime ready 01a0909f-prime-1"),
+    ] {
+        let id = tab_id(&s.execute("terminal.new", &json!({ "title": title })).unwrap());
+        run(&mut s, id, line, ready);
+        tabs.push(id);
+    }
+    // The host's shims recorded the starts.
+    for id in &tabs {
+        assert!(host_files(&e).join(format!("{}.agent.json", key(&s, *id))).is_file());
+    }
+    wait_until(&mut s, "the agent sessions", |s| {
+        codecraft_engine::terminal::snapshot(s).0.iter().filter(|t| t.agent.is_some()).count() == 3
+    });
+    let snapshot = codecraft_engine::session_store::snapshot(&s);
+    let sessions: Vec<(String, String)> = snapshot
+        .terminals
+        .iter()
+        .filter_map(|t| t.agent.as_ref().map(|a| (a.agent.clone(), a.session.clone())))
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            ("codex".to_string(), "0199aaaa-codex-1".to_string()),
+            ("agy".to_string(), "d51f77e9-agy-1".to_string()),
+            ("prime-agent".to_string(), "01a0909f-prime-1".to_string()),
+        ]
+    );
+    assert!(snapshot.terminals.iter().all(|t| t.remote && t.cwd == e.rhome.join("app")), "{:?}", snapshot.terminals);
+    s.shutdown();
+
+    // Restart: each tab resumes its agent's session on the host.
+    let mut s = session(&e);
+    codecraft_engine::session_store::restore(&mut s, &snapshot);
+    assert_eq!(s.terminal.tabs.len(), 3);
+    assert!(s.terminal.tabs.iter().all(|t| t.remote));
+    let ids: Vec<u64> = s.terminal.tabs.iter().map(|t| t.id).collect();
+    let out = wait_text(&mut s, ids[0], "fake-codex ready 0199aaaa-codex-1");
+    assert!(out.contains("fake-codex resume 0199aaaa-codex-1"), "{out}");
+    let out = wait_text(&mut s, ids[1], "fake-agy ready d51f77e9-agy-1");
+    assert!(out.contains("fake-agy --conversation d51f77e9-agy-1"), "{out}");
+    let out = wait_text(&mut s, ids[2], "fake-prime ready 01a0909f-prime-1");
+    assert!(out.contains("fake-prime -r 01a0909f-prime-1"), "{out}");
+    // Resumed through the shims, so they are tracked again.
+    wait_until(&mut s, "the resumed sessions", |s| {
+        codecraft_engine::terminal::snapshot(s).0.iter().filter(|t| t.agent.is_some()).count() == 3
+    });
+    s.shutdown();
+}

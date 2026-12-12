@@ -36,6 +36,8 @@ pub const ENV_BIN: &str = "CODECRAFT_TERMINAL_BIN";
 pub const ENV_CLAUDE_STATE: &str = "CODECRAFT_CLAUDE_STATE";
 pub const ENV_CLAUDE_SETTINGS: &str = "CODECRAFT_CLAUDE_SETTINGS";
 pub const ENV_CLAUDE_PID: &str = "CODECRAFT_CLAUDE_PID";
+/// Where an agent shim (`codex`, `agy`, `prime-agent`) writes the tab's start record.
+pub const ENV_AGENT_STATE: &str = "CODECRAFT_AGENT_STATE";
 const ENV_USER_ZDOTDIR: &str = "CODECRAFT_USER_ZDOTDIR";
 const ENV_ZDOTDIR_SET: &str = "CODECRAFT_ZDOTDIR_SET";
 
@@ -108,7 +110,7 @@ unset IFS
 set +f
 if [ -z "$real" ]; then echo "claude: command not found" >&2; exit 127; fi
 # Not for a claude started inside Claude Code, or a second one inside this one.
-if [ -n "$CODECRAFT_CLAUDE_STATE" ] && [ -n "$CODECRAFT_CLAUDE_SETTINGS" ] && [ -z "$CODECRAFT_CLAUDE_PID" ] && [ -z "$CLAUDECODE" ]; then
+if [ -n "$CODECRAFT_CLAUDE_STATE" ] && [ -n "$CODECRAFT_CLAUDE_SETTINGS" ] && [ -z "$CODECRAFT_CLAUDE_PID" ] && [ -z "$CODECRAFT_AGENT_PID" ] && [ -z "$CLAUDECODE" ]; then
   CODECRAFT_CLAUDE_PID=$$
   export CODECRAFT_CLAUDE_PID
   exec "$real" --settings "$CODECRAFT_CLAUDE_SETTINGS" "$@"
@@ -172,6 +174,11 @@ pub(crate) fn claude_state_file(s: &Session, key: &str) -> Option<PathBuf> {
     valid_id(key).then(|| tab_dir(s).map(|d| d.join(format!("{key}.claude.json"))))?
 }
 
+/// The start record an agent shim writes for the tab (see [`crate::terminal_agents`]).
+pub(crate) fn agent_state_file(s: &Session, key: &str) -> Option<PathBuf> {
+    valid_id(key).then(|| tab_dir(s).map(|d| d.join(format!("{key}.agent.json"))))?
+}
+
 /// The installed scripts.
 #[derive(Clone, Debug)]
 pub(crate) struct Integration {
@@ -209,7 +216,7 @@ pub(crate) fn install(s: &mut Session) -> Option<Integration> {
         "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": hook_command }] }] }
     });
     let settings = serde_json::to_string_pretty(&settings).unwrap_or_default();
-    let files: [(PathBuf, String, bool); 7] = [
+    let mut files: Vec<(PathBuf, String, bool)> = vec![
         (integration.zdotdir().join(".zshenv"), format!("{HEADER}{ZSHENV}"), false),
         (integration.zdotdir().join(".zprofile"), format!("{HEADER}{ZPROFILE}"), false),
         (integration.zdotdir().join(".zshrc"), format!("{HEADER}{ZSHRC}"), false),
@@ -218,6 +225,9 @@ pub(crate) fn install(s: &mut Session) -> Option<Integration> {
         (integration.hook(), format!("#!/bin/sh\n{HEADER}{CLAUDE_HOOK}"), true),
         (integration.claude_settings(), settings, false),
     ];
+    for agent in crate::terminal_agents::Agent::ALL {
+        files.push((integration.bin().join(agent.name()), format!("#!/bin/sh\n{HEADER}{}", agent.shim()), true));
+    }
     for (path, text, executable) in files {
         if let Err(e) = write_if_changed(&path, &text, executable) {
             log::warn!("terminal integration: {e}");
@@ -317,6 +327,9 @@ pub(crate) fn common_env(s: &Session, integration: &Integration, key: &str) -> V
     if let Some(state) = claude_state_file(s, key) {
         env.push((ENV_CLAUDE_STATE.into(), state.to_string_lossy().into_owned()));
     }
+    if let Some(state) = agent_state_file(s, key) {
+        env.push((ENV_AGENT_STATE.into(), state.to_string_lossy().into_owned()));
+    }
     env
 }
 
@@ -327,7 +340,9 @@ pub(crate) fn prune(s: &Session, keys: &[String]) {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some((key, rest)) = name.split_once('.') else { continue };
-        let ours = matches!(rest, "history" | "output" | "claude.json") || rest.starts_with("claude.json.");
+        let ours = matches!(rest, "history" | "output" | "claude.json" | "agent.json")
+            || rest.starts_with("claude.json.")
+            || rest.starts_with("agent.json.");
         if ours && valid_id(key) && !keys.iter().any(|k| k == key) {
             let _ = std::fs::remove_file(entry.path());
         }

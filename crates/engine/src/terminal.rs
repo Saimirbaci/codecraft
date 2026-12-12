@@ -20,8 +20,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use codecraft_term::{ExitInfo, Palette, Screen, SharedPalette, SharedWaker, TermConfig, TermEvent, Terminal};
-use codecraft_workspace::{ClaudeSnapshot, MAX_TERMINALS, TerminalKind, TerminalSnapshot, ToolWindowId};
+use codecraft_workspace::{AgentSnapshot, ClaudeSnapshot, MAX_TERMINALS, TerminalKind, TerminalSnapshot, ToolWindowId};
 
+use crate::terminal_agents::{self as agents, Agent, AgentSession};
 use crate::terminal_remote::{self as remote_int, RemoteClaude};
 use crate::terminal_shell as shell_int;
 use crate::{CommandError, Effect, Session};
@@ -58,7 +59,11 @@ pub enum TabStatus {
 }
 
 /// A finished lookup of the remote tabs' sessions (`None`: the host did not answer).
-type RemotePoll = Option<Vec<(String, RemoteClaude)>>;
+/// A remote lookup's answer: the Claude Code records, and the other agents' sessions (with
+/// whether the process still runs).
+type RemotePoll = Option<(Vec<(String, RemoteClaude)>, Vec<(String, AgentSession, bool)>)>;
+/// A local lookup's answer: each tab's agent session (`None`: none found yet).
+type AgentPoll = Vec<(String, Option<AgentSession>)>;
 
 pub struct TerminalTab {
     /// Stable id (the `tab` param of `terminal.*` commands).
@@ -153,6 +158,14 @@ pub struct TerminalState {
     /// the lookup running in the background (`None` inside: the host did not answer, the last
     /// report stays).
     remote_claude: std::collections::HashMap<String, RemoteClaude>,
+    /// The other agents' sessions of remote tabs as the host last reported them (by tab key),
+    /// with whether the process still ran.
+    remote_agents: std::collections::HashMap<String, (AgentSession, bool)>,
+    /// The other agents' sessions of local tabs (by tab key), and the lookup running in the
+    /// background.
+    local_agents: std::collections::HashMap<String, AgentSession>,
+    agent_poll: Option<Receiver<AgentPoll>>,
+    agent_polled: Option<Instant>,
     remote_poll: Option<Receiver<RemotePoll>>,
     remote_polled: Option<Instant>,
     /// How often that lookup runs.
@@ -184,6 +197,10 @@ impl Default for TerminalState {
             cwd_poll: None,
             cwd_polled: None,
             remote_claude: std::collections::HashMap::new(),
+            remote_agents: std::collections::HashMap::new(),
+            local_agents: std::collections::HashMap::new(),
+            agent_poll: None,
+            agent_polled: None,
             remote_poll: None,
             remote_polled: None,
             remote_poll_every: REMOTE_POLL,
@@ -520,6 +537,7 @@ pub(crate) fn pump(s: &mut Session) -> bool {
     s.effects.extend(effects);
     poll_cwds(s);
     poll_remote(s);
+    poll_agents(s);
     let before = s.terminal.closing.len();
     s.terminal.closing.retain(|rx| matches!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)));
     changed | (before != s.terminal.closing.len())
@@ -555,6 +573,96 @@ fn poll_cwds(s: &mut Session) {
     }
 }
 
+/// The local tabs whose shell has an agent start record: `(key, record file)`.
+fn agent_records(s: &Session) -> Vec<(String, PathBuf)> {
+    s.terminal
+        .tabs
+        .iter()
+        .filter(|t| t.command.is_none() && !t.remote && t.alive())
+        .filter_map(|t| shell_int::agent_state_file(s, &t.key).filter(|p| p.is_file()).map(|p| (t.key.clone(), p)))
+        .collect()
+}
+
+/// Where the agents keep their sessions: the tabs' `HOME` (and `CODEX_HOME`).
+fn agent_homes(s: &Session) -> (Option<PathBuf>, Option<PathBuf>) {
+    let var = |name: &str| {
+        s.terminal
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(name).ok())
+            .filter(|v| v.starts_with('/'))
+            .map(PathBuf::from)
+    };
+    (var("HOME"), var("CODEX_HOME"))
+}
+
+fn resolve_agents(records: &[(String, PathBuf)], home: Option<&Path>, codex_home: Option<&Path>) -> AgentPoll {
+    records
+        .iter()
+        .map(|(key, path)| (key.clone(), home.and_then(|h| agents::resolve_local(path, h, codex_home))))
+        .collect()
+}
+
+fn apply_agents(state: &mut TerminalState, found: AgentPoll) {
+    for (key, session) in found {
+        match session {
+            Some(a) => {
+                state.local_agents.insert(key, a);
+            }
+            None => {
+                state.local_agents.remove(&key);
+            }
+        }
+    }
+    state.local_agents.retain(|k, _| state.tabs.iter().any(|t| t.key == *k));
+}
+
+/// Apply a finished lookup of the local tabs' agent sessions; start the next one every
+/// [`REMOTE_POLL`] while a tab has run an agent (reading the agents' stores is file I/O).
+fn poll_agents(s: &mut Session) {
+    if let Some(rx) = &s.terminal.agent_poll {
+        match rx.try_recv() {
+            Ok(found) => {
+                apply_agents(&mut s.terminal, found);
+                s.terminal.agent_poll = None;
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => s.terminal.agent_poll = None,
+        }
+    }
+    if s.terminal.agent_polled.is_some_and(|t| t.elapsed() < s.terminal.remote_poll_every) {
+        return;
+    }
+    let records = agent_records(s);
+    if records.is_empty() {
+        return;
+    }
+    s.terminal.agent_polled = Some(Instant::now());
+    let (home, codex_home) = agent_homes(s);
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let spawned = std::thread::Builder::new().name("term-agents".into()).spawn(move || {
+        let _ = tx.send(resolve_agents(&records, home.as_deref(), codex_home.as_deref()));
+    });
+    match spawned {
+        Ok(_) => s.terminal.agent_poll = Some(rx),
+        Err(e) => log::debug!("cannot start the terminal agent lookup: {e}"),
+    }
+}
+
+/// Look up the local tabs' agent sessions now (blocking briefly; before a final save).
+pub(crate) fn refresh_agents(s: &mut Session) {
+    let records = agent_records(s);
+    if records.is_empty() {
+        return;
+    }
+    let (home, codex_home) = agent_homes(s);
+    let found = resolve_agents(&records, home.as_deref(), codex_home.as_deref());
+    apply_agents(&mut s.terminal, found);
+}
+
 /// The `ssh` that runs `script` on the remote project's host, when there is a connected one.
 fn remote_ssh(s: &mut Session, script: &str) -> Option<(PathBuf, Vec<String>)> {
     let project = s.remote.project.clone()?;
@@ -573,8 +681,9 @@ fn poll_remote(s: &mut Session) {
     if let Some(rx) = &s.terminal.remote_poll {
         match rx.try_recv() {
             Ok(found) => {
-                if let Some(found) = found {
-                    s.terminal.remote_claude = found.into_iter().collect();
+                if let Some((claude, others)) = found {
+                    s.terminal.remote_claude = claude.into_iter().collect();
+                    s.terminal.remote_agents = others.into_iter().map(|(k, a, alive)| (k, (a, alive))).collect();
                 }
                 s.terminal.remote_poll = None;
             }
@@ -592,7 +701,9 @@ fn poll_remote(s: &mut Session) {
     s.terminal.remote_polled = Some(Instant::now());
     let (tx, rx) = crossbeam_channel::bounded(1);
     let spawned = std::thread::Builder::new().name("term-remote".into()).spawn(move || {
-        let _ = tx.send(remote_int::run_ssh(&program, &args).map(|out| remote_int::parse_poll(&out)));
+        let _ = tx.send(
+            remote_int::run_ssh(&program, &args).map(|out| (remote_int::parse_poll(&out), agents::parse_poll(&out))),
+        );
     });
     match spawned {
         Ok(_) => s.terminal.remote_poll = Some(rx),
@@ -645,9 +756,12 @@ pub fn snapshot(s: &Session) -> (Vec<TerminalSnapshot>, Option<usize>) {
             active = Some(out.len());
         }
         let claude = claude_session(s, tab);
-        // A remote tab's session belongs to the directory Claude Code ran in on the host.
-        let cwd = match (tab.remote, s.terminal.remote_claude.get(&tab.key)) {
-            (true, Some(r)) if claude.is_some() => r.state.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| tab.cwd.clone()),
+        let agent = if claude.is_none() { agent_session(s, tab) } else { None };
+        // A remote tab's session belongs to the directory Claude Code (or the agent) ran in on
+        // the host.
+        let cwd = match (tab.remote, s.terminal.remote_claude.get(&tab.key), &agent) {
+            (true, Some(r), _) if claude.is_some() => r.state.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| tab.cwd.clone()),
+            (true, _, Some(a)) => a.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| tab.cwd.clone()),
             _ => tab.cwd.clone(),
         };
         out.push(TerminalSnapshot {
@@ -656,6 +770,7 @@ pub fn snapshot(s: &Session) -> (Vec<TerminalSnapshot>, Option<usize>) {
             cwd,
             kind: if tab.claude { TerminalKind::ClaudeCode } else { TerminalKind::Shell },
             claude,
+            agent: agent.map(|a| AgentSnapshot { agent: a.agent.name().into(), session: a.session }),
             remote: tab.remote,
         });
     }
@@ -682,6 +797,28 @@ fn claude_session(s: &Session, tab: &TerminalTab) -> Option<ClaudeSnapshot> {
     codecraft_term::runs_under(shell, pid).then_some(ClaudeSnapshot { session: st.session, transcript: st.transcript })
 }
 
+/// The other agent's session running in a shell tab: for a remote tab what the host last
+/// reported while that process ran; for a local one the last lookup, while the agent's process
+/// still runs in the tab.
+fn agent_session(s: &Session, tab: &TerminalTab) -> Option<AgentSession> {
+    if tab.command.is_some() {
+        return None;
+    }
+    if tab.remote {
+        return s.terminal.remote_agents.get(&tab.key).filter(|(_, alive)| *alive).map(|(a, _)| a.clone());
+    }
+    let a = s.terminal.local_agents.get(&tab.key)?;
+    let (shell, pid) = (tab.term.pid()?, a.pid?);
+    codecraft_term::runs_under(shell, pid).then(|| a.clone())
+}
+
+/// A saved agent session that can be resumed: a known agent and a plain id.
+fn resumable_agent(agent: Option<&AgentSnapshot>) -> Option<(Agent, String)> {
+    let a = agent?;
+    let kind = Agent::from_name(&a.agent)?;
+    shell_int::valid_id(&a.session).then(|| (kind, a.session.clone()))
+}
+
 /// A saved session that can be resumed: a plain id whose transcript (when known) still exists.
 fn resumable(claude: Option<&ClaudeSnapshot>) -> Option<String> {
     let c = claude?;
@@ -697,7 +834,7 @@ pub(crate) fn save_tab_files(s: &mut Session) {
         let Some(path) = shell_int::output_file(s, &tab.key) else { continue };
         let keep = !tab.claude
             && tab.command.is_none()
-            && saved.iter().any(|t| t.key.as_deref() == Some(tab.key.as_str()) && t.claude.is_none());
+            && saved.iter().any(|t| t.key.as_deref() == Some(tab.key.as_str()) && t.claude.is_none() && t.agent.is_none());
         let text = if keep { shell_int::output_tail(&tab.term.text(true)) } else { String::new() };
         if text.is_empty() {
             let _ = std::fs::remove_file(&path);
@@ -734,7 +871,11 @@ pub(crate) fn restore(s: &mut Session, saved: &[TerminalSnapshot], active: Optio
         let key = tab.key.clone().filter(|k| shell_int::valid_id(k));
         // A remote tab's session is resumed on its host, so only in a remote project.
         let resume = resumable(tab.claude.as_ref()).filter(|_| !tab.remote || s.remote.project.is_some());
-        let local_shell = resume.is_some() && !tab.remote;
+        // Another agent's session: resumed in the shell, on the host for a remote tab.
+        let agent = resumable_agent(tab.agent.as_ref())
+            .filter(|_| resume.is_none() && tab.kind == TerminalKind::Shell)
+            .filter(|_| !tab.remote || s.remote.project.is_some());
+        let local_shell = (resume.is_some() || agent.is_some()) && !tab.remote;
         let base = NewTab { cwd, title: name, renamed, background: true, key, local_shell, ..NewTab::default() };
         let result = match tab.kind {
             TerminalKind::ClaudeCode => {
@@ -742,7 +883,7 @@ pub(crate) fn restore(s: &mut Session, saved: &[TerminalSnapshot], active: Optio
             }
             TerminalKind::Shell => {
                 let preface = match (&resume, base.key.as_deref().and_then(|k| shell_int::output_file(s, k))) {
-                    (None, Some(path)) => {
+                    (None, Some(path)) if agent.is_none() => {
                         std::fs::read_to_string(path).ok().and_then(|t| shell_int::output_preface(&t))
                     }
                     _ => None,
@@ -754,6 +895,11 @@ pub(crate) fn restore(s: &mut Session, saved: &[TerminalSnapshot], active: Optio
                     // Typed into the shell (it reads it once ready), so the tab is back at its
                     // prompt when Claude Code exits.
                     t.term.send_text(&format!("claude --resume {session}\r"));
+                }
+                if let (Ok(id), Some((kind, session))) = (&opened, &agent)
+                    && let Some(t) = s.terminal.tabs.iter().find(|t| t.id == *id)
+                {
+                    t.term.send_text(&format!("{}\r", kind.resume_command(session)));
                 }
                 opened
             }
@@ -774,7 +920,12 @@ pub(crate) fn restore(s: &mut Session, saved: &[TerminalSnapshot], active: Optio
 
 /// A tab the user closed: its history, saved output and session record go too.
 fn forget_files(s: &Session, key: &str) {
-    for path in [shell_int::history_file(s, key), shell_int::output_file(s, key), shell_int::claude_state_file(s, key)]
+    for path in [
+        shell_int::history_file(s, key),
+        shell_int::output_file(s, key),
+        shell_int::claude_state_file(s, key),
+        shell_int::agent_state_file(s, key),
+    ]
         .into_iter()
         .flatten()
     {

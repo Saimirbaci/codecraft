@@ -152,6 +152,7 @@ fn to_json(snap: &SessionSnapshot) -> Result<String, String> {
 pub fn save_now(s: &mut Session) -> Result<Option<PathBuf>, String> {
     let Some(root) = project_root(s) else { return Ok(None) };
     crate::terminal::refresh_cwds(s);
+    crate::terminal::refresh_agents(s);
     crate::terminal::save_tab_files(s);
     let json = to_json(&snapshot(s))?;
     let path = write_snapshot(&s.session_store, &root, &json)?;
