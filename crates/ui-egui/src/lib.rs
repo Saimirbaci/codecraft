@@ -782,6 +782,8 @@ impl App {
             chrome::editor_area(ui, s, st);
         }
         popups::show(ui, s, st);
+        // The Git dialogs, Compare window, hunk popup and merge editor, whatever bars are shown.
+        vcs_panels::overlays(ui.ctx(), s, st);
         project_windows::open_choice(ui, s, st);
         settings_ui::show(ui, s, st);
         navbar::show_popups(ui, s, st);

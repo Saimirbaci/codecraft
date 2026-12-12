@@ -83,7 +83,7 @@ pub fn toolbar(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
                     }
                 }
             });
-            // Git branch widget (also draws the Git dialogs).
+            // Git branch widget.
             crate::vcs_panels::branch_widget(ui, s, st);
             // Feedback overlay: labelled, on the left, so it is easy to find.
             ui.add_space(8.0);
