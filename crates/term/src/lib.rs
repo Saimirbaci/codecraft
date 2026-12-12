@@ -617,6 +617,14 @@ impl Terminal {
         echo.pending.is_some() || [echo.last_input, echo.last_output].into_iter().flatten().any(|at| at.elapsed() < quiet)
     }
 
+    /// The user typed within `quiet` (a keystroke sent, or one still waiting for its echo that
+    /// recent). Output alone does not count: a program that redraws all the time (an agent's
+    /// spinner) is not someone typing.
+    pub fn recently_typed(&self, quiet: Duration) -> bool {
+        let echo = lock(&self.shared.echo);
+        [echo.pending, echo.last_input].into_iter().flatten().any(|at| at.elapsed() < quiet)
+    }
+
     /// Nonblocking snapshot: retain the previous frame if a parser chunk is in flight.
     pub fn try_screen(&self) -> Option<Screen> {
         match self.emu.try_lock() {

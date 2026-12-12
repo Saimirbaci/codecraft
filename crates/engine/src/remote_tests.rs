@@ -1218,6 +1218,36 @@ fn redraw_bursts_keep_screen_snapshots_nonblocking_and_wakes_bounded() {
     term.terminate();
 }
 
+/// A file created on the host reaches the project tree while a remote terminal keeps printing
+/// (a coding agent's screen redraws all the time). Output used to count as "interactive", so
+/// the refresh, and the watcher that would have noticed the file, waited for as long as it ran.
+#[test]
+fn remote_files_appear_while_a_remote_terminal_keeps_printing() {
+    let (f, mut s) = fake();
+    let root = open_mirror(&f, &mut s);
+    run(&mut s, "terminal.newRemote", json!({}));
+    run(&mut s, "terminal.sendText", json!({"text":"while :; do echo tick; sleep 0.1; done\n"}));
+    pump_until(&mut s, |s| s.terminal.tabs.first().is_some_and(|t| t.term.text(true).matches("tick").count() > 3));
+    // Past the typing window: only output now.
+    let typed = Instant::now();
+    while typed.elapsed() < Duration::from_millis(3200) {
+        s.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(s.terminal.tabs.first().unwrap().term.recently_active(Duration::from_secs(3)), "the tab is still printing");
+    assert!(!crate::remote::interactive_busy(&s), "printing is not typing");
+    std::fs::write(f.remote.join("proj/created-on-host.txt"), "from an agent").unwrap();
+    s.remote.last_refresh = Instant::now() - Duration::from_secs(20);
+    pump_until(&mut s, |s| {
+        root.join("created-on-host.txt").is_file()
+            && s.ws.project.as_ref().is_some_and(|p| p.tree.find(&root.join("created-on-host.txt")).is_some())
+    });
+    // Typing still holds background work off.
+    run(&mut s, "terminal.sendText", json!({"text":"x"}));
+    pump_until(&mut s, crate::remote::interactive_busy);
+    crate::terminal::close_all(&mut s);
+}
+
 #[test]
 fn mirror_application_does_not_disable_remote_terminal_input_or_pumping() {
     let (f, mut s) = fake();
