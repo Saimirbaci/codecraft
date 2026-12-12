@@ -327,3 +327,47 @@ fn rust_analyzer_refactorings() {
     assert!(root.join("src/helpers.rs").is_file() && !util.exists());
     s.shutdown();
 }
+
+/// Inline with the caret on a function call. Pressed twice before
+/// the server answered applied both answers, the second to text the first had already changed
+/// (four copies of the body); now an answer for older text is dropped.
+#[test]
+fn inline_call_pressed_twice_applies_once() {
+    if codecraft_lsp::find_rust_analyzer().is_none() {
+        eprintln!("rust-analyzer not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    write(&root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n");
+    let main = write(
+        &root,
+        "src/main.rs",
+        "fn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n\nfn main() {\n    let who = \"world\";\n    let text = greet(who);\n    println!(\"{text}\");\n}\n",
+    );
+    let mut s = Session::new();
+    open_project(&mut s, &root);
+    wait(&mut s, "server start", 120, |s| s.lsp_status == LspStatus::Ready);
+    s.execute("file.open", &json!({ "path": main })).unwrap();
+    let at = offset_of(&s, "greet(who") + 2;
+
+    // Inline pressed twice: the call is inlined once.
+    let original = text(&s);
+    let start = Instant::now();
+    while text(&s) == original && start.elapsed() < Duration::from_secs(60) {
+        select(&mut s, at, at);
+        s.status.clear();
+        s.execute("refactor.inline", &Value::Null).unwrap();
+        s.execute("refactor.inline", &Value::Null).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            s.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let inlined = text(&s);
+    assert_eq!(inlined.matches("let name: &str = who;").count(), 1, "{inlined}");
+    assert!(inlined.contains("let text = {\n"), "{inlined}");
+    assert!(!inlined.contains("greet(who)"), "{inlined}");
+}
+

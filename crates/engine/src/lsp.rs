@@ -40,7 +40,8 @@ pub(crate) enum Pending {
     WorkspaceSymbol { query: String },
     References { title: String },
     CodeActions,
-    CodeActionResolve,
+    /// The document and its revision when the resolve was asked for (a stale edit is dropped).
+    CodeActionResolve { doc: Option<(DocId, u64)> },
     ExecuteCommand,
     SemanticTokens { doc: DocId, revision: u64, kind: ServerKind },
     InlayHints { doc: DocId, revision: u64 },
@@ -669,7 +670,8 @@ impl Session {
         }
         if payload.get("edit").is_none() && payload.get("data").is_some() {
             let p = payload.clone();
-            return self.lsp_send(|c| c.request_raw("codeAction/resolve", p), Pending::CodeActionResolve);
+            let doc = self.ws.active().map(|(_, d)| (d.id, d.doc.revision()));
+            return self.lsp_send(|c| c.request_raw("codeAction/resolve", p), Pending::CodeActionResolve { doc });
         }
         self.finish_code_action(payload)
     }
@@ -975,8 +977,12 @@ impl Session {
             Pending::WorkspaceSymbol { query } => self.on_workspace_symbols(&query, value),
             Pending::References { title } => self.on_references(title, value),
             Pending::CodeActions => self.on_code_actions(value),
-            Pending::CodeActionResolve => {
-                if let Err(e) = self.finish_code_action(&value) {
+            Pending::CodeActionResolve { doc } => {
+                if let Some((doc, revision)) = doc
+                    && self.ws.doc(doc).is_some_and(|d| d.doc.revision() != revision)
+                {
+                    self.status = crate::refactor::STALE_EDIT.into();
+                } else if let Err(e) = self.finish_code_action(&value) {
                     self.status = e.to_string();
                 }
             }
