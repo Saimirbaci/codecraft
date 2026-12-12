@@ -170,3 +170,74 @@ fn gutter_markers_after_an_edit_and_hunk_rollback() {
     settle(&mut h, "modified state", |a| a.session.vcs.file_state(&file) == Some(FileState::Modified));
     h.state_mut().session.shutdown();
 }
+
+fn right_click(h: &mut Harness<'_, App>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+}
+
+#[test]
+fn editor_context_menu_git_show_diff_opens_the_diff() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (root, home) = repo(dir.path(), &[("a.txt", "one\ntwo\n")]);
+    std::fs::write(root.join("a.txt"), "one\nTWO\n").unwrap();
+    let mut h = harness(&root, &home);
+    // The Git windows were drawn by the toolbar's branch widget, so with the toolbar hidden Show
+    // Diff loaded the diff and never showed it.
+    h.state_mut().session.ws.settings.show_toolbar = false;
+    h.state_mut().session.execute("file.open", &json!({ "path": root.join("a.txt") })).unwrap();
+    h.run_steps(3);
+    right_click(&mut h, egui::pos2(700.0, 300.0));
+    h.get_by_label("Git ⏵").hover();
+    h.run_steps(3);
+    h.get_by_label("Show Diff").click();
+    h.run_steps(2);
+    settle(&mut h, "the diff", |a| a.session.vcs.compare.as_ref().is_some_and(|c| !c.loading));
+    h.run_steps(2);
+    let c = h.state().session.vcs.compare.clone().unwrap();
+    assert_eq!((c.old.as_str(), c.new.as_str()), ("one\ntwo\n", "one\nTWO\n"));
+    assert!(h.query_by_label_contains("a.txt: HEAD ↔").is_some(), "the compare window is shown");
+}
+
+#[test]
+fn branches_popup_opens_without_the_toolbar() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (root, home) = repo(dir.path(), &[("a.txt", "a\n")]);
+    let mut h = harness(&root, &home);
+    // The popup hung off the toolbar's branch widget, so without the toolbar Git › Branches…,
+    // VCS Operations (Ctrl+V) and the editor menu's Git › Branches… did nothing.
+    h.state_mut().session.ws.settings.show_toolbar = false;
+    h.run_steps(2);
+    let shown = |h: &Harness<'_, App>| h.query_by_label_contains("Update Project…").is_some();
+    assert!(!shown(&h));
+    h.state_mut().session.execute("git.branches", &json!({})).unwrap();
+    h.run_steps(3);
+    assert!(shown(&h), "the command (native menu, shortcut) opens it");
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(!shown(&h), "Escape closes it");
+    assert!(!h.state().session.vcs.branches_popup);
+
+    // From the in-window menu bar: the click on the item must not close the popup it opens.
+    h.get_by_label("Git").click();
+    h.run_steps(2);
+    h.get_by_label_contains("Branches…").click();
+    h.run_steps(3);
+    assert!(shown(&h), "Git › Branches… opens it");
+}

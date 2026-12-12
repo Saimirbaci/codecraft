@@ -154,6 +154,7 @@ pub mod zig_tool;
 // M16 track RT: run, debug, test and profile on SSH hosts and Docker containers.
 mod folding;
 pub mod ssh_tunnel;
+pub mod status_widgets;
 pub mod structure;
 mod target_cmds;
 pub mod target_exec;
@@ -161,6 +162,7 @@ pub mod target_python;
 pub mod templates;
 pub mod templates_django;
 pub mod terminal;
+mod terminal_agents;
 mod terminal_cmds;
 mod terminal_remote;
 pub mod terminal_shell;

@@ -83,7 +83,7 @@ pub fn toolbar(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
                     }
                 }
             });
-            // Git branch widget (also draws the Git dialogs).
+            // Git branch widget.
             crate::vcs_panels::branch_widget(ui, s, st);
             // Feedback overlay: labelled, on the left, so it is easy to find.
             ui.add_space(8.0);
@@ -199,16 +199,29 @@ pub fn status_bar(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
                 run_command(s, st, "update.install", &serde_json::Value::Null);
             }
             let muted = st.theme.text_muted;
-            // Left: a pending two-stroke shortcut, the status message (Status Text widget), else
-            // the navigation path.
+            // Left: a pending two-stroke shortcut, else the navigation path (Navigation Bar › In
+            // Status Bar) followed by the status message (Status Text widget). Messages stay, so
+            // the path never gives way to them.
             if let Some(chord) = crate::settings_ui::pending_chord_text(st) {
                 ui.label(RichText::new(chord).color(st.theme.accent).size(12.0));
-            } else if shown("statusText") && !s.status.is_empty() {
-                let left: String = s.status.lines().next().unwrap_or_default().chars().take(160).collect();
-                ui.label(RichText::new(left).color(muted).size(12.0));
-            } else if chrome.navigation_in_status_bar {
-                let items = appearance::navigation_path(s);
-                navigation_path(ui, s, st, &items, 12.0);
+            } else {
+                let items =
+                    if chrome.navigation_in_status_bar { appearance::navigation_path(s) } else { Vec::new() };
+                if !items.is_empty() {
+                    navigation_path(ui, s, st, &items, 12.0);
+                }
+                if shown("statusText") && !s.status.is_empty() {
+                    if !items.is_empty() {
+                        ui.label(RichText::new("│").size(12.0).color(st.theme.text_disabled));
+                    }
+                    let max = if items.is_empty() { 160 } else { 100 };
+                    let first = s.status.lines().next().unwrap_or_default();
+                    let mut left: String = first.chars().take(max).collect();
+                    if first.chars().count() > max {
+                        left.push('…');
+                    }
+                    ui.label(RichText::new(left).color(muted).size(12.0)).on_hover_text(s.status.clone());
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let small = |t: String| RichText::new(t).size(12.0).color(muted);
@@ -365,6 +378,7 @@ pub fn status_bar(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
                         s.ws.layout.show(codecraft_workspace::ToolWindowId::Problems);
                     }
                 }
+                status_widgets_extra(ui, s, st, &shown);
                 if let Some(task) = s.ws.tasks.values().next() {
                     let mut t = task.title.clone();
                     if let Some(m) = &task.message {
@@ -380,6 +394,60 @@ pub fn status_bar(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
             });
         });
     });
+}
+
+/// File System Sync, Aggregator, Grid Position, JSON Schema and Rust Resolve Context (right to
+/// left, so the last drawn is leftmost).
+fn status_widgets_extra(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, shown: &dyn Fn(&str) -> bool) {
+    use codecraft_engine::status_widgets::{self as sw, FileSync};
+    let muted = st.theme.text_muted;
+    let small = |t: &str| RichText::new(t).size(12.0).color(muted);
+    if shown("rustResolveContext")
+        && let Some(ctx) = sw::active_resolve_context(s)
+    {
+        ui.label(small(&ctx.label())).on_hover_text(format!(
+            "Rust Resolve Context: this file is analysed as part of the {} target `{}` of package `{}`",
+            ctx.kind, ctx.target, ctx.package
+        ));
+    }
+    if shown("jsonSchema")
+        && let Some(w) = sw::active_json_schema(s)
+    {
+        ui.label(small(&w.label)).on_hover_text(w.detail);
+    }
+    if shown("gridPosition")
+        && let Some(pos) = crate::data_grid::current_position(ui.ctx())
+    {
+        ui.label(small(&pos)).on_hover_text("Grid Position: row:column of the selected cell");
+    }
+    if shown("aggregator") {
+        let work = sw::background_work(s);
+        if !work.is_empty() {
+            let text = format!("⚙ {}", work.len());
+            let tip = format!("Running in the background (click for Processes):\n{}", work.join("\n"));
+            if ui.add(egui::Label::new(small(&text)).sense(Sense::click())).on_hover_text(tip).clicked() {
+                run_command(s, st, "window.processes.show", &Value::Null);
+            }
+        }
+    }
+    if shown("fileSystemSync") {
+        let (text, color, tip) = match sw::file_sync(s) {
+            FileSync::NoProject => return,
+            FileSync::InSync => ("⟳", muted, "Files are in sync with the disk: click to reload all from disk".to_string()),
+            FileSync::Syncing(n) => {
+                ("⟳ …", st.theme.accent, format!("Synchronizing {n} changed file(s) from the disk"))
+            }
+            FileSync::NotWatching => (
+                "⟳ ✗",
+                st.theme.warning,
+                "External changes are not watched: click to reload all from disk".to_string(),
+            ),
+        };
+        let resp = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click()));
+        if resp.on_hover_text(tip).clicked() {
+            run_command(s, st, "file.reloadAllFromDisk", &Value::Null);
+        }
+    }
 }
 
 pub fn welcome(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, persisted: &PersistedState) {

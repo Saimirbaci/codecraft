@@ -72,6 +72,10 @@ pub struct TerminalSnapshot {
     /// restoring resumes exactly this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude: Option<ClaudeSnapshot>,
+    /// Another coding agent's session running in the tab's shell (Codex, `agy`, `prime-agent`):
+    /// restoring resumes it there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentSnapshot>,
     /// The tab was a shell on the remote project's host (SSH), so its `claude` session lives
     /// there and the tab is restored there.
     #[serde(skip_serializing_if = "is_false")]
@@ -107,6 +111,15 @@ pub struct ClaudeSnapshot {
     /// Its transcript file: when it is gone, the session cannot be resumed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<PathBuf>,
+}
+
+/// A coding agent's session in a terminal tab (one other than Claude Code).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSnapshot {
+    /// The command: `codex`, `agy` or `prime-agent`.
+    pub agent: String,
+    pub session: String,
 }
 
 impl Default for SessionSnapshot {

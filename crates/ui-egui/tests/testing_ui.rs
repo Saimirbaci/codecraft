@@ -100,6 +100,9 @@ fn test_tree_selection_filters_and_coverage_window() {
     assert!(h.state().session.ws.layout.is_visible(ToolWindowId::Coverage));
     assert!(h.query_by_label_contains("75.0% lines covered (3/4)").is_some());
     // Clicking the directory row collapses it (the file row disappears; the editor tab stays).
+    // (The status bar's navigation path names `tests` and the file too: hide it.)
+    h.state_mut().session.execute("view.appearance.navigationBar.dontShow", &json!({})).unwrap();
+    h.run_steps(2);
     let files = h.query_all_by_label("test_math.py").count();
     assert!(files >= 2, "the coverage row and the editor tab");
     h.get_by_label("tests").click();

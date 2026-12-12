@@ -23,6 +23,7 @@ pub(crate) const REMEMBERED: &[(&str, &str)] = &[
     ("feedback-history", "codecraft-feedback-history"),
     ("refactor-preview", "refactor-preview"),
     ("refactor-dialog", "refactor-dialog"),
+    ("refactor-signature", "refactor-signature"),
     ("local-history", "local-history-window"),
 ];
 

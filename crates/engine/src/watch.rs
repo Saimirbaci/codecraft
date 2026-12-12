@@ -35,6 +35,11 @@ impl Session {
         self.watch.is_active()
     }
 
+    /// External changes seen by the watcher and not yet applied (they are batched briefly).
+    pub fn external_changes_pending(&self) -> usize {
+        self.watch.pending.len()
+    }
+
     /// Start watching the project root (replacing a previous watch).
     pub(crate) fn start_watching(&mut self, root: &Path) {
         let excludes = codecraft_fs::ScanOptions::default().exclude_dirs;

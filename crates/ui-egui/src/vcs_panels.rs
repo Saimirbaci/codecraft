@@ -32,6 +32,10 @@ pub struct VcsUi {
     pub side_by_side: bool,
     /// The branches popup's open state last frame (synced with `Session::vcs.branches_popup`).
     popup_open_last: bool,
+    /// The frame the toolbar's branch widget was last drawn (the popup anchors to it then).
+    widget_frame: Option<u64>,
+    /// The floating branches popup's open state last frame (toolbar hidden).
+    floating_open_last: bool,
     branch_filter: String,
     /// Where the hunk popup opens (the clicked marker).
     pub hunk_anchor: Option<Pos2>,
@@ -115,12 +119,12 @@ fn file_name(rel: &str) -> (&str, &str) {
 // ---------------------------------------------------------------- toolbar branch widget
 
 /// The branch widget of the main toolbar (New UI): the current branch with ↑↓ counts; clicking
-/// opens the branches popup. Also draws the Git dialogs, which float above the window.
+/// opens the branches popup.
 pub fn branch_widget(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
-    overlays(ui.ctx(), s, st);
     if s.vcs.repo.is_none() {
         return;
     }
+    st.vcs.widget_frame = Some(ui.ctx().cumulative_frame_nr());
     let theme = st.theme.clone();
     let b = &s.vcs.status.branch;
     let mut text = s.vcs.head_label();
@@ -142,13 +146,7 @@ pub fn branch_widget(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
     paint_branch_icon(ui.painter(), icon_rect, theme.text_muted);
     let resp = ui.add(egui::Button::new(RichText::new(text).strong()).frame(false)).on_hover_text(tip);
     let id = egui::Popup::default_response_id(&resp);
-    if s.vcs.branches_popup != st.vcs.popup_open_last {
-        if s.vcs.branches_popup {
-            egui::Popup::open_id(ui.ctx(), id);
-        } else {
-            egui::Popup::close_id(ui.ctx(), id);
-        }
-    }
+    sync_popup(ui.ctx(), id, s.vcs.branches_popup, st.vcs.popup_open_last);
     egui::Popup::menu(&resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(340.0)
@@ -156,6 +154,42 @@ pub fn branch_widget(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
     let open = egui::Popup::is_id_open(ui.ctx(), id);
     s.vcs.branches_popup = open;
     st.vcs.popup_open_last = open;
+}
+
+/// Open or close the popup `id` when the session's state changed since last frame (a command).
+fn sync_popup(ctx: &egui::Context, id: Id, wanted: bool, last: bool) {
+    if wanted != last {
+        if wanted {
+            egui::Popup::open_id(ctx, id);
+        } else {
+            egui::Popup::close_id(ctx, id);
+        }
+    }
+}
+
+/// The branches popup when the toolbar's branch widget is not drawn (toolbar hidden, Presentation
+/// or Distraction Free mode): Git › Branches… and VCS Operations still open it, at the top of
+/// the window as RustRover does without its toolbar.
+fn floating_branches(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
+    if st.vcs.widget_frame == Some(ctx.cumulative_frame_nr()) || (!s.vcs.branches_popup && !st.vcs.floating_open_last) {
+        st.vcs.floating_open_last = false;
+        return;
+    }
+    let id = Id::new("vcs-branches-floating");
+    sync_popup(ctx, id, s.vcs.branches_popup, st.vcs.floating_open_last);
+    let theme = st.theme.clone();
+    let rect = ctx.content_rect();
+    let at = pos2(rect.center().x - 170.0, rect.top() + 48.0);
+    egui::Popup::new(id, ctx.clone(), egui::PopupAnchor::Position(at), egui::LayerId::new(egui::Order::Foreground, id))
+        .open_memory(None)
+        .kind(egui::PopupKind::Menu)
+        .layout(Layout::top_down_justified(Align::Min))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(340.0)
+        .show(|ui| branches_menu(ui, s, st, &theme));
+    let open = egui::Popup::is_id_open(ctx, id);
+    s.vcs.branches_popup = open;
+    st.vcs.floating_open_last = open;
 }
 
 /// A small branch glyph (two commits and a fork), painted so it never depends on the font.
@@ -1028,6 +1062,7 @@ fn details_view(
 /// Dialogs, the compare window and the hunk popup (drawn every frame).
 pub fn overlays(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
     dialogs(ctx, s, st);
+    floating_branches(ctx, s, st);
     compare_window(ctx, s, st);
     hunk_popup(ctx, s, st);
     crate::merge_editor::merge_window(ctx, s, st);

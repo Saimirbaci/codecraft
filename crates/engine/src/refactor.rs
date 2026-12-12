@@ -9,9 +9,11 @@
 //! - Move/Copy/Rename/Safe Delete of files, with `workspace/willRenameFiles` edits and a usage
 //!   check before deleting.
 
+pub mod change_signature;
 pub mod file_ops;
 pub mod hierarchy;
 pub mod preview;
+pub mod signature;
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,7 @@ use codecraft_workspace::{EditorId, NotificationLevel, ToolWindowId};
 use crate::popup::ActionItem;
 use crate::{CommandError, Popup, Session, convert};
 
+pub use change_signature::{CallSite, ChangeSignatureDialog};
 pub use file_ops::{Usage, UsageKind};
 pub use hierarchy::{Direction, Hierarchy, HierarchyKind, HierarchyNode};
 pub use preview::{ApplyReport, EditPreview, EntryKind, PreviewEntry};
@@ -64,6 +67,11 @@ pub struct RefactorState {
     pub hierarchy: Option<Hierarchy>,
     /// What the last applied refactoring did.
     pub last_report: Option<ApplyReport>,
+    /// Refactor › Change Signature… dialog.
+    pub change_signature: Option<ChangeSignatureDialog>,
+    /// A change given with the Change Signature command, applied once the calls are found:
+    /// `(generation, change, preview)`.
+    pub(crate) signature_request: Option<(u64, change_signature::RequestedChange, bool)>,
     usages: Option<Receiver<(PathBuf, Vec<Usage>)>>,
     generation: u64,
 }
@@ -90,7 +98,6 @@ pub(crate) enum ActionFilter {
     ExtractFunction,
     ExtractConstant,
     Inline,
-    ChangeSignature,
     Generate,
     ImplementMembers,
     OverrideMembers,
@@ -110,7 +117,6 @@ impl ActionFilter {
             Self::ExtractFunction => "Extract Function",
             Self::ExtractConstant => "Extract Constant",
             Self::Inline => "Inline",
-            Self::ChangeSignature => "Change Signature",
             Self::Generate => "Generate",
             Self::ImplementMembers => "Implement Members",
             Self::OverrideMembers => "Override Members",
@@ -121,7 +127,7 @@ impl ActionFilter {
     /// assists with the empty kind and Implement Members as a quick fix).
     fn only(self) -> &'static [&'static str] {
         match self {
-            Self::RefactorThis | Self::ChangeSignature => &["refactor"],
+            Self::RefactorThis => &["refactor"],
             Self::ExtractVariable | Self::ExtractFunction | Self::ExtractConstant => &["refactor.extract"],
             Self::Inline => &["refactor.inline"],
             Self::Generate | Self::ImplementMembers | Self::OverrideMembers => &[],
@@ -130,7 +136,7 @@ impl ActionFilter {
 
     /// Apply right away when exactly one action matches (else a chooser opens).
     fn auto_apply(self) -> bool {
-        !matches!(self, Self::RefactorThis | Self::Generate | Self::ChangeSignature)
+        !matches!(self, Self::RefactorThis | Self::Generate)
     }
 
     fn empty_message(self) -> &'static str {
@@ -140,7 +146,6 @@ impl ActionFilter {
             Self::ExtractFunction => "Cannot perform refactoring: select statements or an expression to extract",
             Self::ExtractConstant => "Cannot perform refactoring: select a constant expression to extract",
             Self::Inline => "Cannot perform refactoring: put the caret on a variable, function call or type alias",
-            Self::ChangeSignature => "No signature refactorings available here",
             Self::Generate => "Nothing to generate here",
             Self::ImplementMembers => "No methods to implement have been found",
             Self::OverrideMembers => "No methods to override have been found",
@@ -157,10 +162,6 @@ impl ActionFilter {
             Self::ExtractFunction => id == "extract_function" || title.starts_with("Extract into function"),
             Self::ExtractConstant => id == "extract_constant" || title.starts_with("Extract into constant"),
             Self::Inline => id.starts_with("inline_") || kind.starts_with("refactor.inline"),
-            Self::ChangeSignature => {
-                ["param", "return_type", "signature", "arg"].iter().any(|k| id.contains(k))
-                    && kind.starts_with("refactor")
-            }
             Self::Generate => {
                 id.starts_with("generate_")
                     || matches!(
@@ -203,12 +204,16 @@ pub(crate) fn command_item(title: &str, command: &str) -> ActionItem {
 pub(crate) enum RefactorPending {
     PrepareRename { editor: EditorId, offset: usize, fallback: String },
     Rename { title: String, preview: bool },
-    Actions { editor: EditorId, filter: ActionFilter, path: PathBuf, range: lt::Range, retries: u8 },
+    /// `revision`: the document's when asked (an answer for older text is dropped).
+    Actions { editor: EditorId, filter: ActionFilter, path: PathBuf, range: lt::Range, retries: u8, revision: u64 },
     HierarchyRoots { generation: u64 },
     HierarchyChildren { generation: u64, node: usize },
     Implementations { generation: u64 },
     SuperMethod { path: PathBuf, line: u32 },
     ParentModule,
+    /// Change Signature: the function at the caret, then its callers.
+    SignatureItem { generation: u64, path: PathBuf, pos: lt::Position, retries: u8 },
+    SignatureCallers { generation: u64, item: Value, retries: u8 },
     WillRename { renames: Vec<(PathBuf, PathBuf)>, title: String },
 }
 
@@ -232,12 +237,18 @@ pub(crate) fn on_response(s: &mut Session, pending: RefactorPending, result: Res
                 }
             }
         },
-        RefactorPending::Actions { editor, filter, path, range, retries } => match result {
+        RefactorPending::Actions { editor, filter, path, range, retries, revision } => match result {
             // The document changed under the server (e.g. right after an edit): ask again.
             Err(e) if e.code == -32801 && retries < 3 => {
                 if let Err(err) = send_actions(s, editor, filter, path, range, retries + 1) {
                     s.status = err.to_string();
                 }
+            }
+            _ if editor_revision(s, editor).is_some_and(|r| r != revision) => {
+                if matches!(&s.popup, Some(Popup::Actions { pending: true, .. })) {
+                    s.popup = None;
+                }
+                s.status = STALE_EDIT.into();
             }
             result => on_actions(s, editor, filter, result),
         },
@@ -245,6 +256,12 @@ pub(crate) fn on_response(s: &mut Session, pending: RefactorPending, result: Res
         RefactorPending::HierarchyChildren { generation, node } => on_hierarchy_children(s, generation, node, result),
         RefactorPending::Implementations { generation } => on_implementations(s, generation, result),
         RefactorPending::SuperMethod { path, line } => on_super_method(s, &path, line, result),
+        RefactorPending::SignatureItem { generation, path, pos, retries } => {
+            change_signature::on_item(s, generation, (path, pos, retries), result)
+        }
+        RefactorPending::SignatureCallers { generation, item, retries } => {
+            change_signature::on_callers(s, generation, (item, retries), result)
+        }
         RefactorPending::ParentModule => {
             let locs = result.map(hierarchy::locations).unwrap_or_default();
             match locs.first() {
@@ -262,7 +279,7 @@ pub(crate) fn on_response(s: &mut Session, pending: RefactorPending, result: Res
 }
 
 /// Report a refactoring that cannot be performed (RustRover's "Cannot perform refactoring").
-fn cannot(title: &str, s: &mut Session, message: &str) {
+pub(crate) fn cannot(title: &str, s: &mut Session, message: &str) {
     s.status = format!("{title}: {message}");
     s.popup = Some(Popup::Message { title: title.to_string(), text: message.to_string() });
 }
@@ -469,10 +486,61 @@ fn send_actions(
 ) -> Result<(), CommandError> {
     let only = filter.only();
     let p = path.clone();
+    let revision = editor_revision(s, editor).unwrap_or(0);
     s.lsp_send(
         |c| c.code_action_only(&p, range, Vec::new(), only),
-        crate::lsp::Pending::Refactor(RefactorPending::Actions { editor, filter, path, range, retries }),
+        crate::lsp::Pending::Refactor(RefactorPending::Actions { editor, filter, path, range, retries, revision }),
     )
+}
+
+/// How far back from the caret to look for an enclosing macro call.
+const MACRO_LOOKBACK: usize = 4000;
+
+/// The macro whose arguments the end of `before` is in (`println` for `println!("{}", f(x`).
+fn macro_call_around(before: &str) -> Option<String> {
+    let chars: Vec<char> = before.chars().collect();
+    let mut depth = 0usize;
+    let mut i = chars.len();
+    while i > 0 {
+        i -= 1;
+        match chars.get(i)? {
+            ')' | ']' | '}' => depth += 1,
+            '(' | '[' | '{' if depth > 0 => depth -= 1,
+            '(' | '[' | '{' => {
+                let mut j = i;
+                while j > 0 && chars.get(j - 1).is_some_and(|c| c.is_whitespace()) {
+                    j -= 1;
+                }
+                if j == 0 || chars.get(j - 1) != Some(&'!') {
+                    // An ordinary bracket: keep looking outwards.
+                    continue;
+                }
+                let end = j - 1;
+                let mut start = end;
+                while start > 0 && chars.get(start - 1).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                    start -= 1;
+                }
+                if start == end {
+                    return None;
+                }
+                return Some(chars.get(start..end)?.iter().collect());
+            }
+            // A statement boundary outside any bracket: not in a macro.
+            ';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What an answer computed for text that has changed since says (it is dropped, not applied:
+/// its offsets no longer fit).
+pub(crate) const STALE_EDIT: &str = "The file changed while the refactoring was prepared: run it again";
+
+/// The revision of the document an editor shows.
+fn editor_revision(s: &Session, editor: EditorId) -> Option<u64> {
+    let doc = s.ws.editor(editor)?.doc;
+    s.ws.doc(doc).map(|d| d.doc.revision())
 }
 
 /// File refactorings offered by Refactor This next to the server's.
@@ -511,7 +579,20 @@ fn on_actions(s: &mut Session, editor: EditorId, filter: ActionFilter, result: R
         if matches!(&s.popup, Some(Popup::Actions { pending: true, .. })) {
             s.popup = None;
         }
-        s.status = filter.empty_message().into();
+        let in_macro = s.ws.editor(editor).and_then(|e| {
+            let d = s.ws.doc(e.doc)?;
+            let caret = e.selections.primary().start();
+            let before = d.doc.slice(caret.saturating_sub(MACRO_LOOKBACK)..caret);
+            macro_call_around(&before)
+        });
+        s.status = match in_macro {
+            // rust-analyzer offers few refactorings inside macro arguments.
+            Some(name) if filter != ActionFilter::RefactorThis => format!(
+                "{}: rust-analyzer offers none inside the arguments of {name}!(…): move the code out of the macro first",
+                filter.title()
+            ),
+            _ => filter.empty_message().into(),
+        };
         return;
     }
     if filter.auto_apply() && items.len() == 1 {
@@ -1037,6 +1118,16 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_macro_around_the_caret() {
+        assert_eq!(macro_call_around("    println!(\"{}\", greet(who").as_deref(), Some("println"));
+        assert_eq!(macro_call_around("vec![a, f(b), c").as_deref(), Some("vec"));
+        assert_eq!(macro_call_around("assert_eq!(x, y);\n    let z = greet(w").as_deref(), None);
+        assert_eq!(macro_call_around("fn f() {\n    let z = g(w").as_deref(), None);
+        assert_eq!(macro_call_around("").as_deref(), None);
+        assert_eq!(macro_call_around("!(x").as_deref(), None);
+    }
+
     fn action(title: &str, kind: &str, id: &str) -> Value {
         json!({ "title": title, "kind": kind, "data": { "id": format!("{id}:Kind:0"), "codeActionParams": {} } })
     }
@@ -1063,7 +1154,6 @@ mod tests {
         assert_eq!(titles(ActionFilter::Inline), ["Inline variable"]);
         assert_eq!(titles(ActionFilter::ImplementMembers), ["Implement missing members"]);
         assert_eq!(titles(ActionFilter::OverrideMembers), ["Implement default members"]);
-        assert_eq!(titles(ActionFilter::ChangeSignature), ["Remove unused parameter"]);
         assert_eq!(
             titles(ActionFilter::Generate),
             ["Generate `new`", "Implement missing members", "Implement default members"]

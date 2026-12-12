@@ -327,3 +327,134 @@ fn rust_analyzer_refactorings() {
     assert!(root.join("src/helpers.rs").is_file() && !util.exists());
     s.shutdown();
 }
+
+/// Inline with the caret on a function call. Pressed twice before
+/// the server answered applied both answers, the second to text the first had already changed
+/// (four copies of the body); now an answer for older text is dropped.
+#[test]
+fn inline_call_pressed_twice_applies_once() {
+    if codecraft_lsp::find_rust_analyzer().is_none() {
+        eprintln!("rust-analyzer not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    write(&root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n");
+    let main = write(
+        &root,
+        "src/main.rs",
+        "fn greet(name: &str) -> String {\n    format!(\"Hello, {name}!\")\n}\n\nfn main() {\n    let who = \"world\";\n    let text = greet(who);\n    println!(\"{text}\");\n}\n",
+    );
+    let mut s = Session::new();
+    open_project(&mut s, &root);
+    wait(&mut s, "server start", 120, |s| s.lsp_status == LspStatus::Ready);
+    s.execute("file.open", &json!({ "path": main })).unwrap();
+    let at = offset_of(&s, "greet(who") + 2;
+
+    // Inline pressed twice: the call is inlined once.
+    let original = text(&s);
+    let start = Instant::now();
+    while text(&s) == original && start.elapsed() < Duration::from_secs(60) {
+        select(&mut s, at, at);
+        s.status.clear();
+        s.execute("refactor.inline", &Value::Null).unwrap();
+        s.execute("refactor.inline", &Value::Null).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            s.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let inlined = text(&s);
+    assert_eq!(inlined.matches("let name: &str = who;").count(), 1, "{inlined}");
+    assert!(inlined.contains("let text = {\n"), "{inlined}");
+    assert!(!inlined.contains("greet(who)"), "{inlined}");
+}
+
+/// Change Signature from a call inside `println!` (rust-analyzer has no such refactoring; the
+/// menu item used to answer "No signature refactorings available here"): the dialog opens with
+/// the signature, and the change rewrites the definition and the calls in both files.
+#[test]
+fn change_signature_from_a_call() {
+    if codecraft_lsp::find_rust_analyzer().is_none() {
+        eprintln!("rust-analyzer not installed; skipping");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    write(&root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n");
+    let main = write(
+        &root,
+        "src/main.rs",
+        "mod other;\n\nfn greet(name: &str, punct: char) -> String {\n    format!(\"Hello, {name}{punct}\")\n}\n\nfn main() {\n    let who = \"world\";\n    println!(\"{}\", greet(who, '!'));\n    other::run();\n}\n",
+    );
+    let other = write(&root, "src/other.rs", "pub fn run() {\n    let _ = crate::greet(\"x\", '?');\n}\n");
+    let mut s = Session::new();
+    open_project(&mut s, &root);
+    wait(&mut s, "server start", 120, |s| s.lsp_status == LspStatus::Ready);
+    s.execute("file.open", &json!({ "path": main })).unwrap();
+    let at = offset_of(&s, "greet(who") + 2;
+
+    // The dialog: the signature as written, then the calls (once rust-analyzer has indexed).
+    let start = Instant::now();
+    loop {
+        select(&mut s, at, at);
+        s.popup = None;
+        s.execute("refactor.changeSignature", &Value::Null).unwrap();
+        wait(&mut s, "dialog", 60, |s| {
+            s.refactor.change_signature.as_ref().is_some_and(|d| d.calls.is_some()) || s.popup.is_some()
+        });
+        let calls = s.refactor.change_signature.as_ref().and_then(|d| d.calls.as_ref()).map_or(0, Vec::len);
+        if calls == 2 || start.elapsed() > Duration::from_secs(90) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let d = s.refactor.change_signature.clone().unwrap_or_else(|| panic!("no dialog: {} / {:?}", s.status, s.popup));
+    assert_eq!(d.signature.name, "greet");
+    assert_eq!(d.preview(), "fn greet(name: &str, punct: char) -> String");
+    assert_eq!(d.calls.as_ref().map(Vec::len), Some(2), "{d:?}");
+    let state = s.execute("refactor.state", &Value::Null).unwrap();
+    assert_eq!(state["changeSignature"]["callFiles"], 2);
+
+    // Swap the parameters, add one and change the return type; two files open the preview.
+    let r = s
+        .execute(
+            "refactor.changeSignature.apply",
+            &json!({
+                "parameters": [
+                    { "name": "punct", "type": "char", "from": 1 },
+                    { "name": "name", "type": "&str", "from": 0 },
+                    { "name": "times", "type": "usize", "default": "1" },
+                ],
+                "returnType": "Option<String>",
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["calls"], 2);
+    assert!(s.refactor.change_signature.is_none());
+    s.execute("refactor.preview.apply", &Value::Null).unwrap();
+    let main_text = text(&s);
+    assert!(main_text.contains("fn greet(punct: char, name: &str, times: usize) -> Option<String> {"), "{main_text}");
+    assert!(main_text.contains("println!(\"{}\", greet('!', who, 1));"), "{main_text}");
+    let other_text = match s.ws.doc_by_path(&other).and_then(|id| s.ws.doc(id)) {
+        Some(d) => d.doc.text(),
+        None => read(&other),
+    };
+    assert!(other_text.contains("crate::greet('?', \"x\", 1)"), "{other_text}");
+
+    // A bad change is refused and nothing is written.
+    let before = text(&s);
+    let def = offset_of(&s, "fn greet") + 4;
+    select(&mut s, def, def);
+    s.execute("refactor.changeSignature", &Value::Null).unwrap();
+    wait(&mut s, "dialog again", 60, |s| s.refactor.change_signature.as_ref().is_some_and(|d| d.calls.is_some()));
+    let bad = s.execute(
+        "refactor.changeSignature.apply",
+        &json!({ "parameters": [{ "name": "renamed", "type": "char", "from": 0 }] }),
+    );
+    assert!(bad.unwrap_err().to_string().contains("Rename"));
+    assert_eq!(text(&s), before);
+    s.execute("refactor.changeSignature.cancel", &Value::Null).unwrap();
+    assert!(s.refactor.change_signature.is_none());
+}
