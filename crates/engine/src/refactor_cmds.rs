@@ -66,10 +66,52 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "refactor.changeSignature",
             "Change Signature…",
             Some("Cmd+F6"),
-            "{path?, line?, column?} — signature refactorings at the caret (remove unused parameter, wrap/unwrap return type, …)",
+            "{path?, line?, column?, parameters?: [{name, type, from?: int, default?: string}], returnType?: string, preview?: bool} — open the Change Signature dialog for the function at the caret (its definition or a call); with `parameters` (the new list: `from` = index of an existing parameter, not counting self; new ones need `default`, the value calls pass) the change is applied once the calls are found",
             Context::Editor,
             has_lsp_editor,
-            |s, p| actions(s, p, ActionFilter::ChangeSignature),
+            |s, p| {
+                refactor::change_signature::start(s, p)?;
+                ok()
+            },
+        ),
+        spec(
+            "refactor.changeSignature.apply",
+            "Apply Change Signature",
+            None,
+            "{parameters?: [{name, type, from?, default?}], returnType?: string, preview?: bool} — apply the open Change Signature dialog (with these values, else as edited) → {calls}",
+            Context::Global,
+            |s| if s.refactor.change_signature.is_some() { Ok(()) } else { Err("no Change Signature dialog is open".into()) },
+            |s, p| {
+                // Given values replace the dialog's; the rest stays as edited.
+                let mut change = s.refactor.change_signature.as_ref().map(|d| d.change.clone()).unwrap_or_else(|| {
+                    refactor::signature::SignatureChange { params: Vec::new(), ret: String::new() }
+                });
+                if let Some(list) = p.get("parameters").filter(|v| !v.is_null()) {
+                    change.params = serde_json::from_value(list.clone())
+                        .map_err(|e| CommandError::BadParams(format!("parameters: {e}")))?;
+                }
+                match p.get("returnType") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(r)) => change.ret = r.clone(),
+                    Some(_) => return Err(CommandError::BadParams("returnType must be a string".into())),
+                }
+                let change = Some(change);
+                let preview = p.get("preview").and_then(Value::as_bool).unwrap_or(false);
+                let calls = refactor::change_signature::apply(s, change, preview)?;
+                Ok(json!({ "calls": calls }))
+            },
+        ),
+        spec(
+            "refactor.changeSignature.cancel",
+            "Close Change Signature",
+            None,
+            "",
+            Context::Global,
+            always,
+            |s, _| {
+                s.refactor.change_signature = None;
+                ok()
+            },
         ),
         spec(
             "code.generate",
@@ -359,6 +401,10 @@ fn state(s: &mut Session, _: &Value) -> CmdResult {
     Ok(json!({
         "preview": preview,
         "dialog": s.refactor.dialog,
+        "changeSignature": s.refactor.change_signature.as_ref().map(|d| json!({
+            "path": d.path, "signature": d.signature, "change": d.change, "preview": d.preview(),
+            "calls": d.calls.as_ref().map(Vec::len), "callFiles": d.call_files(), "error": d.error,
+        })),
         "hierarchy": hierarchy,
         "lastReport": s.refactor.last_report,
     }))

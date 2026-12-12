@@ -26,6 +26,7 @@ pub fn overlays(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
     let ctx = ui.ctx().clone();
     preview_window(&ctx, s, st);
     dialog(&ctx, s, st);
+    change_signature(&ctx, s, st);
 }
 
 fn buttons(ui: &mut Ui, ok_label: &str, ok_enabled: bool, danger: bool, theme: &Theme) -> (bool, bool) {
@@ -355,6 +356,147 @@ fn dialog(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
     }
     if let Some((id, params)) = action {
         run_command(s, st, id, &params);
+    }
+}
+
+// ---------------------------------------------------------------- Change Signature
+
+/// Refactor › Change Signature…: the parameters (order, types, new ones with the value calls
+/// pass) and the return type. Edits go straight into the engine's dialog state; Refactor and
+/// Preview run `refactor.changeSignature.apply`.
+fn change_signature(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
+    let Some(mut d) = s.refactor.change_signature.clone() else { return };
+    let theme = st.theme.clone();
+    let mut open = true;
+    let mut close = false;
+    let mut action: Option<Value> = None;
+    let rel_path = rel(s, &d.path);
+    crate::windows::resizable(egui::Window::new("Change Signature").default_width(640.0), st, "refactor-signature")
+        .id(Id::new("refactor-signature"))
+        .open(&mut open)
+        .collapsible(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, -60.0])
+        .show(ctx, |ui| {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                close = true;
+            }
+            egui::Grid::new("signature-head").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Name");
+                ui.label(RichText::new(&d.signature.name).monospace().strong())
+                    .on_hover_text("Rename the function with Refactor › Rename (⇧F6)");
+                ui.end_row();
+                ui.label("Return type");
+                ui.add(TextEdit::singleline(&mut d.change.ret).code_editor().hint_text("()").desired_width(320.0));
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Parameters").strong());
+            let mut swap: Option<(usize, usize)> = None;
+            let mut remove: Option<usize> = None;
+            let n = d.change.params.len();
+            egui::Grid::new("signature-params").num_columns(4).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+                ui.label(RichText::new("Name").small().color(theme.text_muted));
+                ui.label(RichText::new("Type").small().color(theme.text_muted));
+                ui.label(RichText::new("Value in calls (new parameters)").small().color(theme.text_muted));
+                ui.label("");
+                ui.end_row();
+                if let Some(self_param) = &d.signature.self_param {
+                    ui.label(RichText::new(self_param).monospace().color(theme.text_muted));
+                    ui.end_row();
+                }
+                for (i, p) in d.change.params.iter_mut().enumerate() {
+                    if p.from.is_some() {
+                        ui.label(RichText::new(&p.name).monospace())
+                            .on_hover_text("Rename a parameter with Refactor › Rename (⇧F6)");
+                    } else {
+                        ui.add(TextEdit::singleline(&mut p.name).code_editor().hint_text("name").desired_width(120.0));
+                    }
+                    ui.add(TextEdit::singleline(&mut p.ty).code_editor().hint_text("type").desired_width(170.0));
+                    if p.from.is_none() {
+                        ui.add(TextEdit::singleline(&mut p.default).code_editor().hint_text("value").desired_width(150.0));
+                    } else {
+                        ui.label("");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("Move up").clicked() {
+                            swap = Some((i, i - 1));
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("↓").small()).on_hover_text("Move down").clicked()
+                        {
+                            swap = Some((i, i + 1));
+                        }
+                        if ui.small_button("✕").on_hover_text("Remove the parameter").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            if let Some((a, b)) = swap {
+                d.change.params.swap(a, b);
+            }
+            if let Some(i) = remove {
+                d.change.params.remove(i);
+            }
+            if ui.small_button("+ Add Parameter").clicked() {
+                d.change.params.push(codecraft_engine::refactor::signature::NewParam {
+                    name: String::new(),
+                    ty: String::new(),
+                    from: None,
+                    default: String::new(),
+                });
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Signature preview").small().color(theme.text_muted));
+            ui.label(RichText::new(d.preview()).monospace());
+            ui.label(RichText::new(rel_path.as_str()).small().color(theme.text_muted));
+            ui.add_space(4.0);
+            let valid = d.change.validate(&d.signature);
+            match (&d.calls, &d.error) {
+                (_, Some(e)) => {
+                    ui.label(RichText::new(e).color(theme.warning));
+                }
+                (None, _) => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(12.0));
+                        ui.label(RichText::new("Looking for calls…").color(theme.text_muted));
+                    });
+                }
+                (Some(calls), _) => {
+                    let text = format!("{} call(s) in {} file(s) will be updated", calls.len(), d.call_files());
+                    ui.label(RichText::new(text).color(theme.text_muted));
+                }
+            }
+            if let Err(e) = &valid {
+                ui.label(RichText::new(e).color(theme.error));
+            }
+            let ready = d.calls.is_some() && valid.is_ok();
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 24.0), Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(ready, egui::Button::new(RichText::new("Refactor").strong()).fill(theme.accent)).clicked()
+                {
+                    action = Some(json!({}));
+                }
+                if ui.add_enabled(ready, egui::Button::new("Preview")).clicked() {
+                    action = Some(json!({ "preview": true }));
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+    // Keep the edits (the calls may have arrived meanwhile: only the change is the dialog's).
+    if let Some(cur) = s.refactor.change_signature.as_mut()
+        && cur.generation_matches(&d)
+    {
+        cur.change = d.change;
+    }
+    if !open || close {
+        run_command(s, st, "refactor.changeSignature.cancel", &Value::Null);
+        return;
+    }
+    if let Some(params) = action {
+        run_command(s, st, "refactor.changeSignature.apply", &params);
     }
 }
 

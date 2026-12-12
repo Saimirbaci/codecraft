@@ -9,9 +9,11 @@
 //! - Move/Copy/Rename/Safe Delete of files, with `workspace/willRenameFiles` edits and a usage
 //!   check before deleting.
 
+pub mod change_signature;
 pub mod file_ops;
 pub mod hierarchy;
 pub mod preview;
+pub mod signature;
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,7 @@ use codecraft_workspace::{EditorId, NotificationLevel, ToolWindowId};
 use crate::popup::ActionItem;
 use crate::{CommandError, Popup, Session, convert};
 
+pub use change_signature::{CallSite, ChangeSignatureDialog};
 pub use file_ops::{Usage, UsageKind};
 pub use hierarchy::{Direction, Hierarchy, HierarchyKind, HierarchyNode};
 pub use preview::{ApplyReport, EditPreview, EntryKind, PreviewEntry};
@@ -64,6 +67,11 @@ pub struct RefactorState {
     pub hierarchy: Option<Hierarchy>,
     /// What the last applied refactoring did.
     pub last_report: Option<ApplyReport>,
+    /// Refactor › Change Signature… dialog.
+    pub change_signature: Option<ChangeSignatureDialog>,
+    /// A change given with the Change Signature command, applied once the calls are found:
+    /// `(generation, change, preview)`.
+    pub(crate) signature_request: Option<(u64, change_signature::RequestedChange, bool)>,
     usages: Option<Receiver<(PathBuf, Vec<Usage>)>>,
     generation: u64,
 }
@@ -90,7 +98,6 @@ pub(crate) enum ActionFilter {
     ExtractFunction,
     ExtractConstant,
     Inline,
-    ChangeSignature,
     Generate,
     ImplementMembers,
     OverrideMembers,
@@ -110,7 +117,6 @@ impl ActionFilter {
             Self::ExtractFunction => "Extract Function",
             Self::ExtractConstant => "Extract Constant",
             Self::Inline => "Inline",
-            Self::ChangeSignature => "Change Signature",
             Self::Generate => "Generate",
             Self::ImplementMembers => "Implement Members",
             Self::OverrideMembers => "Override Members",
@@ -121,7 +127,7 @@ impl ActionFilter {
     /// assists with the empty kind and Implement Members as a quick fix).
     fn only(self) -> &'static [&'static str] {
         match self {
-            Self::RefactorThis | Self::ChangeSignature => &["refactor"],
+            Self::RefactorThis => &["refactor"],
             Self::ExtractVariable | Self::ExtractFunction | Self::ExtractConstant => &["refactor.extract"],
             Self::Inline => &["refactor.inline"],
             Self::Generate | Self::ImplementMembers | Self::OverrideMembers => &[],
@@ -130,7 +136,7 @@ impl ActionFilter {
 
     /// Apply right away when exactly one action matches (else a chooser opens).
     fn auto_apply(self) -> bool {
-        !matches!(self, Self::RefactorThis | Self::Generate | Self::ChangeSignature)
+        !matches!(self, Self::RefactorThis | Self::Generate)
     }
 
     fn empty_message(self) -> &'static str {
@@ -140,7 +146,6 @@ impl ActionFilter {
             Self::ExtractFunction => "Cannot perform refactoring: select statements or an expression to extract",
             Self::ExtractConstant => "Cannot perform refactoring: select a constant expression to extract",
             Self::Inline => "Cannot perform refactoring: put the caret on a variable, function call or type alias",
-            Self::ChangeSignature => "No signature refactorings available here",
             Self::Generate => "Nothing to generate here",
             Self::ImplementMembers => "No methods to implement have been found",
             Self::OverrideMembers => "No methods to override have been found",
@@ -157,10 +162,6 @@ impl ActionFilter {
             Self::ExtractFunction => id == "extract_function" || title.starts_with("Extract into function"),
             Self::ExtractConstant => id == "extract_constant" || title.starts_with("Extract into constant"),
             Self::Inline => id.starts_with("inline_") || kind.starts_with("refactor.inline"),
-            Self::ChangeSignature => {
-                ["param", "return_type", "signature", "arg"].iter().any(|k| id.contains(k))
-                    && kind.starts_with("refactor")
-            }
             Self::Generate => {
                 id.starts_with("generate_")
                     || matches!(
@@ -210,6 +211,9 @@ pub(crate) enum RefactorPending {
     Implementations { generation: u64 },
     SuperMethod { path: PathBuf, line: u32 },
     ParentModule,
+    /// Change Signature: the function at the caret, then its callers.
+    SignatureItem { generation: u64, path: PathBuf, pos: lt::Position, retries: u8 },
+    SignatureCallers { generation: u64, item: Value, retries: u8 },
     WillRename { renames: Vec<(PathBuf, PathBuf)>, title: String },
 }
 
@@ -252,6 +256,12 @@ pub(crate) fn on_response(s: &mut Session, pending: RefactorPending, result: Res
         RefactorPending::HierarchyChildren { generation, node } => on_hierarchy_children(s, generation, node, result),
         RefactorPending::Implementations { generation } => on_implementations(s, generation, result),
         RefactorPending::SuperMethod { path, line } => on_super_method(s, &path, line, result),
+        RefactorPending::SignatureItem { generation, path, pos, retries } => {
+            change_signature::on_item(s, generation, (path, pos, retries), result)
+        }
+        RefactorPending::SignatureCallers { generation, item, retries } => {
+            change_signature::on_callers(s, generation, (item, retries), result)
+        }
         RefactorPending::ParentModule => {
             let locs = result.map(hierarchy::locations).unwrap_or_default();
             match locs.first() {
@@ -269,7 +279,7 @@ pub(crate) fn on_response(s: &mut Session, pending: RefactorPending, result: Res
 }
 
 /// Report a refactoring that cannot be performed (RustRover's "Cannot perform refactoring").
-fn cannot(title: &str, s: &mut Session, message: &str) {
+pub(crate) fn cannot(title: &str, s: &mut Session, message: &str) {
     s.status = format!("{title}: {message}");
     s.popup = Some(Popup::Message { title: title.to_string(), text: message.to_string() });
 }
@@ -1144,7 +1154,6 @@ mod tests {
         assert_eq!(titles(ActionFilter::Inline), ["Inline variable"]);
         assert_eq!(titles(ActionFilter::ImplementMembers), ["Implement missing members"]);
         assert_eq!(titles(ActionFilter::OverrideMembers), ["Implement default members"]);
-        assert_eq!(titles(ActionFilter::ChangeSignature), ["Remove unused parameter"]);
         assert_eq!(
             titles(ActionFilter::Generate),
             ["Generate `new`", "Implement missing members", "Implement default members"]
