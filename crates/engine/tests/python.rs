@@ -322,6 +322,7 @@ fn setup_py_and_doctest_and_missing_modules() {
 
     // Run setup.py Task needs a setup.py.
     assert!(s.execute("tools.runSetupPyTask", &json!({ "task": "sdist" })).is_err());
+    assert!(s.enabled("tools.runSetupPyTask").is_err(), "greyed out without setup.py");
     let r = s.execute("tools.createSetupPy", &json!({ "author": "Ada" })).unwrap();
     let text = std::fs::read_to_string(root.join("setup.py")).unwrap();
     assert!(

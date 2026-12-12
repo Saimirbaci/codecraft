@@ -217,6 +217,16 @@ fn has_active(s: &Session) -> Result<(), String> {
     active(s).map(|_| ())
 }
 
+/// The active tool window has tabs (Run, Build, Terminal, Find), as RustRover greys out the tab
+/// actions elsewhere.
+fn has_tabs(s: &Session) -> Result<(), String> {
+    let tw = active(s)?;
+    match tabs(s, tw) {
+        Some(_) => Ok(()),
+        None => Err(format!("the {} tool window has no tabs", tw.title())),
+    }
+}
+
 /// Stretch the active tool window towards a side (its far edge moves that way).
 fn stretch(s: &mut Session, toward: Side, vertical_up: Option<bool>) -> CmdResult {
     let tw = active(s).map_err(CommandError::Disabled)?;
@@ -410,9 +420,9 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
                 Ok(json!({ "window": tw.key(), "maximized": on }))
             },
         ),
-        spec("window.activeToolWindow.selectNextTab", "Select Next Tab", None, "Next tab of the active tool window (Run, Build, Terminal, Find)", Context::Global, has_active, |s, _| select_tab(s, 1)),
-        spec("window.activeToolWindow.selectPreviousTab", "Select Previous Tab", None, "Previous tab of the active tool window", Context::Global, has_active, |s, _| select_tab(s, -1)),
-        spec("window.activeToolWindow.closeActiveTab", "Close Active Tab", None, "Close the active tool window's selected tab", Context::Global, has_active, |s, _| close_tab(s)),
+        spec("window.activeToolWindow.selectNextTab", "Select Next Tab", None, "Next tab of the active tool window (Run, Build, Terminal, Find)", Context::Global, has_tabs, |s, _| select_tab(s, 1)),
+        spec("window.activeToolWindow.selectPreviousTab", "Select Previous Tab", None, "Previous tab of the active tool window", Context::Global, has_tabs, |s, _| select_tab(s, -1)),
+        spec("window.activeToolWindow.closeActiveTab", "Close Active Tab", None, "Close the active tool window's selected tab", Context::Global, has_tabs, |s, _| close_tab(s)),
         spec("window.activeToolWindow.groupTabs", "Group Tabs", None, "{on?: bool} — show tool window tabs as one grouped list (toggles)", Context::Global, always, |s, p| {
             let on = p.get("on").and_then(Value::as_bool).unwrap_or(!s.ws.layout.group_tabs);
             s.ws.layout.group_tabs = on;
@@ -533,6 +543,10 @@ mod tests {
         // A tool window without tabs says so.
         s.ws.layout.show(ToolWindowId::Problems);
         assert!(s.execute("window.activeToolWindow.selectNextTab", &json!({})).is_err());
+        // …and its tab actions are greyed out.
+        for id in ["window.activeToolWindow.selectNextTab", "window.activeToolWindow.selectPreviousTab", "window.activeToolWindow.closeActiveTab"] {
+            assert!(s.enabled(id).is_err(), "{id}");
+        }
         s.ws.layout.all_hidden = true;
         assert!(s.enabled("window.activeToolWindow.maximizeToolWindow").is_err());
     }

@@ -50,7 +50,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "{task?: string, args?: string} — run `python setup.py <task>` (sdist, bdist_wheel, develop, …) in the Run \
              tool window; without `task` opens the task chooser",
             Context::Global,
-            has_project,
+            has_setup_py,
             run_setup_py_task,
         ),
         spec(
@@ -536,6 +536,13 @@ fn create_setup_py(s: &mut Session, p: &Value) -> CmdResult {
     s.jobs_rescan();
     s.open_file(&path)?;
     Ok(json!({ "path": path }))
+}
+
+/// Run setup.py Task… needs a setup.py in the project (Tools › Create setup.py writes one).
+fn has_setup_py(s: &Session) -> Result<(), String> {
+    has_project(s)?;
+    let root = s.ws.project.as_ref().map(|p| p.root.join("setup.py"));
+    if root.is_some_and(|p| p.is_file()) { Ok(()) } else { Err("the project has no setup.py (Tools › Create setup.py)".into()) }
 }
 
 fn run_setup_py_task(s: &mut Session, p: &Value) -> CmdResult {
