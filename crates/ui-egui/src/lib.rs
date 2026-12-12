@@ -44,6 +44,8 @@ mod inspections_ui;
 pub mod keymap;
 mod markdown;
 mod menus;
+#[cfg(test)]
+mod menu_probe;
 mod merge_editor;
 mod misc_ui;
 mod native_menu;
@@ -646,7 +648,12 @@ impl App {
     }
 
     fn apply_effects(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
-        let effects = std::mem::take(&mut s.effects);
+        #[allow(unused_mut)]
+        let mut effects = std::mem::take(&mut s.effects);
+        #[cfg(test)]
+        if menu_probe::capture(&mut effects) {
+            return;
+        }
         for e in effects {
             match e {
                 Effect::CopyToClipboard(t) => ctx.copy_text(t),
