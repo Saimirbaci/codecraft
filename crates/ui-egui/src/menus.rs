@@ -78,8 +78,9 @@ pub(crate) fn label_for(item: &CatalogItem) -> String {
     match item.id {
         "app.aboutRustRover" => format!("About {DISPLAY_NAME}"),
         "app.quitRustRover" => format!("Quit {DISPLAY_NAME}"),
-        "run.run" | "run.debug" | "run.runWithCoverage" | "run.profile" | "run.runWithValgrindMemcheck" => {
-            item.label.replace("'Run'", "")
+        // Without a session the configuration is unknown; the live label is `dynamic_label`.
+        id @ ("run.run" | "run.debug" | "run.runWithCoverage" | "run.profile" | "run.runWithValgrindMemcheck") => {
+            appearance::run_label(id, None).unwrap_or_else(|| item.label.to_string())
         }
         // The observed label carries the zoom at capture time; the live one is `dynamic_label`.
         "view.appearance.zoomIde" => "Zoom IDE…".into(),

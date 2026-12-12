@@ -192,7 +192,29 @@ pub fn dynamic_label(s: &Session, id: &str) -> Option<String> {
         // Tools › Tasks & Contexts names the active task.
         "tools.tasksContexts.editDefaultTask" => crate::tasks_contexts::edit_label(s),
         "tools.tasksContexts.addChangeListForDefaultTask" => crate::vcs::changelists::add_for_task_label(s),
+        // Run › Run 'name' and friends name the selected run configuration, as the toolbar does.
+        "run.run" | "run.debug" | "run.runWithCoverage" | "run.profile" | "run.runWithValgrindMemcheck" => {
+            let name = s.run_configs.get(s.selected_run_config).map(|c| c.name.as_str());
+            run_label(id, name)?
+        }
         _ => return None,
+    })
+}
+
+/// The label of a Run menu item that names a run configuration: `Run 'name' with Coverage`, or
+/// without a configuration `Run with Coverage`. `None` for any other id.
+pub fn run_label(id: &str, config: Option<&str>) -> Option<String> {
+    let (verb, tail) = match id {
+        "run.run" => ("Run", ""),
+        "run.debug" => ("Debug", ""),
+        "run.runWithCoverage" => ("Run", " with Coverage"),
+        "run.profile" => ("Profile", ""),
+        "run.runWithValgrindMemcheck" => ("Run", " with Valgrind Memcheck"),
+        _ => return None,
+    };
+    Some(match config {
+        Some(name) if !name.is_empty() => format!("{verb} '{name}'{tail}"),
+        _ => format!("{verb}{tail}"),
     })
 }
 
@@ -623,6 +645,25 @@ mod tests {
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap()
+    }
+
+    #[test]
+    fn run_menu_labels_name_the_selected_configuration() {
+        use crate::runs::{ProcessCommand, RunConfig};
+        let mut s = Session::new();
+        assert_eq!(dynamic_label(&s, "run.run").as_deref(), Some("Run"));
+        assert_eq!(dynamic_label(&s, "run.runWithCoverage").as_deref(), Some("Run with Coverage"));
+        assert_eq!(dynamic_label(&s, "run.runWithValgrindMemcheck").as_deref(), Some("Run with Valgrind Memcheck"));
+        s.run_configs = vec![
+            RunConfig::process("a", ProcessCommand::new("/bin/echo", &["a"], std::path::Path::new("/"))),
+            RunConfig::process("my app", ProcessCommand::new("/bin/echo", &["b"], std::path::Path::new("/"))),
+        ];
+        s.selected_run_config = 1;
+        assert_eq!(dynamic_label(&s, "run.run").as_deref(), Some("Run 'my app'"));
+        assert_eq!(dynamic_label(&s, "run.debug").as_deref(), Some("Debug 'my app'"));
+        assert_eq!(dynamic_label(&s, "run.profile").as_deref(), Some("Profile 'my app'"));
+        assert_eq!(dynamic_label(&s, "run.runWithCoverage").as_deref(), Some("Run 'my app' with Coverage"));
+        assert_eq!(run_label("file.open", None), None);
     }
 
     #[test]
