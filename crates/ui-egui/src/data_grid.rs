@@ -178,6 +178,45 @@ fn initial_widths(columns: &[Column], rows: &[Vec<Cell>], char_w: f32) -> Vec<f3
         .collect()
 }
 
+/// Where the Grid Position status bar widget reads the selection of the grid drawn last:
+/// `(frame drawn, text)`.
+const POSITION_ID: &str = "data-grid-position";
+
+/// The Grid Position text for a selection: `row:column` (1-based), with the block size when
+/// more than one cell is selected.
+pub fn position_text(state: &GridState, n_rows: usize, n_cols: usize) -> Option<String> {
+    let rect = state.selected_rect(n_cols)?;
+    if rect.rows.0 >= n_rows {
+        return None;
+    }
+    let (row, col) = match state.selection? {
+        Selection::Cell { row, col } => (row, col.min(n_cols.saturating_sub(1))),
+        Selection::Row(row) => (row, 0),
+    };
+    let here = format!("{}:{}", row + 1, col + 1);
+    if rect.cells() <= 1 {
+        return Some(here);
+    }
+    let rows = rect.rows.1 - rect.rows.0 + 1;
+    let cols = rect.cols.1 - rect.cols.0 + 1;
+    let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    Some(format!("{here} ({}, {})", plural(rows, "row"), plural(cols, "column")))
+}
+
+fn publish_position(ctx: &egui::Context, state: &GridState, n_rows: usize, n_cols: usize) {
+    if let Some(text) = position_text(state, n_rows, n_cols) {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(Id::new(POSITION_ID), (frame, text)));
+    }
+}
+
+/// The Grid Position widget's text: the selection of a grid drawn in this or the previous
+/// frame (the status bar is laid out before the panels that hold grids).
+pub fn current_position(ctx: &egui::Context) -> Option<String> {
+    let (frame, text) = ctx.data(|d| d.get_temp::<(u64, String)>(Id::new(POSITION_ID)))?;
+    (frame + 1 >= ctx.cumulative_frame_nr()).then_some(text)
+}
+
 /// Draw the grid and its status line; returns what the user asked for.
 pub fn show(ui: &mut egui::Ui, id: Id, state: &mut GridState, data: &GridData<'_>, theme: &Theme) -> Vec<GridAction> {
     let mut actions = Vec::new();
@@ -192,6 +231,7 @@ pub fn show(ui: &mut egui::Ui, id: Id, state: &mut GridState, data: &GridData<'_
     }
     let fetched = data.rows.len();
     let n_rows = data.edits.map_or(fetched, |e| e.row_count(fetched));
+    publish_position(ui.ctx(), state, n_rows, data.columns.len());
     let digits = n_rows.max(1).to_string().len().max(2);
     let num_w = digits as f32 * char_w + 16.0;
     let total_w = num_w + state.widths.iter().sum::<f32>();
@@ -710,6 +750,21 @@ fn selection_text(sel: Option<Selection>, rows: &[Vec<Cell>]) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_position_text() {
+        let mut g = GridState::default();
+        assert_eq!(position_text(&g, 10, 3), None);
+        g.select_cell(0, 1);
+        assert_eq!(position_text(&g, 10, 3).as_deref(), Some("1:2"));
+        g.extent = Some((2, 2));
+        assert_eq!(position_text(&g, 10, 3).as_deref(), Some("1:2 (3 rows, 2 columns)"));
+        g.selection = Some(Selection::Row(4));
+        g.extent = None;
+        assert_eq!(position_text(&g, 10, 3).as_deref(), Some("5:1 (1 row, 3 columns)"));
+        assert_eq!(position_text(&g, 3, 3), None, "the row is gone");
+        assert_eq!(position_text(&g, 10, 0), None, "no columns");
+    }
 
     #[test]
     fn hit_testing() {

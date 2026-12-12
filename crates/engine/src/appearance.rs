@@ -31,10 +31,10 @@ pub const ZOOM_STEP: f32 = 0.1;
 /// keeps working once they exist.
 pub const WIDGETS: &[(&str, &str, bool, bool)] = &[
     ("statusText", "Status Text", true, true),
-    ("fileSystemSync", "File System Sync", true, false),
+    ("fileSystemSync", "File System Sync", true, true),
     ("rustExternalLinter", "Rust External Linter", true, true),
-    ("aggregator", "Aggregator", true, false),
-    ("gridPosition", "Grid Position", true, false),
+    ("aggregator", "Aggregator", true, true),
+    ("gridPosition", "Grid Position", true, true),
     ("lineColumnNumber", "Line:Column Number", true, true),
     ("languageServices", "Language Services", true, true),
     ("lineSeparator", "Line Separator", true, true),
@@ -42,11 +42,11 @@ pub const WIDGETS: &[(&str, &str, bool, bool)] = &[
     ("powerSaveMode", "Power Save Mode", true, true),
     ("editorSelectionMode", "Editor Selection Mode", true, true),
     ("indentation", "Indentation", true, true),
-    ("jsonSchema", "JSON Schema", true, false),
+    ("jsonSchema", "JSON Schema", true, true),
     // The New UI shows the branch in the main toolbar, so the status bar widget starts hidden.
     ("gitBranch", "Git Branch", false, true),
     ("readOnlyAttribute", "Read-Only Attribute", true, true),
-    ("rustResolveContext", "Rust Resolve Context", true, false),
+    ("rustResolveContext", "Rust Resolve Context", true, true),
     ("memoryIndicator", "Memory Indicator", false, true),
 ];
 

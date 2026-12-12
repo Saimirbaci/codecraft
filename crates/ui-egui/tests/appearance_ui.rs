@@ -153,6 +153,65 @@ fn navigation_bar_moves_between_status_bar_and_top() {
     assert!(set.compact_mode && !set.show_toolbar && !set.show_tool_window_bars);
 }
 
+/// The menu probe found the status bar path hidden whenever a status message existed (and
+/// messages stay): now both are shown.
+#[test]
+fn the_status_bar_path_stays_next_to_a_status_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = ready(dir.path());
+    run(&mut h, "editor.setSelection", json!({ "anchor": 20 }));
+    h.state_mut().session.status = "Saved all files".into();
+    h.run_steps(2);
+    assert!(h.query_by_label("Saved all files").is_some(), "the message is shown");
+    assert!(h.query_by_label("src").is_some(), "the path is shown with it");
+    run(&mut h, "view.appearance.navigationBar.dontShow", Value::Null);
+    h.state_mut().session.status = "Saved all files".into();
+    h.run_steps(2);
+    assert!(h.query_by_label("src").is_none(), "Don't Show hides the path");
+    assert!(h.query_by_label("Saved all files").is_some());
+}
+
+/// File System Sync, Aggregator, JSON Schema and Rust Resolve Context draw something (the
+/// probe found them toggling a setting nothing used).
+#[test]
+fn the_new_status_bar_widgets_show_and_hide() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = ready(dir.path());
+    // File System Sync: the project is watched.
+    assert!(h.query_by_label("⟳").is_some(), "file system sync widget");
+    run(&mut h, "view.appearance.statusBarWidgets.fileSystemSync", Value::Null);
+    assert!(h.query_by_label("⟳").is_none());
+    // Aggregator: the background work count.
+    h.state_mut().session.ws.tasks.insert(
+        "t".into(),
+        codecraft_workspace::BackgroundTask { title: "Indexing".into(), message: None, percentage: None },
+    );
+    h.run_steps(2);
+    assert!(h.query_by_label("⚙ 1").is_some(), "aggregator widget");
+    run(&mut h, "view.appearance.statusBarWidgets.aggregator", Value::Null);
+    assert!(h.query_by_label("⚙ 1").is_none());
+    h.state_mut().session.ws.tasks.clear();
+    // Rust Resolve Context: the crate of main.rs (once cargo metadata is in).
+    let start = Instant::now();
+    while h.state().session.ws.project.as_ref().is_some_and(|p| p.cargo.is_none()) && start.elapsed() < Duration::from_secs(60) {
+        h.run_steps(1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if h.state().session.ws.project.as_ref().is_some_and(|p| p.cargo.is_some()) {
+        h.run_steps(2);
+        assert!(h.query_by_label("demo (bin)").is_some(), "resolve context widget");
+        run(&mut h, "view.appearance.statusBarWidgets.rustResolveContext", Value::Null);
+        assert!(h.query_by_label("demo (bin)").is_none());
+    }
+    // JSON Schema: a JSON file names its schema.
+    let json_file = dir.path().join("package.json");
+    std::fs::write(&json_file, "{\n  \"$schema\": \"https://json.schemastore.org/package.json\"\n}\n").unwrap();
+    run(&mut h, "file.open", json!({ "path": json_file }));
+    assert!(h.query_by_label("JSON: package").is_some(), "JSON schema widget");
+    run(&mut h, "view.appearance.statusBarWidgets.jsonSchema", Value::Null);
+    assert!(h.query_by_label("JSON: package").is_none());
+}
+
 #[test]
 fn in_window_menus_show_catalog_items_once_with_checkmarks() {
     let dir = tempfile::tempdir().unwrap();
