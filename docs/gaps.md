@@ -1741,7 +1741,13 @@ Known shortfalls against RustRover, ranked. Update this list when you close one 
     deduplication, abandoned transfer/run-state cleanup, live byte progress and cancelling a busy
     transfer remain incomplete. Mirrored projects exclude .git; remote VCS is not implemented.
     Remote Debug/Profile target defaults do not replace track 5 debugger/profiler validation.
-    Track 6 still owns ssh -G / Match, askpass, automatic reconnect and robust retained queues.
+    Track 6 still owns ssh -G / Match, askpass and robust retained queues. ~~automatic
+    reconnect~~ (2026-12-14: a lost connection, also one only a remote terminal noticed (its
+    ssh ended with 255), reconnects by itself after 5/10/30/60 s, never after Disconnect or for
+    authentication/host-key/configuration failures; once back, the mirror syncs (changes made on
+    the host meanwhile were missed before) and the remote tabs the connection took down reopen
+    in place, resuming the Claude Code or agent session they ran then, at most 3 times in two
+    minutes; such tabs are also kept by the session snapshot for the next start).
 
     Follow-up verification: 46 focused remote engine and 7 remote UI tests pass, including proxy
     rejection, toolchain-aware probing, installation/fallback, bounded retries, adaptive polling,
