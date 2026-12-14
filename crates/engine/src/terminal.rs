@@ -749,7 +749,7 @@ pub fn snapshot(s: &Session) -> (Vec<TerminalSnapshot>, Option<usize>) {
     let mut out = Vec::new();
     let mut active = None;
     for (i, tab) in s.terminal.tabs.iter().enumerate() {
-        if (tab.command.is_some() && !tab.claude) || !tab.alive() {
+        if (tab.command.is_some() && !tab.claude) || !(tab.alive() || connection_lost(tab)) {
             continue;
         }
         if i == s.terminal.active {
@@ -775,6 +775,14 @@ pub fn snapshot(s: &Session) -> (Vec<TerminalSnapshot>, Option<usize>) {
         });
     }
     (out, active)
+}
+
+/// `ssh` exits with 255 when the connection fails (the network dropped, the laptop slept, the
+/// host rebooted); the remote shell's own exit (`exit`, Ctrl-D) gives its status instead. A
+/// remote tab lost that way is kept for the next start, with the session the host last reported
+/// running in it, so the agent resumes rather than vanishing at the next autosave.
+fn connection_lost(tab: &TerminalTab) -> bool {
+    tab.remote && matches!(&tab.status, TabStatus::Exited(info) if info.code == Some(255))
 }
 
 /// The Claude Code session running in `tab`: the one its hook reported (for a shell tab, only

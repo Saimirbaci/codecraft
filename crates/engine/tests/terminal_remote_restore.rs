@@ -326,3 +326,68 @@ fn remote_tabs_resume_codex_agy_and_prime_agent_on_the_host() {
     });
     s.shutdown();
 }
+
+/// The SSH connection drops (network gone, laptop asleep) while Claude Code and Codex run in
+/// remote tabs: `ssh` exits with 255 and the tabs end. They used to be left out of the next
+/// autosave, so nothing was resumed after a restart. They are kept with the sessions the host
+/// last reported; a tab the user ended with `exit` is not.
+#[test]
+fn remote_tabs_lost_to_a_dropped_connection_are_resumed() {
+    if !Path::new("/bin/bash").is_file() {
+        eprintln!("skipped: no /bin/bash");
+        return;
+    }
+    let e = env();
+    std::fs::write(e.bin.join("codex"), FAKE_CODEX).unwrap();
+    std::fs::set_permissions(e.bin.join("codex"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // An ssh whose connection can be cut: SIGTERM makes it exit 255, like a lost connection.
+    let ssh = std::fs::read_to_string(e.bin.join("ssh")).unwrap();
+    let dropping = ssh.replace(
+        " exec /bin/sh -c \"$*\"",
+        " /bin/sh -c \"$*\" <&0 &\nchild=$!\ntrap 'kill -9 $child 2>/dev/null; exit 255' TERM\nwait $child\nexit $?",
+    );
+    assert_ne!(dropping, ssh);
+    std::fs::write(e.bin.join("ssh"), dropping).unwrap();
+    let mut s = session(&e);
+    let work = tab_id(&s.execute("terminal.new", &json!({ "title": "Claude" })).unwrap());
+    run(&mut s, work, "cd ~/app && claude", "fake-claude ready sess-remote-1");
+    let codex = tab_id(&s.execute("terminal.new", &json!({ "title": "Codex" })).unwrap());
+    run(&mut s, codex, "cd ~/app && codex", "fake-codex ready 0199aaaa-codex-1");
+    let quit = tab_id(&s.execute("terminal.new", &json!({ "title": "Quit" })).unwrap());
+    run(&mut s, quit, "echo up-$((1+1))", "up-2");
+    wait_until(&mut s, "both sessions", |s| {
+        let (tabs, _) = codecraft_engine::terminal::snapshot(s);
+        tabs.iter().any(|t| t.claude.is_some()) && tabs.iter().any(|t| t.agent.is_some())
+    });
+
+    // The user ends one tab; the connection of the other two drops.
+    s.execute("terminal.sendText", &json!({ "tab": quit, "text": "exit\r" })).unwrap();
+    for id in [work, codex] {
+        let pid = s.terminal.tabs.iter().find(|t| t.id == id).unwrap().term.pid().unwrap();
+        assert!(std::process::Command::new("kill").arg("-TERM").arg(pid.to_string()).status().unwrap().success());
+    }
+    wait_until(&mut s, "all three tabs to end", |s| s.terminal.tabs.iter().all(|t| !t.alive()));
+    let codes: Vec<Value> = s.execute("terminal.list", &json!({})).unwrap().as_array().unwrap().iter().map(|t| t["exitCode"].clone()).collect();
+    assert_eq!(codes, [json!(255), json!(255), json!(0)]);
+
+    let snapshot = codecraft_engine::session_store::snapshot(&s);
+    let kept: Vec<(Option<String>, Option<String>)> = snapshot
+        .terminals
+        .iter()
+        .map(|t| (t.claude.as_ref().map(|c| c.session.clone()), t.agent.as_ref().map(|a| a.session.clone())))
+        .collect();
+    assert_eq!(kept, [(Some("sess-remote-1".into()), None), (None, Some("0199aaaa-codex-1".into()))], "{:?}", snapshot.terminals);
+    assert!(snapshot.terminals.iter().all(|t| t.remote && t.cwd == e.rhome.join("app")));
+    s.shutdown();
+
+    // The next start, with the host back: both resume there.
+    let mut s = session(&e);
+    codecraft_engine::session_store::restore(&mut s, &snapshot);
+    assert_eq!(s.terminal.tabs.len(), 2);
+    let ids: Vec<u64> = s.terminal.tabs.iter().map(|t| t.id).collect();
+    let out = wait_text(&mut s, ids[0], "fake-claude ready sess-remote-1");
+    assert!(out.contains("--resume sess-remote-1"), "{out}");
+    let out = wait_text(&mut s, ids[1], "fake-codex ready 0199aaaa-codex-1");
+    assert!(out.contains("fake-codex resume 0199aaaa-codex-1"), "{out}");
+    s.shutdown();
+}
