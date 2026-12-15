@@ -424,6 +424,8 @@ pub struct RemoteState {
     pub conflicts: Vec<PathBuf>,
     pub conflicts_open: bool,
     tree_queue: std::collections::VecDeque<(String, Step)>,
+    /// Reconnecting by itself after the connection was lost.
+    pub(crate) reconnect: AutoReconnect,
     watcher: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
     /// Test Connection results by server.
     pub tests: BTreeMap<String, TestStatus>,
@@ -492,6 +494,7 @@ impl Default for RemoteState {
             conflicts: Vec::new(),
             conflicts_open: false,
             tree_queue: Default::default(),
+            reconnect: AutoReconnect::default(),
             watcher: None,
             tests: BTreeMap::new(),
             servers: None,
@@ -1226,6 +1229,7 @@ pub(crate) fn pump(s: &mut Session) -> bool {
         }
     }
     apply_reload(s);
+    changed |= maintain_reconnect(s);
     maintain_watcher(s);
     let interactive = interactive_busy(s);
     if let Some((_, streaming, dirty)) = &s.remote.watcher
@@ -1261,6 +1265,97 @@ pub(crate) fn pump(s: &mut Session) -> bool {
 /// the watcher, probing language servers) waits so keystrokes stay snappy. Only typing counts:
 /// output alone, such as a coding agent redrawing its screen, used to hold the refresh off for
 /// as long as the agent ran, so files created on the host never reached the project tree.
+/// Waits between automatic reconnect attempts: 5 s, 10 s, 30 s, then every minute.
+const RECONNECT_BACKOFF: [u64; 4] = [5, 10, 30, 60];
+/// Connected this long, the backoff starts over at the next loss.
+const RECONNECT_STABLE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+pub(crate) struct AutoReconnect {
+    pub(crate) attempts: u32,
+    pub(crate) next: Option<Instant>,
+    connected_since: Option<Instant>,
+}
+
+impl AutoReconnect {
+    fn delay(&self) -> Duration {
+        let i = usize::try_from(self.attempts).unwrap_or(usize::MAX).min(RECONNECT_BACKOFF.len() - 1);
+        Duration::from_secs(RECONNECT_BACKOFF.get(i).copied().unwrap_or(60))
+    }
+}
+
+/// A failure that retrying cannot fix: the user has to act (keys, host keys, configuration).
+fn needs_the_user(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    ["permission denied", "host key verification failed", "remote host identification has changed",
+        "too many authentication failures", "could not resolve hostname", "bad configuration",
+        "restore deployment mapping", "restore the remote project's deployment mapping", "not a remote project"]
+        .iter()
+        .any(|needle| e.contains(needle))
+}
+
+/// Something showed the SSH connection is gone (a remote terminal's ssh ended with 255): the
+/// project is marked so, and reconnects by itself.
+pub(crate) fn connection_lost(s: &mut Session, why: &str) {
+    if let Some(p) = &mut s.remote.project
+        && p.connection == ConnectionState::Connected
+    {
+        p.connection = ConnectionState::Failed;
+        p.error = Some(why.into());
+        s.status = format!("{}: {why}; reconnecting…", p.server);
+    }
+}
+
+/// Reconnect a remote project whose connection failed, with backoff. Never after Disconnect
+/// (the user's choice) or for a failure only the user can fix.
+fn maintain_reconnect(s: &mut Session) -> bool {
+    let Some(project) = s.remote.project.as_ref() else {
+        s.remote.reconnect = AutoReconnect::default();
+        return false;
+    };
+    let now = Instant::now();
+    let (connection, blocked) = (project.connection.clone(), project.error.as_deref().is_some_and(needs_the_user) || s.remote.busy());
+    let r = &mut s.remote.reconnect;
+    match connection {
+        ConnectionState::Connected => {
+            r.next = None;
+            let since = *r.connected_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= RECONNECT_STABLE {
+                r.attempts = 0;
+            }
+            false
+        }
+        ConnectionState::Failed => {
+            r.connected_since = None;
+            if blocked {
+                r.next = None;
+                return false;
+            }
+            let delay = r.delay();
+            let due = *r.next.get_or_insert(now + delay);
+            if now < due {
+                return false;
+            }
+            r.attempts = r.attempts.saturating_add(1);
+            r.next = None;
+            let attempt = r.attempts;
+            match s.execute("remote.project.reconnect", &Value::Null) {
+                Ok(_) => s.status = format!("Reconnecting to the remote host (attempt {attempt})…"),
+                Err(error) => log::debug!("automatic reconnect: {error}"),
+            }
+            true
+        }
+        ConnectionState::Disconnected => {
+            s.remote.reconnect = AutoReconnect::default();
+            false
+        }
+        ConnectionState::Cached | ConnectionState::Connecting => {
+            r.connected_since = None;
+            false
+        }
+    }
+}
+
 pub(crate) fn interactive_busy(s: &Session) -> bool {
     s.terminal.tabs.iter().any(|tab| tab.remote && tab.alive() && tab.term.recently_typed(Duration::from_secs(3)))
 }
@@ -1500,11 +1595,13 @@ fn finish(s: &mut Session, follow: Follow, result: Result<Vec<String>, String>) 
                 TestStatus::Failed(e) => format!("{server}: {e}"),
                 TestStatus::Running => String::new(),
             };
+            let mut back = false;
             if let Some(p) = &mut s.remote.project
                 && p.server == server
             {
                 match &status {
                     TestStatus::Ok(_) => {
+                        back = p.connection != ConnectionState::Connected;
                         p.connection = ConnectionState::Connected;
                         p.error = None;
                     }
@@ -1516,6 +1613,19 @@ fn finish(s: &mut Session, follow: Follow, result: Result<Vec<String>, String>) 
                 }
             }
             s.remote.tests.insert(server, status);
+            if back {
+                // The host may have changed while unreachable, and the watcher saw none of it
+                // (not counted as a change event: it must not slow the next ones down).
+                if s.remote.auto_refresh && !s.remote.helpers_disabled
+                    && let Err(error) = s.execute("remote.syncFromRemote", &Value::Null)
+                {
+                    s.notify(NotificationLevel::Warning, "Sync after reconnecting", error.to_string());
+                }
+                let reopened = crate::terminal::revive_lost(s);
+                if reopened > 0 {
+                    s.status = format!("Reconnected to {}; reopened {reopened} terminal tab(s)", s.remote.project.as_ref().map_or("", |p| p.server.as_str()));
+                }
+            }
             if restart && s.lsp_enabled {
                 let kinds: std::collections::BTreeSet<_> = s.servers.keys().copied()
                     .chain(s.ws.docs().filter_map(|d| crate::lsp::server_kind(d.language))).collect();

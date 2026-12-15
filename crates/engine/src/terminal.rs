@@ -92,6 +92,9 @@ pub struct TerminalTab {
     pub screen: Screen,
     /// Set by the bell; cleared when the tab is shown.
     pub bell: bool,
+    /// A remote tab whose SSH connection was lost: what the session snapshot keeps of it, taken
+    /// at that moment (the host may say the agent stopped later: it died with the connection).
+    pub(crate) lost: Option<TerminalSnapshot>,
     pub term: Terminal,
 }
 
@@ -175,6 +178,9 @@ pub struct TerminalState {
     pub data_dir: Option<PathBuf>,
     /// Extra environment for every tab (tests point `HOME` at a temporary directory).
     pub env: Vec<(String, String)>,
+    /// Remote tabs reopened after a lost connection (by key): how many times in a row, and when
+    /// last, so a tab that keeps failing is left alone.
+    revived: std::collections::HashMap<String, (u32, Instant)>,
     /// The shell integration directory written this session.
     pub(crate) installed: Option<PathBuf>,
 }
@@ -206,6 +212,7 @@ impl Default for TerminalState {
             remote_poll_every: REMOTE_POLL,
             data_dir: None,
             env: Vec::new(),
+            revived: std::collections::HashMap::new(),
             installed: None,
         }
     }
@@ -443,6 +450,7 @@ pub(crate) fn open(s: &mut Session, new: NewTab) -> Result<u64, CommandError> {
         status: TabStatus::Running,
         screen,
         bell: false,
+        lost: None,
         term,
     });
     if !new.background {
@@ -509,6 +517,7 @@ pub(crate) fn close(s: &mut Session, index: usize) -> bool {
 /// Drain background events; true if anything changed.
 pub(crate) fn pump(s: &mut Session) -> bool {
     let mut changed = false;
+    let mut lost = false;
     let mut effects = Vec::new();
     let mapping = s.project_root().zip(s.remote.absolute_root.as_ref()).map(|(root, remote)| codecraft_lsp::path_mapper::RootMapper::new(&root.to_string_lossy(), remote));
     for tab in &mut s.terminal.tabs {
@@ -526,7 +535,10 @@ pub(crate) fn pump(s: &mut Session) -> bool {
                         tab.cwd = dir;
                     }
                 }
-                TermEvent::Exited(info) => tab.status = TabStatus::Exited(info),
+                TermEvent::Exited(info) => {
+                    tab.status = TabStatus::Exited(info);
+                    lost |= connection_lost(tab);
+                }
             }
         }
         if tab.term.take_dirty() {
@@ -535,6 +547,18 @@ pub(crate) fn pump(s: &mut Session) -> bool {
         }
     }
     s.effects.extend(effects);
+    if lost {
+        let frozen: Vec<(usize, TerminalSnapshot)> = s.terminal.tabs.iter().enumerate()
+            .filter(|(_, t)| connection_lost(t) && t.lost.is_none())
+            .map(|(i, t)| (i, live_snapshot(s, t)))
+            .collect();
+        for (i, snapshot) in frozen {
+            if let Some(tab) = s.terminal.tabs.get_mut(i) {
+                tab.lost = Some(snapshot);
+            }
+        }
+        crate::remote::connection_lost(s, "SSH connection lost: a remote terminal's ssh ended with status 255");
+    }
     poll_cwds(s);
     poll_remote(s);
     poll_agents(s);
@@ -749,32 +773,49 @@ pub fn snapshot(s: &Session) -> (Vec<TerminalSnapshot>, Option<usize>) {
     let mut out = Vec::new();
     let mut active = None;
     for (i, tab) in s.terminal.tabs.iter().enumerate() {
-        if (tab.command.is_some() && !tab.claude) || !tab.alive() {
+        if (tab.command.is_some() && !tab.claude) || !(tab.alive() || connection_lost(tab)) {
             continue;
         }
         if i == s.terminal.active {
             active = Some(out.len());
         }
-        let claude = claude_session(s, tab);
-        let agent = if claude.is_none() { agent_session(s, tab) } else { None };
-        // A remote tab's session belongs to the directory Claude Code (or the agent) ran in on
-        // the host.
-        let cwd = match (tab.remote, s.terminal.remote_claude.get(&tab.key), &agent) {
-            (true, Some(r), _) if claude.is_some() => r.state.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| tab.cwd.clone()),
-            (true, _, Some(a)) => a.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| tab.cwd.clone()),
-            _ => tab.cwd.clone(),
-        };
-        out.push(TerminalSnapshot {
-            key: Some(tab.key.clone()),
-            name: tab.renamed.then(|| tab.name.clone()),
-            cwd,
-            kind: if tab.claude { TerminalKind::ClaudeCode } else { TerminalKind::Shell },
-            claude,
-            agent: agent.map(|a| AgentSnapshot { agent: a.agent.name().into(), session: a.session }),
-            remote: tab.remote,
-        });
+        out.push(tab_snapshot(s, tab));
     }
     (out, active)
+}
+
+/// What a session snapshot keeps of `tab` (for a tab lost with its connection, what it was then).
+fn tab_snapshot(s: &Session, tab: &TerminalTab) -> TerminalSnapshot {
+    tab.lost.clone().unwrap_or_else(|| live_snapshot(s, tab))
+}
+
+fn live_snapshot(s: &Session, tab: &TerminalTab) -> TerminalSnapshot {
+    let claude = claude_session(s, tab);
+    let agent = if claude.is_none() { agent_session(s, tab) } else { None };
+    // A remote tab's session belongs to the directory Claude Code (or the agent) ran in on
+    // the host.
+    let cwd = match (tab.remote, s.terminal.remote_claude.get(&tab.key), &agent) {
+        (true, Some(r), _) if claude.is_some() => r.state.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| tab.cwd.clone()),
+        (true, _, Some(a)) => a.cwd.as_ref().map(PathBuf::from).unwrap_or_else(|| tab.cwd.clone()),
+        _ => tab.cwd.clone(),
+    };
+    TerminalSnapshot {
+        key: Some(tab.key.clone()),
+        name: tab.renamed.then(|| tab.name.clone()),
+        cwd,
+        kind: if tab.claude { TerminalKind::ClaudeCode } else { TerminalKind::Shell },
+        claude,
+        agent: agent.map(|a| AgentSnapshot { agent: a.agent.name().into(), session: a.session }),
+        remote: tab.remote,
+    }
+}
+
+/// `ssh` exits with 255 when the connection fails (the network dropped, the laptop slept, the
+/// host rebooted); the remote shell's own exit (`exit`, Ctrl-D) gives its status instead. A
+/// remote tab lost that way is kept for the next start, with the session the host last reported
+/// running in it, so the agent resumes rather than vanishing at the next autosave.
+fn connection_lost(tab: &TerminalTab) -> bool {
+    tab.remote && matches!(&tab.status, TabStatus::Exited(info) if info.code == Some(255))
 }
 
 /// The Claude Code session running in `tab`: the one its hook reported (for a shell tab, only
@@ -865,45 +906,7 @@ pub(crate) fn restore(s: &mut Session, saved: &[TerminalSnapshot], active: Optio
     let mut opened = 0;
     let mut select = None;
     for (i, tab) in saved.iter().take(MAX_TERMINALS.min(MAX_TABS)).enumerate() {
-        let name = tab.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(|n| n.chars().take(100).collect());
-        let renamed = name.is_some();
-        let cwd = Some(tab.cwd.clone()).filter(|d| d.is_absolute() && (d.is_dir() || s.remote.project.is_some()));
-        let key = tab.key.clone().filter(|k| shell_int::valid_id(k));
-        // A remote tab's session is resumed on its host, so only in a remote project.
-        let resume = resumable(tab.claude.as_ref()).filter(|_| !tab.remote || s.remote.project.is_some());
-        // Another agent's session: resumed in the shell, on the host for a remote tab.
-        let agent = resumable_agent(tab.agent.as_ref())
-            .filter(|_| resume.is_none() && tab.kind == TerminalKind::Shell)
-            .filter(|_| !tab.remote || s.remote.project.is_some());
-        let local_shell = (resume.is_some() || agent.is_some()) && !tab.remote;
-        let base = NewTab { cwd, title: name, renamed, background: true, key, local_shell, ..NewTab::default() };
-        let result = match tab.kind {
-            TerminalKind::ClaudeCode => {
-                crate::terminal_cmds::claude_tab(s, resume.as_deref(), base).and_then(|new| open(s, new))
-            }
-            TerminalKind::Shell => {
-                let preface = match (&resume, base.key.as_deref().and_then(|k| shell_int::output_file(s, k))) {
-                    (None, Some(path)) if agent.is_none() => {
-                        std::fs::read_to_string(path).ok().and_then(|t| shell_int::output_preface(&t))
-                    }
-                    _ => None,
-                };
-                let opened = open(s, NewTab { preface, ..base });
-                if let (Ok(id), Some(session)) = (&opened, &resume)
-                    && let Some(t) = s.terminal.tabs.iter().find(|t| t.id == *id)
-                {
-                    // Typed into the shell (it reads it once ready), so the tab is back at its
-                    // prompt when Claude Code exits.
-                    t.term.send_text(&format!("claude --resume {session}\r"));
-                }
-                if let (Ok(id), Some((kind, session))) = (&opened, &agent)
-                    && let Some(t) = s.terminal.tabs.iter().find(|t| t.id == *id)
-                {
-                    t.term.send_text(&format!("{}\r", kind.resume_command(session)));
-                }
-                opened
-            }
-        };
+        let result = reopen(s, tab);
         match result {
             Ok(_) => {
                 if active == Some(i) {
@@ -916,6 +919,93 @@ pub(crate) fn restore(s: &mut Session, saved: &[TerminalSnapshot], active: Optio
     }
     s.terminal.active = select.unwrap_or(0);
     opened
+}
+
+/// Open a tab from its snapshot, resuming the Claude Code or agent session it ran.
+fn reopen(s: &mut Session, tab: &TerminalSnapshot) -> Result<u64, CommandError> {
+    let name = tab.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(|n| n.chars().take(100).collect());
+    let renamed = name.is_some();
+    let cwd = Some(tab.cwd.clone()).filter(|d| d.is_absolute() && (d.is_dir() || s.remote.project.is_some()));
+    let key = tab.key.clone().filter(|k| shell_int::valid_id(k));
+    // A remote tab's session is resumed on its host, so only in a remote project.
+    let resume = resumable(tab.claude.as_ref()).filter(|_| !tab.remote || s.remote.project.is_some());
+    // Another agent's session: resumed in the shell, on the host for a remote tab.
+    let agent = resumable_agent(tab.agent.as_ref())
+        .filter(|_| resume.is_none() && tab.kind == TerminalKind::Shell)
+        .filter(|_| !tab.remote || s.remote.project.is_some());
+    let local_shell = (resume.is_some() || agent.is_some()) && !tab.remote;
+    let base = NewTab { cwd, title: name, renamed, background: true, key, local_shell, ..NewTab::default() };
+    match tab.kind {
+        TerminalKind::ClaudeCode => {
+            crate::terminal_cmds::claude_tab(s, resume.as_deref(), base).and_then(|new| open(s, new))
+        }
+        TerminalKind::Shell => {
+            let preface = match (&resume, base.key.as_deref().and_then(|k| shell_int::output_file(s, k))) {
+                (None, Some(path)) if agent.is_none() => {
+                    std::fs::read_to_string(path).ok().and_then(|t| shell_int::output_preface(&t))
+                }
+                _ => None,
+            };
+            let opened = open(s, NewTab { preface, ..base });
+            if let (Ok(id), Some(session)) = (&opened, &resume)
+                && let Some(t) = s.terminal.tabs.iter().find(|t| t.id == *id)
+            {
+                // Typed into the shell (it reads it once ready), so the tab is back at its
+                // prompt when Claude Code exits.
+                t.term.send_text(&format!("claude --resume {session}\r"));
+            }
+            if let (Ok(id), Some((kind, session))) = (&opened, &agent)
+                && let Some(t) = s.terminal.tabs.iter().find(|t| t.id == *id)
+            {
+                t.term.send_text(&format!("{}\r", kind.resume_command(session)));
+            }
+            opened
+        }
+    }
+}
+
+/// How often in a row a remote tab is reopened after a lost connection before it is left ended
+/// (a tab that fails again within [`REVIVE_WINDOW`] counts as the same streak).
+const MAX_REVIVES: u32 = 3;
+const REVIVE_WINDOW: Duration = Duration::from_secs(120);
+
+/// The SSH connection is back: reopen in place the remote tabs it took down, each resuming the
+/// session the host last reported running in it. Returns how many were reopened.
+pub(crate) fn revive_lost(s: &mut Session) -> usize {
+    let mut revived = 0;
+    let lost: Vec<usize> = (0..s.terminal.tabs.len()).filter(|&i| s.terminal.tabs.get(i).is_some_and(connection_lost)).collect();
+    for index in lost.into_iter().rev() {
+        let Some(tab) = s.terminal.tabs.get(index) else { continue };
+        let key = tab.key.clone();
+        let streak = match s.terminal.revived.get(&key) {
+            Some((n, at)) if at.elapsed() < REVIVE_WINDOW => *n,
+            _ => 0,
+        };
+        if streak >= MAX_REVIVES {
+            continue;
+        }
+        let saved = tab_snapshot(s, tab);
+        let was_active = s.terminal.active == index;
+        let before = s.terminal.tabs.len();
+        match reopen(s, &saved) {
+            Ok(_) if s.terminal.tabs.len() == before + 1 => {
+                // The new tab takes the old one's place.
+                let mut old = s.terminal.tabs.remove(index);
+                s.terminal.closing.push(old.term.terminate());
+                if let Some(new) = s.terminal.tabs.pop() {
+                    s.terminal.tabs.insert(index, new);
+                }
+                if was_active {
+                    s.terminal.active = index;
+                }
+                s.terminal.revived.insert(key, (streak + 1, Instant::now()));
+                revived += 1;
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("cannot reopen a remote terminal tab: {e}"),
+        }
+    }
+    revived
 }
 
 /// A tab the user closed: its history, saved output and session record go too.

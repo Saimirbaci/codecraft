@@ -1218,6 +1218,58 @@ fn redraw_bursts_keep_screen_snapshots_nonblocking_and_wakes_bounded() {
     term.terminate();
 }
 
+/// A lost connection reconnects by itself, after a wait that grows; never after Disconnect, and
+/// not for a failure only the user can fix.
+#[test]
+fn a_lost_connection_reconnects_by_itself_with_backoff() {
+    use crate::remote::ConnectionState;
+    let (f, mut s) = fake();
+    let root = open_mirror(&f, &mut s);
+    let fail = |s: &mut Session, error: &str| {
+        let p = s.remote.project.as_mut().unwrap();
+        p.connection = ConnectionState::Failed;
+        p.error = Some(error.into());
+    };
+    let state = |s: &Session| s.remote.project.as_ref().unwrap().connection.clone();
+
+    fail(&mut s, "ssh: connect to host web.example port 22: Network is unreachable");
+    // Changed on the host while unreachable.
+    std::fs::write(f.remote.join("proj/a.txt"), "changed while offline").unwrap();
+    s.pump();
+    // The first attempt waits 5 seconds.
+    let due = s.remote.reconnect.next.unwrap();
+    assert!(due > Instant::now() + Duration::from_secs(4));
+    assert_eq!(state(&s), ConnectionState::Failed);
+    s.remote.reconnect.next = Some(Instant::now());
+    s.pump();
+    assert_eq!(s.remote.reconnect.attempts, 1);
+    pump_until(&mut s, |s| s.remote.project.as_ref().unwrap().connection == ConnectionState::Connected);
+    // Back: the mirror syncs from the host, which may have changed meanwhile.
+    settle(&mut s);
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "changed while offline");
+
+    // Lost again soon after: the next wait is longer.
+    fail(&mut s, "Connection closed by remote host");
+    s.pump();
+    assert!(s.remote.reconnect.next.unwrap() > Instant::now() + Duration::from_secs(9));
+
+    // Only the user can fix these.
+    for error in ["deploy@web.example: Permission denied (publickey).", "Host key verification failed."] {
+        fail(&mut s, error);
+        s.remote.reconnect.next = Some(Instant::now());
+        s.pump();
+        assert!(s.remote.reconnect.next.is_none(), "{error}");
+        assert_eq!(state(&s), ConnectionState::Failed);
+    }
+
+    // Disconnect is the user's choice.
+    fail(&mut s, "Connection closed by remote host");
+    run(&mut s, "remote.project.disconnect", json!({}));
+    s.pump();
+    assert_eq!(state(&s), ConnectionState::Disconnected);
+    assert!(s.remote.reconnect.next.is_none() && s.remote.reconnect.attempts == 0);
+}
+
 /// A file created on the host reaches the project tree while a remote terminal keeps printing
 /// (a coding agent's screen redraws all the time). Output used to count as "interactive", so
 /// the refresh, and the watcher that would have noticed the file, waited for as long as it ran.
