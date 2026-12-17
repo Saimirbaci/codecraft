@@ -60,6 +60,10 @@ pub struct ApprovalRequest {
     /// choosing it counts as Allow once). Used for calls that act on SSH hosts and containers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+    /// A file edit whose proposal the user may trim change by change before allowing it (the
+    /// asker applies the final `proposed`). Agents that write the file themselves can't be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub editable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +92,18 @@ impl ApprovalSink {
         title: impl Into<String>,
         kind: ApprovalKind,
     ) -> (ApprovalId, Receiver<Decision>) {
-        self.send(source.into(), title.into(), kind, false)
+        self.send(source.into(), title.into(), kind, false, false)
+    }
+
+    /// [`ApprovalSink::ask`] for a file edit the asker applies itself from the final proposal,
+    /// so the user may undo some of its changes first ([`Approvals::set_proposed`]).
+    pub fn ask_editable(
+        &self,
+        source: impl Into<String>,
+        title: impl Into<String>,
+        kind: ApprovalKind,
+    ) -> (ApprovalId, Receiver<Decision>) {
+        self.send(source.into(), title.into(), kind, false, true)
     }
 
     /// [`ApprovalSink::ask`] for a request that must be asked every time (no "Always").
@@ -98,13 +113,20 @@ impl ApprovalSink {
         title: impl Into<String>,
         kind: ApprovalKind,
     ) -> (ApprovalId, Receiver<Decision>) {
-        self.send(source.into(), title.into(), kind, true)
+        self.send(source.into(), title.into(), kind, true, false)
     }
 
-    fn send(&self, source: String, title: String, kind: ApprovalKind, once: bool) -> (ApprovalId, Receiver<Decision>) {
+    fn send(
+        &self,
+        source: String,
+        title: String,
+        kind: ApprovalKind,
+        once: bool,
+        editable: bool,
+    ) -> (ApprovalId, Receiver<Decision>) {
         let id = ApprovalId(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let req = ApprovalRequest { id, source, title, kind, once };
+        let req = ApprovalRequest { id, source, title, kind, once, editable };
         if self.tx.send((req, tx)).is_err() {
             log::warn!("approval queue closed; request {id:?} denied");
         }
@@ -160,6 +182,24 @@ impl Approvals {
         self.pending.is_empty()
     }
 
+    /// The pending request `id`.
+    pub fn get(&self, id: ApprovalId) -> Option<&ApprovalRequest> {
+        self.pending().find(|r| r.id == id)
+    }
+
+    /// Replace an editable file edit's proposal (the user undid some of its changes).
+    pub fn set_proposed(&mut self, id: ApprovalId, text: String) -> Result<(), String> {
+        let (req, _) = self.pending.iter_mut().find(|(r, _)| r.id == id).ok_or("the request is no longer pending")?;
+        match &mut req.kind {
+            ApprovalKind::FileEdit { proposed, .. } if req.editable => {
+                *proposed = text;
+                Ok(())
+            }
+            ApprovalKind::FileEdit { .. } => Err(format!("{} applies its edit itself: allow or deny all of it", req.source)),
+            _ => Err("the request is not a file edit".into()),
+        }
+    }
+
     /// Answer a request. Returns false if it is no longer pending.
     pub fn decide(&mut self, id: ApprovalId, decision: Decision) -> bool {
         let Some(pos) = self.pending.iter().position(|(r, _)| r.id == id) else { return false };
@@ -196,6 +236,26 @@ impl Approvals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an editable file edit's proposal can be changed before it is answered.
+    #[test]
+    fn only_editable_file_edits_take_a_new_proposal() {
+        let mut a = Approvals::default();
+        let sink = a.sink();
+        let edit = |p: &str| ApprovalKind::FileEdit { path: "/p/a.rs".into(), original: "a\n".into(), proposed: p.into() };
+        let (mine, _rx1) = sink.ask_editable("Claude Code", "Edit a.rs", edit("b\n"));
+        let (theirs, _rx2) = sink.ask("Codex", "Edit a.rs", edit("c\n"));
+        let (cmd, _rx3) = sink.ask("Codex", "run", ApprovalKind::Command { command: "ls".into(), cwd: None });
+        a.pump();
+        assert!(a.get(mine).unwrap().editable && !a.get(theirs).unwrap().editable);
+        a.set_proposed(mine, "a\nb\n".into()).unwrap();
+        let ApprovalKind::FileEdit { proposed, .. } = &a.get(mine).unwrap().kind else { panic!() };
+        assert_eq!(proposed, "a\nb\n");
+        assert!(a.set_proposed(theirs, "x".into()).unwrap_err().contains("applies its edit itself"));
+        assert!(a.set_proposed(cmd, "x".into()).is_err());
+        a.decide(mine, Decision::Deny);
+        assert!(a.set_proposed(mine, "x".into()).is_err(), "no longer pending");
+    }
 
     /// A once-only request is never answered by an earlier "Always", and "Always" on it counts
     /// as Allow once.

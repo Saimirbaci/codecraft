@@ -175,6 +175,7 @@ pub mod usages;
 pub mod vcs;
 mod vcs_cmds;
 mod vcs_ext_cmds;
+mod diff_cmds;
 pub mod vcs_merge;
 mod view_cmds;
 mod watch;

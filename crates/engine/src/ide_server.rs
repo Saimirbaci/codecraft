@@ -707,13 +707,23 @@ fn open_diff(s: &mut Session, client: ClientId, request: Value, args: &Value, re
     let verb = if path.exists() { "Edit" } else { "Create" };
     let title = format!("{verb} {shown}");
     let kind = ApprovalKind::FileEdit { path: path.clone(), original, proposed: proposed.clone() };
-    let (approval, decision) = s.approvals.sink().ask(APPROVAL_SOURCE, title, kind);
+    let (approval, decision) = s.approvals.sink().ask_editable(APPROVAL_SOURCE, title, kind);
     let Some(r) = &mut s.ide.running else {
         reply.send(rejected(&tab_name));
         return;
     };
     r.diffs.push(PendingDiff { approval, decision, reply, client, request, path, proposed, tab_name });
     s.status = format!("Claude Code proposes changes to {shown}");
+}
+
+/// Change what an `openDiff` card will write when allowed (the user undid some changes); Claude
+/// Code is told the final text when the file is saved. False if no pending diff has that card.
+pub(crate) fn set_proposed(s: &mut Session, approval: ApprovalId, text: &str) -> bool {
+    let Some(d) = s.ide.running.as_mut().and_then(|r| r.diffs.iter_mut().find(|d| d.approval == approval)) else {
+        return false;
+    };
+    d.proposed = text.to_string();
+    true
 }
 
 /// Remove pending diffs matching `f` (Claude closed their tabs): their cards go away and the

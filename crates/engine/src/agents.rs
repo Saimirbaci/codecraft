@@ -990,6 +990,40 @@ pub(crate) fn review_decide(
 
 /// Write one reviewed file into the project. Returns whether the disk was written (as opposed
 /// to an open document).
+/// Undo one change of a pending review file's agent version (`change` indexes
+/// [`crate::agent::diff::changes`] with the same `ignore_whitespace`): accepting the file later
+/// writes the rest. Returns the changes left.
+pub(crate) fn review_revert_change(
+    s: &mut Session,
+    id: JobId,
+    path: &str,
+    change: usize,
+    ignore_whitespace: bool,
+) -> Result<usize, CommandError> {
+    let job = s.agents.job_mut(id).ok_or_else(|| no_job(id))?;
+    if job.review_pending {
+        return Err(CommandError::Failed("the review is still being prepared".into()));
+    }
+    let abs = crate::normalize_path(Path::new(path));
+    let file = job
+        .review
+        .iter_mut()
+        .find(|f| f.rel == path || f.path == abs || f.path == Path::new(path))
+        .ok_or_else(|| CommandError::BadParams(format!("{path} is not in the review of job {}", id.0)))?;
+    if file.decision != ReviewDecision::Pending {
+        return Err(CommandError::Failed(format!("{} is already decided", file.rel)));
+    }
+    let (Some(original), Some(proposed)) = (&file.original, &file.proposed) else {
+        return Err(CommandError::Failed(format!("{} was added or deleted as a whole: accept or reject it", file.rel)));
+    };
+    if file.binary {
+        return Err(CommandError::Failed(format!("{} is not a text file", file.rel)));
+    }
+    let (text, left) = crate::diff_cmds::revert_nth(original, proposed, change, ignore_whitespace)?;
+    file.proposed = Some(text);
+    Ok(left)
+}
+
 fn apply_review_file(s: &mut Session, f: &ReviewFile) -> Result<bool, String> {
     match f.change {
         ChangeKind::Deleted => {
