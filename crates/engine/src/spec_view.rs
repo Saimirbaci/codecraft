@@ -917,6 +917,7 @@ fn start_agent(s: &mut Session, p: &Value, work: AgentWork) -> CmdResult {
             title: Some(title),
             include_file: false,
             include_selection: false,
+            sandbox: None,
         },
     )?;
     s.spec.jobs.insert(key.clone(), SpecJob { job: id, work });

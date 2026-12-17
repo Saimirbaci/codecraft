@@ -365,7 +365,61 @@ fn tree(ui: &mut egui::Ui, s: &Session, theme: &Theme, selected: Option<&str>, c
                 }
             },
         );
+        sandboxes(ui, s, theme, cmds);
     });
+}
+
+/// Sandboxes: container sandboxes on this engine and the light (OS) sandbox.
+fn sandboxes(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
+    use codecraft_engine::sandbox::Status;
+    let list = &s.sandbox.sandboxes;
+    egui::CollapsingHeader::new(RichText::new(format!("🛡 Sandboxes ({})", list.len())).strong())
+        .id_salt("docker-sandboxes")
+        .default_open(!list.is_empty())
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let has_project = s.project_root().is_some();
+                if ui
+                    .add_enabled(has_project, egui::Button::new("New for Project").small())
+                    .on_hover_text("A container with only this project mounted, no network, 4 GB and 2 CPUs")
+                    .clicked()
+                {
+                    cmds.push(("sandbox.create", json!({})));
+                }
+                if ui
+                    .add_enabled(has_project, egui::Button::new("Light Terminal").small())
+                    .on_hover_text("Your shell under the OS sandbox: writes only to the project, no keys or credentials")
+                    .clicked()
+                {
+                    cmds.push(("sandbox.terminal", json!({ "sandbox": "light" })));
+                }
+            });
+            for b in list {
+                let (dot, state) = match &b.status {
+                    Status::Ready => (theme.success, "ready".to_string()),
+                    Status::Creating => (theme.warning, "creating…".to_string()),
+                    Status::Removing => (theme.text_disabled, "removing…".to_string()),
+                    Status::Failed(e) => (theme.error, format!("failed: {e}")),
+                };
+                let key = format!("sandbox:{}", b.name);
+                let detail = format!("{}  {state}", b.image);
+                let resp = row(ui, None, &key, Some(dot), &b.name, &detail, theme)
+                    .on_hover_text(format!("{}\nMounted: {}", b.image, b.root.display()));
+                if resp.double_clicked() && b.status == Status::Ready {
+                    cmds.push(("sandbox.terminal", json!({ "sandbox": b.name })));
+                }
+                resp.context_menu(|ui| {
+                    if ui.add_enabled(b.status == Status::Ready, egui::Button::new("Open Terminal")).clicked() {
+                        cmds.push(("sandbox.terminal", json!({ "sandbox": b.name })));
+                        ui.close();
+                    }
+                    if ui.button("Remove").clicked() {
+                        cmds.push(("sandbox.remove", json!({ "sandbox": b.name })));
+                        ui.close();
+                    }
+                });
+            }
+        });
 }
 
 /// `12.5% · 120.0MiB` for a row.

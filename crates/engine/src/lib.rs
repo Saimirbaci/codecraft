@@ -180,6 +180,8 @@ mod pane_cmds;
 pub mod panes;
 pub mod web;
 mod web_cmds;
+pub mod sandbox;
+mod sandbox_cmds;
 pub mod vcs_merge;
 mod view_cmds;
 mod watch;
@@ -271,6 +273,8 @@ pub struct Session {
     pub panes: panes::PaneState,
     /// The pages of web panes.
     pub web: web::WebState,
+    /// Container sandboxes and sandboxed command runs.
+    pub sandbox: sandbox::SandboxState,
     pub ws: Workspace,
     pub popup: Option<Popup>,
     pub find_bar: Option<FindBar>,
@@ -427,6 +431,7 @@ impl Session {
             app_update: app_update::State::default(),
             panes: panes::PaneState::default(),
             web: web::WebState::default(),
+            sandbox: sandbox::SandboxState::default(),
             ws: Workspace::new(),
             popup: None,
             find_bar: None,
@@ -704,6 +709,7 @@ impl Session {
         changed |= misc::pump(self);
         changed |= appearance::pump(self);
         changed |= docker::pump(self);
+        changed |= sandbox::pump(self);
         let section_started = std::time::Instant::now();
         changed |= remote::pump(self);
         self.record_frame_section("remote::pump", section_started.elapsed());
@@ -739,6 +745,7 @@ impl Session {
         !self.servers.is_empty()
             || self.selfupdate.busy
             || self.web.loading()
+            || self.sandbox.busy()
             || self.runs.any_running()
             || self.jobs.any_running()
             || self.agents.any_active()

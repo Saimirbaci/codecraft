@@ -36,6 +36,9 @@ pub struct CliRequest {
     /// Extra environment for the agent process (the IDE's port and the job's tag, for an MCP
     /// server the user registered with the CLI itself).
     pub env: Vec<(String, String)>,
+    /// Run the CLI through this program and arguments (a sandbox: `sandbox-exec -p … --`,
+    /// `bwrap … --`); the CLI and its arguments follow them.
+    pub wrapper: Option<(PathBuf, Vec<String>)>,
 }
 
 /// How a backend's headless (Auto/Review) runs get MCP servers.
@@ -140,7 +143,14 @@ pub fn args(req: &CliRequest) -> Vec<String> {
 
 /// A ready-to-spawn command: program, args, working directory, `PATH` and environment.
 pub fn build_command(req: &CliRequest) -> Command {
-    let mut cmd = Command::new(&req.program);
+    let mut cmd = match &req.wrapper {
+        Some((wrapper, before)) => {
+            let mut c = Command::new(wrapper);
+            c.args(before).arg(&req.program);
+            c
+        }
+        None => Command::new(&req.program),
+    };
     cmd.args(args(req)).current_dir(&req.cwd);
     apply_env(&mut cmd, req.backend, req.scrub_api_keys);
     for (k, v) in &req.env {
@@ -183,6 +193,7 @@ mod tests {
             scrub_api_keys: true,
             mcp_servers: Vec::new(),
             env: Vec::new(),
+            wrapper: None,
         }
     }
 
@@ -237,6 +248,18 @@ mod tests {
         r.resume = Some("c-1".into());
         r.bypass = false;
         assert_eq!(args(&r), ["-p", "fix it", "--output-format", "stream-json", "--conversation", "c-1"]);
+    }
+
+    #[test]
+    fn a_wrapper_runs_the_cli_inside_it() {
+        let mut r = req(Backend::Claude);
+        r.wrapper = Some((PathBuf::from("/usr/bin/sandbox-exec"), vec!["-p".into(), "(version 1)".into(), "--".into()]));
+        let cmd = build_command(&r);
+        assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
+        let a: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&a[..4], ["-p", "(version 1)", "--", r.program.to_string_lossy().as_ref()]);
+        assert_eq!(&a[4..], args(&r).as_slice(), "the CLI's own arguments follow unchanged");
+        assert_eq!(cmd.get_current_dir(), Some(r.cwd.as_path()));
     }
 
     #[test]

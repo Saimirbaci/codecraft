@@ -285,6 +285,14 @@ fn new_job(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, 
         add_context_button(ui, s, st);
         ui.checkbox(&mut st.agent.attach_file, "Current file").on_hover_text("Tell the agent which file is open");
         ui.checkbox(&mut st.agent.attach_selection, "Selection").on_hover_text("Include the selected text");
+        if st.agent.mode != AgentMode::Ask {
+            let mut sandbox = s.agents.settings.sandbox;
+            let hint = "Run the agent in the OS sandbox: it writes only to its working tree and its own state, and \
+                        cannot read SSH keys or cloud credentials (Settings › Tools)";
+            if ui.checkbox(&mut sandbox, "Sandbox").on_hover_text(hint).changed() {
+                let _ = s.execute("agent.settings", &json!({ "sandbox": sandbox }));
+            }
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let ready = support.is_ok() && !st.agent.prompt.trim().is_empty();
             let button = egui::Button::new(RichText::new("Send").color(theme.text)).fill(theme.accent);

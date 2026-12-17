@@ -278,6 +278,7 @@ pub(crate) fn pump(s: &mut Session) -> bool {
             title: Some(title),
             include_file: false,
             include_selection: false,
+            sandbox: None,
         };
         match agents::start(s, req) {
             Ok(id) => {

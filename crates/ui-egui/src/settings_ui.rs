@@ -915,7 +915,16 @@ fn tools_page(ui: &mut egui::Ui, s: &mut Session, st: &UiState, cmds: &mut Cmds)
             cmds.push(("agent.settings", json!({ "scrubApiKeys": scrub })));
         }
         ui.end_row();
-        ui.label("Agent worktrees");
+        ui.label("Sandbox agent jobs").on_hover_text(
+            "Run Auto and Review jobs in the OS sandbox: they write only to their working tree and their own \
+             state, and cannot read SSH keys or cloud credentials",
+        );
+        let mut sandbox = s.agents.settings.sandbox;
+        if ui.checkbox(&mut sandbox, "").changed() {
+            cmds.push(("agent.settings", json!({ "sandbox": sandbox })));
+        }
+        ui.end_row();
+                ui.label("Agent worktrees");
         let mut dir = s.agents.settings.worktrees_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         if ui.add(TextEdit::singleline(&mut dir).hint_text("~/.codecraft/worktrees").desired_width(320.0)).lost_focus()
         {

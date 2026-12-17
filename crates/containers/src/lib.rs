@@ -13,6 +13,7 @@
 pub mod api;
 pub mod endpoint;
 pub mod http;
+pub mod sandbox;
 pub mod stream;
 
 pub use api::{Client, ContainerSummary, CreateSpec, EngineInfo, Event, ExecOutput, Sample, Stats};

@@ -1227,6 +1227,7 @@ fn detected(s: &mut Session, root: &Path, purpose: Purpose, list: &mut Vec<Propo
                 title: Some("Generate run configurations".into()),
                 include_file: false,
                 include_selection: false,
+            sandbox: None,
             };
             let saved = current(s);
             reconcile(list, &saved);

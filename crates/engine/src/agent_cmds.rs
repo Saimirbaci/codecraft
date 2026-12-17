@@ -38,8 +38,9 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             None,
             "{backend: \"claude\"|\"codex\"|\"grok\"|\"antigravity\", mode: \"auto\"|\"ask\"|\"review\", prompt: string, \
              attachments?: [path], cwd?: path, title?: string, includeActiveFile?: bool (default true), \
-             includeSelection?: bool (default true)} → {job, session} (`session`: the saved session's id, \
-             see agent.sessions.*)",
+             includeSelection?: bool (default true), sandbox?: bool (run Auto/Review jobs in the OS sandbox: \
+             writes only to the working tree, no keys or credentials; default: the agents setting)} → {job, session} \
+             (`session`: the saved session's id, see agent.sessions.*)",
             Context::Global,
             always,
             start,
@@ -195,8 +196,8 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "agent.settings",
             "Agent Settings",
             None,
-            "{scrubApiKeys?: bool, worktreesDir?: path, binaries?: {backend: path}, acp?: {backend: [program, args…]}} \
-             → the settings",
+            "{scrubApiKeys?: bool, worktreesDir?: path, binaries?: {backend: path}, acp?: {backend: [program, args…]}, \
+             sandbox?: bool (run Auto/Review jobs in the OS sandbox by default)} → the settings",
             Context::Global,
             always,
             settings,
@@ -249,6 +250,7 @@ fn start(s: &mut Session, p: &Value) -> CmdResult {
         title: opt_str(p, "title").map(str::to_string),
         include_file: bool_or(p, "includeActiveFile", true),
         include_selection: bool_or(p, "includeSelection", true),
+        sandbox: p.get("sandbox").and_then(Value::as_bool),
     };
     let id = agents::start(s, req)?;
     let session = s.agents.job(id).and_then(|j| j.session_key.clone());
@@ -315,6 +317,10 @@ fn settings(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(v) = p.get("scrubApiKeys") {
         s.agents.settings.scrub_api_keys =
             v.as_bool().ok_or_else(|| CommandError::BadParams("scrubApiKeys must be a boolean".into()))?;
+    }
+    if let Some(v) = p.get("sandbox") {
+        s.agents.settings.sandbox =
+            v.as_bool().ok_or_else(|| CommandError::BadParams("sandbox must be a boolean".into()))?;
     }
     if let Some(v) = p.get("worktreesDir") {
         s.agents.settings.worktrees_dir = match v {

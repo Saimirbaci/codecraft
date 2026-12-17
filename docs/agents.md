@@ -496,6 +496,25 @@ The Docker panel's data come from the engine's socket when the connection is loc
 Desktop, Colima, Podman, the CodeCraft engine). `docker.stats` gives live CPU and memory of
 running containers (the first call starts sampling every 2 s for 30 s; CPU needs two samples).
 
+Sandboxes are for running untrusted builds and tests. **`sandbox.exec {command}`** runs a shell
+command line in the **light** sandbox by default: on this machine, in the project, under the OS
+sandbox (macOS Seatbelt, Linux bubblewrap) — it may write only the project, temp folders and
+build caches, cannot read `~/.ssh`, cloud credentials, `.netrc` and similar, and has no network
+unless `network: "local"|"full"`. **`sandbox.create {image?, network?, memoryMb?, cpus?}`** makes
+a container sandbox on the selected engine with only the project mounted at the same path, no
+network unless `network: "full"`, capped memory, CPUs and processes and no privilege escalation;
+`sandbox.exec {sandbox, command}` then runs in it. Runs are asynchronous: poll `sandbox.output`.
+```json
+{ "command": "cargo test 2>&1 | tail -5" }                    (sandbox.exec)   → { "run": 1 }
+{ "run": 1 }                                                  (sandbox.output) → { "done": true, "exitCode": 0, "stdout": "test result: ok. 12 passed…", "stderr": "", "seconds": 8.4, … }
+{ "name": "box", "network": "off" }                           (sandbox.create) → { "sandbox": "box", "image": "rust:1-slim", "root": "/work/app" }
+{ "sandbox": "box", "command": "npm ci && npm test", "timeoutSeconds": 900 } (sandbox.exec) → { "run": 2 }
+```
+`sandbox.list`, `sandbox.terminal {sandbox}` (a Terminal tab inside) and `sandbox.remove
+{sandbox}` complete the set. `sandbox.*` needs the `run` capability; `sandbox.list` and
+`sandbox.output` are reads. Agent jobs themselves run in the OS sandbox with `agent.start
+{sandbox: true}` or the `sandbox` agent setting.
+
 ### Databases
 
 **`db_sources`** — `{}` → `[{ "id": "ds-1", "name": "Shop", "kind": "sqlite", "readOnly": false, "confirmWrites": false, "status": "connected", "schemas": [{ "name": "main", "tables": ["items"] }] }]`.
