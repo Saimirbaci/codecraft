@@ -38,7 +38,8 @@ pub struct Response {
 
 /// Writes a request. `body` is sent as JSON.
 pub fn write_request(w: &mut impl Write, method: &str, path: &str, body: Option<&[u8]>) -> io::Result<()> {
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: codecraft-engine\r\nConnection: close\r\n");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: codecraft-engine\r\nConnection: close\r\n");
     if let Some(body) = body {
         req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     }
@@ -211,7 +212,8 @@ mod tests {
 
     #[test]
     fn chunked_response_with_extensions_and_trailers() {
-        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n1\r\n!\r\n0\r\nTrailer: v\r\n\r\n";
+        let raw =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n1\r\n!\r\n0\r\nTrailer: v\r\n\r\n";
         let r = request(Duplex { input: Cursor::new(raw.to_vec()), output: Vec::new() }, "GET", "/", None).unwrap();
         assert_eq!(r.body, b"hello!");
     }

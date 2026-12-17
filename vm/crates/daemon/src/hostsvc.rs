@@ -195,10 +195,11 @@ fn forward_upstream(packet: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> 
         }
         let mut buf = vec![0u8; 4096];
         if let Ok((n, from)) = sock.recv_from(&mut buf)
-            && from == *server {
-                buf.truncate(n);
-                return Some(buf);
-            }
+            && from == *server
+        {
+            buf.truncate(n);
+            return Some(buf);
+        }
     }
     log!("dns: no upstream answered");
     None

@@ -143,8 +143,7 @@ pub fn read_line(r: &mut impl Read) -> io::Result<Option<String>> {
 
 /// Reads one JSON line into `T`. EOF is an `UnexpectedEof` error.
 pub fn read_json<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<T> {
-    let line =
-        read_line(r)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"))?;
+    let line = read_line(r)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"))?;
     serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad message: {e}")))
 }
 
@@ -194,7 +193,8 @@ pub fn write_frame(w: &mut impl Write, kind: FrameKind, payload: &[u8]) -> io::R
     if payload.len() > MAX_FRAME {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "frame too large"));
     }
-    let len = u32::try_from(payload.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
+    let len =
+        u32::try_from(payload.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
     let mut header = [0u8; 5];
     header[0] = kind as u8;
     header[1..].copy_from_slice(&len.to_be_bytes());
@@ -358,7 +358,10 @@ mod tests {
     fn read_line_rejects_garbage() {
         let long = vec![b'a'; MAX_LINE + 10];
         assert_eq!(read_line(&mut Cursor::new(long)).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(read_line(&mut Cursor::new(vec![0xff, 0xfe, b'\n'])).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_line(&mut Cursor::new(vec![0xff, 0xfe, b'\n'])).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         let err = read_json::<Request>(&mut Cursor::new(b"{\"op\":\"nope\"}\n".to_vec())).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }

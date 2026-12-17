@@ -160,10 +160,12 @@ pub fn a_records(packet: &[u8]) -> Vec<Ipv4Addr> {
         // Only handles the pointer form we emit.
         let (Some(rtype), Some(rdlen)) = (u16_at(packet, at + 2), u16_at(packet, at + 10)) else { break };
         let data = at + 12;
-        if rtype == TYPE_A && rdlen == 4
-            && let Some(o) = packet.get(data..data + 4) {
-                out.push(Ipv4Addr::new(o[0], o[1], o[2], o[3]));
-            }
+        if rtype == TYPE_A
+            && rdlen == 4
+            && let Some(o) = packet.get(data..data + 4)
+        {
+            out.push(Ipv4Addr::new(o[0], o[1], o[2], o[3]));
+        }
         at = data + usize::from(rdlen);
     }
     out

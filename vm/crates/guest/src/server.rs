@@ -171,9 +171,12 @@ fn exec(mut conn: UnixStream, argv: Vec<String>, tty: bool, rows: u16, cols: u16
     let Ok(writer) = conn.try_clone() else { return };
     let writer = Arc::new(Mutex::new(writer));
     let mut pumps = Vec::new();
-    for out in [child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)]
-        .into_iter()
-        .flatten()
+    for out in [
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
     {
         let w = Arc::clone(&writer);
         pumps.push(thread::spawn(move || pump_out(out, &w)));
@@ -321,6 +324,8 @@ pub fn shutdown(agent: &Agent) -> ! {
         }
     }
     sys::sync();
+    // Give freed data-disk blocks back to the host before powering off.
+    let _ = Command::new("fstrim").arg(crate::setup::DATA_MOUNT).status();
     let _ = Command::new("umount").args(["-a", "-r", "-t", "ext4"]).status();
     sys::sync();
     eprintln!("codecraft-guest: powering off");

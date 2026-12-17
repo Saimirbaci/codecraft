@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codecraft_engine_proto::ENGINE_VERSION;
 use codecraft_engine_proto::config::EngineConfig;
 use codecraft_engine_proto::control::{ControlRequest, Status};
 use codecraft_engine_proto::paths::EnginePaths;
 use codecraft_engine_proto::splice;
 use codecraft_engine_proto::wire::{self, FrameKind, Request, Response};
-use codecraft_engine_proto::ENGINE_VERSION;
 
 const USAGE: &str = "\
 ccengine: the CodeCraft container engine (a Docker-compatible engine in a lightweight VM)
@@ -107,7 +107,8 @@ fn daemon_binary(paths: &EnginePaths) -> PathBuf {
 
 /// One control request; the daemon must be running.
 fn control(paths: &EnginePaths, req: &ControlRequest) -> Result<Option<serde_json::Value>, String> {
-    let mut s = UnixStream::connect(paths.control_sock()).map_err(|e| format!("the engine daemon is not running ({e}); run `ccengine start`"))?;
+    let mut s = UnixStream::connect(paths.control_sock())
+        .map_err(|e| format!("the engine daemon is not running ({e}); run `ccengine start`"))?;
     wire::write_json(&mut s, req).map_err(|e| e.to_string())?;
     let resp: Response = wire::read_json(&mut s).map_err(|e| format!("no answer from the daemon: {e}"))?;
     resp.into_result().map_err(|e| e.to_string())
@@ -159,9 +160,15 @@ fn print_status(s: &Status) {
     if let Some(up) = s.uptime_secs {
         println!("uptime:      {up} s");
     }
-    println!("vm:          {} vCPU, {} MiB{}", s.cpus, s.memory_mib, s.vm_pid.map(|p| format!(", pid {p}")).unwrap_or_default());
+    println!(
+        "vm:          {} vCPU, {} MiB{}",
+        s.cpus,
+        s.memory_mib,
+        s.vm_pid.map(|p| format!(", pid {p}")).unwrap_or_default()
+    );
     println!("containers:  {} running, {} client connection(s)", s.containers_running, s.active_connections);
-    let idle = if s.idle_timeout_secs == 0 { "never".to_string() } else { format!("after {} s idle", s.idle_timeout_secs) };
+    let idle =
+        if s.idle_timeout_secs == 0 { "never".to_string() } else { format!("after {} s idle", s.idle_timeout_secs) };
     println!("idle stop:   {idle}");
     for p in &s.ports {
         println!("port:        {}:{} -> {} ({})", p.host_ip, p.host_port, p.container, p.protocol);
@@ -334,23 +341,22 @@ fn cmd_shell(paths: &EnginePaths, rest: &[String]) -> ExitCode {
             let _ = splice::raw_to_framed(&mut io::stdin(), &mut w);
         });
     }
-    if tty
-        && let Ok(mut w) = conn.try_clone() {
-            let done_r = Arc::clone(&done);
-            let _ = thread::Builder::new().name("resize".into()).spawn(move || {
-                let mut last = (rows, cols);
-                while !done_r.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(500));
-                    let now = term_size();
-                    if now != last {
-                        last = now;
-                        if wire::write_resize(&mut w, now.0, now.1).is_err() {
-                            break;
-                        }
+    if tty && let Ok(mut w) = conn.try_clone() {
+        let done_r = Arc::clone(&done);
+        let _ = thread::Builder::new().name("resize".into()).spawn(move || {
+            let mut last = (rows, cols);
+            while !done_r.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(500));
+                let now = term_size();
+                if now != last {
+                    last = now;
+                    if wire::write_resize(&mut w, now.0, now.1).is_err() {
+                        break;
                     }
                 }
-            });
-        }
+            }
+        });
+    }
     let mut out = io::stdout();
     let mut payload = Vec::new();
     let code = loop {
@@ -388,7 +394,10 @@ fn cmd_docker_context(paths: &EnginePaths) -> Result<(), String> {
     if !status.success() {
         return Err(format!("docker context {action} failed"));
     }
-    println!("docker context `codecraft` -> {}. Use it with `docker --context codecraft …` or `docker context use codecraft`.", paths.docker_host());
+    println!(
+        "docker context `codecraft` -> {}. Use it with `docker --context codecraft …` or `docker context use codecraft`.",
+        paths.docker_host()
+    );
     Ok(())
 }
 
@@ -403,10 +412,18 @@ fn which_docker(paths: &EnginePaths) -> Option<PathBuf> {
 fn cmd_doctor(paths: &EnginePaths) -> Result<(), String> {
     let mut ok = true;
     let mut check = |what: &str, good: bool, hint: &str| {
-        println!("[{}] {what}{}", if good { " ok " } else { "FAIL" }, if good { String::new() } else { format!(" ({hint})") });
+        println!(
+            "[{}] {what}{}",
+            if good { " ok " } else { "FAIL" },
+            if good { String::new() } else { format!(" ({hint})") }
+        );
         ok &= good;
     };
-    let (krun, krunfw) = if cfg!(target_os = "macos") { ("libkrun.1.dylib", "libkrunfw.5.dylib") } else { ("libkrun.so.1", "libkrunfw.so.5") };
+    let (krun, krunfw) = if cfg!(target_os = "macos") {
+        ("libkrun.1.dylib", "libkrunfw.5.dylib")
+    } else {
+        ("libkrun.so.1", "libkrunfw.so.5")
+    };
     check("libkrun", paths.lib_dir().join(krun).exists(), "run vm/scripts/build-libkrun.sh");
     check("libkrunfw (guest kernel)", paths.lib_dir().join(krunfw).exists(), "run vm/scripts/build-libkrun.sh");
     let vmm = sibling("codecraft-vmm", paths);

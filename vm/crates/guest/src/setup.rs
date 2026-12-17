@@ -70,7 +70,14 @@ pub fn network_commands() -> Vec<Vec<String>> {
     vec![
         s(&["ip", "link", "set", "lo", "up"]),
         s(&["ip", "link", "add", UPLINK, "type", "dummy"]),
-        vec!["ip".into(), "addr".into(), "add".into(), format!("{GUEST_IP}/{UPLINK_PREFIX}"), "dev".into(), UPLINK.into()],
+        vec![
+            "ip".into(),
+            "addr".into(),
+            "add".into(),
+            format!("{GUEST_IP}/{UPLINK_PREFIX}"),
+            "dev".into(),
+            UPLINK.into(),
+        ],
         s(&["ip", "link", "set", UPLINK, "up"]),
         s(&["ip", "route", "replace", "default", "via", GATEWAY_IP, "dev", UPLINK]),
         s(&["sysctl", "-q", "-w", "net.ipv4.ip_forward=1"]),
@@ -200,17 +207,25 @@ pub fn should_drop_caches(meminfo: &str) -> bool {
     }
 }
 
-/// Keeps guest memory easy to give back: the VMM returns free memory to the host in 2 MiB
-/// blocks (virtio-balloon free page reporting), so once a minute the agent compacts memory to
-/// form whole free blocks, and drops a page cache grown past a quarter of RAM (image layers
-/// read once during pulls and builds would otherwise pin host memory indefinitely).
-pub fn reclaim_memory_forever() -> ! {
+/// Background housekeeping that keeps the VM cheap for the host:
+/// - memory: the VMM returns free guest memory to the host in 2 MiB blocks (virtio-balloon
+///   free page reporting), so once a minute the agent compacts memory to form whole free
+///   blocks, and drops a page cache grown past a quarter of RAM (image layers read once during
+///   pulls and builds would otherwise pin host memory indefinitely);
+/// - disk: every 10 minutes `fstrim` punches the data disk's freed blocks out of the sparse
+///   `data.img` on the host (deleted images and containers give their space back).
+pub fn housekeeping_forever() -> ! {
+    let mut minute: u64 = 0;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
+        minute = minute.wrapping_add(1);
         if should_drop_caches(&fs::read_to_string("/proc/meminfo").unwrap_or_default()) {
             let _ = fs::write("/proc/sys/vm/drop_caches", "1");
         }
         let _ = fs::write("/proc/sys/vm/compact_memory", "1");
+        if minute.is_multiple_of(10) {
+            let _ = Command::new("fstrim").arg(DATA_MOUNT).status();
+        }
     }
 }
 

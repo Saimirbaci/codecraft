@@ -87,7 +87,7 @@ fn init() -> ExitCode {
         let _ = shares.join();
         eprintln!("codecraft-guest: shares and network ready in {} ms", t.elapsed().as_millis());
         server::flush_console();
-        setup::reclaim_memory_forever();
+        setup::housekeeping_forever();
     });
     if let Err(e) = setup {
         eprintln!("codecraft-guest: cannot spawn setup: {e}");

@@ -140,13 +140,7 @@ mod tests {
     #[test]
     fn http_error_is_a_complete_response() {
         let raw = http_error(503, "VM \"failed\"");
-        let r = codecraft_engine_proto::http::request(
-            Duplex(std::io::Cursor::new(raw)),
-            "GET",
-            "/x",
-            None,
-        )
-        .unwrap();
+        let r = codecraft_engine_proto::http::request(Duplex(std::io::Cursor::new(raw)), "GET", "/x", None).unwrap();
         assert_eq!(r.head.status, 503);
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["message"], "VM \"failed\"");

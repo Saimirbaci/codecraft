@@ -139,9 +139,10 @@ impl Forwarder {
         let mut listeners = vec![TcpListener::bind((info.host_ip.as_str(), info.host_port))?];
         // Browsers try ::1 first for "localhost"; listen there too when we can.
         if info.host_ip == "127.0.0.1"
-            && let Ok(l6) = TcpListener::bind(("::1", info.host_port)) {
-                listeners.push(l6);
-            }
+            && let Ok(l6) = TcpListener::bind(("::1", info.host_port))
+        {
+            listeners.push(l6);
+        }
         let mut addrs = Vec::new();
         for listener in listeners {
             addrs.push(listener.local_addr()?);
@@ -155,7 +156,8 @@ impl Forwarder {
                     }
                     let Ok(conn) = conn else { continue };
                     let engine = Arc::clone(&engine);
-                    let _ = thread::Builder::new().name(format!("fwd-{port}")).spawn(move || forward(engine, conn, port));
+                    let _ =
+                        thread::Builder::new().name(format!("fwd-{port}")).spawn(move || forward(engine, conn, port));
                 }
             })?;
         }
@@ -202,9 +204,10 @@ pub fn start_watcher(engine: Arc<Engine>, generation: u64) {
     let _ = thread::Builder::new().name("docker-events".into()).spawn(move || {
         while engine.generation() == generation && engine.state() == VmState::Running {
             if let Err(e) = follow_events(&engine)
-                && engine.state() == VmState::Running {
-                    log!("event stream: {e}; reconnecting");
-                }
+                && engine.state() == VmState::Running
+            {
+                log!("event stream: {e}; reconnecting");
+            }
             thread::sleep(Duration::from_secs(1));
         }
     });
@@ -262,10 +265,7 @@ mod tests {
         let (running, fwd) = desired(&containers(), false);
         assert_eq!(running, 3);
         let got: Vec<(String, u16, String)> = fwd.into_iter().map(|f| (f.host_ip, f.host_port, f.container)).collect();
-        assert_eq!(
-            got,
-            vec![("127.0.0.1".into(), 8080, "web".into()), ("127.0.0.1".into(), 15432, "db".into())]
-        );
+        assert_eq!(got, vec![("127.0.0.1".into(), 8080, "web".into()), ("127.0.0.1".into(), 15432, "db".into())]);
     }
 
     #[test]

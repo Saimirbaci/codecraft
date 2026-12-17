@@ -250,7 +250,11 @@ impl Engine {
         let mut agent_up = false;
         loop {
             if started.elapsed() > START_TIMEOUT {
-                return Err(format!("the VM did not become ready in {} s; see {}", START_TIMEOUT.as_secs(), paths.console_log().display()));
+                return Err(format!(
+                    "the VM did not become ready in {} s; see {}",
+                    START_TIMEOUT.as_secs(),
+                    paths.console_log().display()
+                ));
             }
             if let Some(code) = self.child_exit_code() {
                 return Err(format!("the VM exited during start ({code}); {}", tail(&paths.console_log(), 12)));
@@ -567,7 +571,8 @@ mod tests {
     #[test]
     fn stopped_engine_status_and_idle_tick() {
         let dir = std::env::temp_dir().join(format!("cc-engine-{}", std::process::id()));
-        let engine = Engine::new(EnginePaths::new(&dir), EngineConfig { idle_timeout_secs: 1, ..EngineConfig::default() });
+        let engine =
+            Engine::new(EnginePaths::new(&dir), EngineConfig { idle_timeout_secs: 1, ..EngineConfig::default() });
         let s = engine.status();
         assert_eq!(s.state, VmState::Stopped);
         assert_eq!(s.active_connections, 0);

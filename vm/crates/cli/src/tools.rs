@@ -145,7 +145,10 @@ pub fn install_cli(paths: &EnginePaths, register_plugins: bool) -> Result<(), St
     // docker CLI.
     let tgz = work.join("docker.tgz");
     download(
-        &format!("https://download.docker.com/{}/static/stable/{}/docker-{DOCKER_VERSION}.tgz", p.docker_os, p.docker_arch),
+        &format!(
+            "https://download.docker.com/{}/static/stable/{}/docker-{DOCKER_VERSION}.tgz",
+            p.docker_os, p.docker_arch
+        ),
         &tgz,
     )?;
     match docker_tgz_sha(&p) {
@@ -178,7 +181,10 @@ pub fn install_cli(paths: &EnginePaths, register_plugins: bool) -> Result<(), St
     }
     let _ = fs::remove_dir_all(&work);
 
-    println!("installed in {}: docker {DOCKER_VERSION}, docker-compose {COMPOSE_VERSION}, buildx {BUILDX_VERSION}", bin.display());
+    println!(
+        "installed in {}: docker {DOCKER_VERSION}, docker-compose {COMPOSE_VERSION}, buildx {BUILDX_VERSION}",
+        bin.display()
+    );
     if register_plugins {
         register_plugin_dir(&plugins)?;
     } else {
@@ -194,7 +200,8 @@ pub fn install_cli(paths: &EnginePaths, register_plugins: bool) -> Result<(), St
 /// with a backup).
 pub fn register_plugin_dir(dir: &Path) -> Result<(), String> {
     let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
-    let config_dir = std::env::var("DOCKER_CONFIG").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home).join(".docker"));
+    let config_dir =
+        std::env::var("DOCKER_CONFIG").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home).join(".docker"));
     let path = config_dir.join("config.json");
     let text = fs::read_to_string(&path).unwrap_or_else(|_| "{}".to_string());
     let updated = with_plugin_dir(&text, &dir.to_string_lossy())?;

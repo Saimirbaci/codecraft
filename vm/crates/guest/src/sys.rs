@@ -57,7 +57,9 @@ pub fn vsock_listen(port: u32) -> io::Result<OwnedFd> {
 pub fn vsock_accept(listener: &OwnedFd) -> io::Result<UnixStream> {
     loop {
         // SAFETY: NULL address pointers are allowed by accept4.
-        let rc = unsafe { libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC) };
+        let rc = unsafe {
+            libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+        };
         match cvt(rc) {
             // SAFETY: `fd` is a fresh descriptor we own.
             Ok(fd) => return Ok(UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) })),

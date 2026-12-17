@@ -144,8 +144,7 @@ impl Krun {
             .set_root_disk_remount
             .ok_or_else(|| VmmError::Library("libkrun lacks krun_set_root_disk_remount (need >= 1.15)".into()))?;
         // SAFETY: valid C strings; NULL options is documented as allowed.
-        check("krun_set_root_disk_remount", unsafe { f(ctx, device.as_ptr(), fstype.as_ptr(), ptr::null()) })
-            .map(drop)
+        check("krun_set_root_disk_remount", unsafe { f(ctx, device.as_ptr(), fstype.as_ptr(), ptr::null()) }).map(drop)
     }
 
     pub(crate) fn add_virtiofs(&self, ctx: u32, tag: &CStr, path: &CStr, read_only: bool) -> Result<(), VmmError> {
@@ -183,8 +182,7 @@ impl Krun {
         let envp: Vec<*const c_char> = env.iter().map(|s| s.as_ptr()).chain(std::iter::once(ptr::null())).collect();
         // SAFETY: `argv`/`envp` are NULL-terminated arrays of valid C strings that outlive the
         // call; libkrun copies them.
-        check("krun_set_exec", unsafe { (self.set_exec)(ctx, path.as_ptr(), argv.as_ptr(), envp.as_ptr()) })
-            .map(drop)
+        check("krun_set_exec", unsafe { (self.set_exec)(ctx, path.as_ptr(), argv.as_ptr(), envp.as_ptr()) }).map(drop)
     }
 
     pub(crate) fn set_workdir(&self, ctx: u32, path: &CStr) -> Result<(), VmmError> {
@@ -193,7 +191,8 @@ impl Krun {
     }
 
     pub(crate) fn set_console_output(&self, ctx: u32, path: &CStr) -> Result<(), VmmError> {
-        let f = self.set_console_output.ok_or_else(|| VmmError::Library("libkrun lacks krun_set_console_output".into()))?;
+        let f =
+            self.set_console_output.ok_or_else(|| VmmError::Library("libkrun lacks krun_set_console_output".into()))?;
         // SAFETY: valid C string.
         check("krun_set_console_output", unsafe { f(ctx, path.as_ptr()) }).map(drop)
     }

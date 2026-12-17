@@ -94,7 +94,10 @@ mod tests {
         assert_eq!(boot.dockerd.get("log-driver"), Some(&serde_json::json!("local")));
         assert_eq!(boot.dockerd.get("debug"), Some(&serde_json::json!(true)));
         assert_eq!(boot.dockerd.get("firewall-backend"), Some(&serde_json::json!("nftables")));
-        assert_eq!(boot.mounts, vec![GuestMount { tag: "share0".into(), path: "/Users/me".into(), aliases: vec![], read_only: false }]);
+        assert_eq!(
+            boot.mounts,
+            vec![GuestMount { tag: "share0".into(), path: "/Users/me".into(), aliases: vec![], read_only: false }]
+        );
         let back: BootConfig = serde_json::from_str(&serde_json::to_string(&boot).unwrap()).unwrap();
         assert_eq!(back, boot);
     }

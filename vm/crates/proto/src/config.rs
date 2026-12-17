@@ -224,8 +224,10 @@ mod tests {
         assert!(EngineConfig::parse(r#"{"shares": [{"host_path": "relative"}]}"#).is_err());
         assert!(EngineConfig::parse(r#"{"shares": [{"host_path": "/x", "guest_path": "/etc"}]}"#).is_err());
         assert!(
-            EngineConfig::parse(r#"{"shares": [{"host_path": "/a", "guest_path": "/m"}, {"host_path": "/b", "guest_path": "/m"}]}"#)
-                .is_err()
+            EngineConfig::parse(
+                r#"{"shares": [{"host_path": "/a", "guest_path": "/m"}, {"host_path": "/b", "guest_path": "/m"}]}"#
+            )
+            .is_err()
         );
         assert!(EngineConfig::parse("not json").is_err());
     }

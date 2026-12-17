@@ -183,7 +183,11 @@ pub fn provision_spec(paths: &EnginePaths, cpus: u8) -> VmSpec {
 }
 
 /// Builds `system.img`. Takes ~15-60 s depending on the network.
-pub fn provision(paths: &EnginePaths, cpus: u8, launch: impl Fn(&VmSpec, &Path) -> io::Result<std::process::Child>) -> Result<(), String> {
+pub fn provision(
+    paths: &EnginePaths,
+    cpus: u8,
+    launch: impl Fn(&VmSpec, &Path) -> io::Result<std::process::Child>,
+) -> Result<(), String> {
     let started = Instant::now();
     let tarball = fetch_rootfs(paths)?;
     let stage = paths.stage_dir();

@@ -315,11 +315,17 @@ mod tests {
         wire::write_data(&mut framed, b"ignored").unwrap();
         struct Pipe(Cursor<Vec<u8>>, Vec<u8>);
         impl Read for Pipe {
-            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> { self.0.read(b) }
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                self.0.read(b)
+            }
         }
         impl Write for Pipe {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> { self.1.write(b) }
-            fn flush(&mut self) -> io::Result<()> { Ok(()) }
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.1.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
         let mut io = FramedIo::new(Pipe(Cursor::new(framed), Vec::new()));
         let mut s = String::new();
