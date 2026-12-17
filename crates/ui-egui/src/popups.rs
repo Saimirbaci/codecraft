@@ -132,8 +132,9 @@ fn action_rows(s: &Session, query: &str, limit: usize) -> Vec<Row> {
         .all()
         .iter()
         .filter(|c| {
-            !c.id.starts_with("editor.") && !c.id.contains("Query") && c.params.is_empty()
-                || reg.catalog_item(c.id).is_some()
+            // Parameterless commands: no params doc, or one that starts with "{}".
+            let no_params = c.params.is_empty() || c.params.starts_with("{}");
+            !c.id.starts_with("editor.") && !c.id.contains("Query") && no_params || reg.catalog_item(c.id).is_some()
         })
         .filter_map(|c| {
             let m = codecraft_fs::fuzzy_match(query, c.label)?;
@@ -886,5 +887,18 @@ fn about(ctx: &egui::Context, s: &mut Session, st: &UiState) {
         });
     if !open {
         s.popup = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn find_action_lists_parameterless_commands_such_as_check_for_updates() {
+        let s = Session::new();
+        let titles: Vec<String> = action_rows(&s, "check for updates", 10).into_iter().map(|r| r.title).collect();
+        assert!(titles.iter().any(|t| t.starts_with("Check for Updates")), "{titles:?}");
+        let titles: Vec<String> = action_rows(&s, "install update", 10).into_iter().map(|r| r.title).collect();
+        assert!(titles.iter().any(|t| t == "Install Update"), "{titles:?}");
     }
 }

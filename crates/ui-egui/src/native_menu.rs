@@ -799,7 +799,7 @@ mod tests {
         for t in ["File", "Edit", "View", "Navigate", "Code", "Refactor", "Build", "Run", "Window", "Help"] {
             assert!(titles.contains(&t), "missing top menu {t}: {titles:?}");
         }
-        // App menu: About, Settings with its shortcut, macOS roles, Quit; no Check for Updates.
+        // App menu: About, Check for Updates, Settings with its shortcut, macOS roles, Quit.
         let app = submenu(&m, "Code Craft");
         let ids: Vec<&str> = app
             .iter()
@@ -810,7 +810,7 @@ mod tests {
             .collect();
         assert!(ids.contains(&"app.aboutRustRover"));
         assert!(ids.contains(&"app.quitRustRover"));
-        assert!(!ids.contains(&"app.checkForUpdates"));
+        assert!(ids.contains(&"app.checkForUpdates"));
         assert!(app.contains(&Node::Role(Role::Services)));
         assert!(app.contains(&Node::Role(Role::Hide)));
         let about = app

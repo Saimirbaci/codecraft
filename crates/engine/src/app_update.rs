@@ -10,8 +10,10 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-/// How often a launch checks for an update on its own.
+/// How often Code Craft checks for an update on its own (at launch, and while it keeps running).
 const AUTO_CHECK_SECS: u64 = 24 * 60 * 60;
+/// How often a running session looks at whether the daily check is due.
+const DUE_POLL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 const LAST_CHECK_FILE: &str = "update-check.json";
 /// Versions kept after an install (the store's garbage collection).
 const KEEP_VERSIONS: usize = 5;
@@ -26,10 +28,12 @@ pub struct State {
     /// Plain `http://` (a local test server).
     pub allow_http: bool,
     rx: Option<Receiver<Reply>>,
+    /// When the running session last asked whether the daily check is due.
+    polled: Option<std::time::Instant>,
 }
 impl Default for State {
     fn default() -> Self {
-        Self { busy: false, available: None, startup_checked: false, config: upd::Config::release(), allow_http: false, rx: None }
+        Self { busy: false, available: None, startup_checked: false, config: upd::Config::release(), allow_http: false, rx: None, polled: None }
     }
 }
 
@@ -41,6 +45,8 @@ enum Reply {
 pub(crate) fn specs() -> Vec<CommandSpec> {
     [
         ("update.check", "Check for Updates", "{} — look for a newer signed release on GitHub; result in the status and notifications"),
+        // The app menu's item (Code Craft › Check for Updates…): the same check.
+        ("app.checkForUpdates", "Check for Updates…", "{} — look for a newer signed release on GitHub (same as update.check)"),
         (
             "update.install",
             "Install Update",
@@ -50,7 +56,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
     .into_iter()
     .map(|(id, label, params)| {
         let mut s = spec(id, label, None, params, Context::Global, always, dispatch);
-        s.run = if id == "update.check" { |s, _| start_check(s, true) } else { |s, _| start_install(s) };
+        s.run = if id == "update.install" { |s, _| start_install(s) } else { |s, _| start_check(s, true) };
         s
     })
     .collect()
@@ -67,6 +73,10 @@ fn base(s: &Session) -> Result<PathBuf, CommandError> {
 }
 fn current() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+/// True when `semver` is an older release than the running Code Craft (unparsable: false).
+pub fn older_than_running(semver: &str) -> bool {
+    matches!((upd::Version::parse(semver), upd::Version::parse(current())), (Some(v), Some(c)) if v < c)
 }
 fn http(allow: bool) -> upd::Http {
     if allow { upd::Http::new().allow_http() } else { upd::Http::new() }
@@ -182,8 +192,11 @@ pub(crate) fn pump(s: &mut Session) {
             Err(mpsc::TryRecvError::Empty) => (),
         }
     }
-    if !s.app_update.startup_checked && !s.app_update.busy {
+    // Once at launch, then hourly: a session left open for days still hears about a release.
+    let poll = !s.app_update.startup_checked || s.app_update.polled.is_some_and(|t| t.elapsed() >= DUE_POLL);
+    if poll && !s.app_update.busy {
         s.app_update.startup_checked = true;
+        s.app_update.polled = Some(std::time::Instant::now());
         if std::env::var_os("CODECRAFT_LAUNCHER").is_some()
             && std::env::var_os("CODECRAFT_NO_UPDATE_CHECK").is_none()
             && !s.selfupdate.isolated
@@ -242,5 +255,17 @@ fn finish(s: &mut Session, reply: Reply) {
             s.notify(NotificationLevel::Info, "Code Craft is up to date", format!("Version {}", current()));
         }
         Reply::Installed(Err(e)) => s.notify(NotificationLevel::Error, "Update failed", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_lower_release_is_older_than_the_running_one() {
+        assert!(older_than_running("0.0.1"));
+        assert!(!older_than_running(current()));
+        assert!(!older_than_running("999.0.0"));
+        assert!(!older_than_running("not a version"));
     }
 }
