@@ -49,6 +49,9 @@ pub struct SessionSnapshot {
     /// Index in `terminals` of the selected tab.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_active: Option<usize>,
+    /// Terminal Mode's pane grid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panes: Option<crate::panes::PanesSnapshot>,
 }
 
 /// At most this many terminal tabs are restored.
@@ -133,6 +136,7 @@ impl Default for SessionSnapshot {
             layout: None,
             terminals: Vec::new(),
             terminal_active: None,
+            panes: None,
         }
     }
 }
@@ -249,6 +253,7 @@ impl Workspace {
             layout: Some(self.layout.clone()),
             terminals: Vec::new(),
             terminal_active: None,
+            panes: None,
         }
     }
 

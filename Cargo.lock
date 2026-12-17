@@ -929,6 +929,7 @@ dependencies = [
  "codecraft-text",
  "codecraft-update",
  "codecraft-vcs",
+ "codecraft-web",
  "codecraft-workspace",
  "crossbeam-channel",
  "log",
@@ -1144,6 +1145,18 @@ dependencies = [
  "similar",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "codecraft-web"
+version = "0.5.18"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+ "url",
 ]
 
 [[package]]

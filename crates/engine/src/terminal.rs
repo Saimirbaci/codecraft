@@ -90,6 +90,8 @@ pub struct TerminalTab {
     pub status: TabStatus,
     /// The latest snapshot of the visible grid (refreshed by `pump`).
     pub screen: Screen,
+    /// Bumped whenever `screen` is replaced (a painted pane is redrawn only when it changes).
+    pub screen_seq: u64,
     /// Set by the bell; cleared when the tab is shown.
     pub bell: bool,
     /// A remote tab whose SSH connection was lost: what the session snapshot keeps of it, taken
@@ -112,7 +114,10 @@ impl TerminalTab {
 
     /// Re-read the screen from the emulator now (after scrolling or selecting).
     pub fn refresh(&mut self) {
-        if let Some(screen) = self.term.try_screen() { self.screen = screen; }
+        if let Some(screen) = self.term.try_screen() {
+            self.screen = screen;
+            self.screen_seq = self.screen_seq.wrapping_add(1);
+        }
     }
 
     pub(crate) fn info(&self, active: bool) -> Value {
@@ -449,6 +454,7 @@ pub(crate) fn open(s: &mut Session, new: NewTab) -> Result<u64, CommandError> {
         claude_session: new.claude.clone().filter(|c| !c.is_empty()),
         status: TabStatus::Running,
         screen,
+        screen_seq: 0,
         bell: false,
         lost: None,
         term,
@@ -773,7 +779,7 @@ pub fn snapshot(s: &Session) -> (Vec<TerminalSnapshot>, Option<usize>) {
     let mut out = Vec::new();
     let mut active = None;
     for (i, tab) in s.terminal.tabs.iter().enumerate() {
-        if (tab.command.is_some() && !tab.claude) || !(tab.alive() || connection_lost(tab)) {
+        if !kept(tab) {
             continue;
         }
         if i == s.terminal.active {
@@ -782,6 +788,17 @@ pub fn snapshot(s: &Session) -> (Vec<TerminalSnapshot>, Option<usize>) {
         out.push(tab_snapshot(s, tab));
     }
     (out, active)
+}
+
+/// A session snapshot keeps shells and Claude Code tabs that run (or lost their connection), not
+/// other programs.
+fn kept(tab: &TerminalTab) -> bool {
+    !((tab.command.is_some() && !tab.claude) || !(tab.alive() || connection_lost(tab)))
+}
+
+/// The ids of the tabs [`snapshot`] keeps, in its order.
+pub(crate) fn snapshot_ids(s: &Session) -> Vec<u64> {
+    s.terminal.tabs.iter().filter(|t| kept(t)).map(|t| t.id).collect()
 }
 
 /// What a session snapshot keeps of `tab` (for a tab lost with its connection, what it was then).
@@ -899,26 +916,37 @@ pub(crate) fn save_tab_files(s: &mut Session) {
 /// project root when the directory is gone), with its own history and earlier output; a Claude
 /// Code session that ran in it is resumed (`claude --resume <id>`). Nothing happens when
 /// terminals are already open. Returns how many tabs were opened.
+#[cfg(test)]
 pub(crate) fn restore(s: &mut Session, saved: &[TerminalSnapshot], active: Option<usize>) -> usize {
+    restore_ids(s, saved, active).iter().flatten().count()
+}
+
+/// [`restore`], with the new tab's id for each saved tab (`None`: not reopened).
+pub(crate) fn restore_ids(s: &mut Session, saved: &[TerminalSnapshot], active: Option<usize>) -> Vec<Option<u64>> {
+    let mut ids = Vec::new();
     if !s.terminal.tabs.is_empty() {
-        return 0;
+        return ids;
     }
     let mut opened = 0;
     let mut select = None;
     for (i, tab) in saved.iter().take(MAX_TERMINALS.min(MAX_TABS)).enumerate() {
         let result = reopen(s, tab);
         match result {
-            Ok(_) => {
+            Ok(id) => {
                 if active == Some(i) {
                     select = Some(opened);
                 }
                 opened += 1;
+                ids.push(Some(id));
             }
-            Err(e) => log::warn!("cannot restore a terminal tab: {e}"),
+            Err(e) => {
+                log::warn!("cannot restore a terminal tab: {e}");
+                ids.push(None);
+            }
         }
     }
     s.terminal.active = select.unwrap_or(0);
-    opened
+    ids
 }
 
 /// Open a tab from its snapshot, resuming the Claude Code or agent session it ran.

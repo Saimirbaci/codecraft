@@ -176,6 +176,10 @@ pub mod vcs;
 mod vcs_cmds;
 mod vcs_ext_cmds;
 mod diff_cmds;
+mod pane_cmds;
+pub mod panes;
+pub mod web;
+mod web_cmds;
 pub mod vcs_merge;
 mod view_cmds;
 mod watch;
@@ -195,6 +199,7 @@ pub use codecraft_lsp::ServerKind;
 pub use codecraft_mcp as mcp;
 pub use codecraft_syntax as syntax;
 pub use codecraft_term as term;
+pub use codecraft_web as webpage;
 pub use codecraft_text as text;
 pub use codecraft_vcs as vcs_git;
 pub use codecraft_workspace as workspace;
@@ -261,6 +266,10 @@ pub struct Session {
     pub versions: version_cmds::Versions,
     pub selfupdate: selfupdate::State,
     pub app_update: app_update::State,
+    /// Terminal Mode's pane grid.
+    pub panes: panes::PaneState,
+    /// The pages of web panes.
+    pub web: web::WebState,
     pub ws: Workspace,
     pub popup: Option<Popup>,
     pub find_bar: Option<FindBar>,
@@ -415,6 +424,8 @@ impl Session {
             versions: version_cmds::Versions::default(),
             selfupdate: selfupdate::State::default(),
             app_update: app_update::State::default(),
+            panes: panes::PaneState::default(),
+            web: web::WebState::default(),
             ws: Workspace::new(),
             popup: None,
             find_bar: None,
@@ -589,6 +600,7 @@ impl Session {
     /// never touch the user's real files.
     pub fn isolate_home(&mut self, dir: &std::path::Path) {
         self.isolated_home = Some(dir.to_path_buf());
+        self.web.filters = Some(dir.join(web::FILTERS_FILE));
         self.agents.sessions.dir_override = Some(dir.join(agent_sessions::DIR_NAME));
         self.scratch.dir_override = Some(dir.join("scratches"));
         self.hot_exit.fallback_dir = Some(dir.join("unsaved"));
@@ -649,7 +661,7 @@ impl Session {
             Some(Err(std::sync::TryLockError::Poisoned(e))) => Some(e.into_inner()),
             Some(Err(std::sync::TryLockError::WouldBlock)) => {
                 let started = std::time::Instant::now();
-                let changed = terminal::pump(self);
+                let changed = terminal::pump(self) | web::pump(self) | panes::sync(self);
                 self.record_frame_section("terminal::pump", started.elapsed());
                 return changed;
             }
@@ -673,6 +685,8 @@ impl Session {
         changed |= agent_tools::pump(self);
         let section_started = std::time::Instant::now();
         changed |= terminal::pump(self);
+        changed |= web::pump(self);
+        changed |= panes::sync(self);
         self.record_frame_section("terminal::pump", section_started.elapsed());
         changed |= vcs::pump(self);
         changed |= watch::pump(self);
@@ -722,6 +736,7 @@ impl Session {
     pub fn busy(&self) -> bool {
         !self.servers.is_empty()
             || self.selfupdate.busy
+            || self.web.loading()
             || self.runs.any_running()
             || self.jobs.any_running()
             || self.agents.any_active()

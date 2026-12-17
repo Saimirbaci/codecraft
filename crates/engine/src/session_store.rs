@@ -97,6 +97,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 pub fn snapshot(s: &Session) -> SessionSnapshot {
     let mut snap = s.ws.session_snapshot_with(|id| s.editing.column_mode.contains(&id));
     (snap.terminals, snap.terminal_active) = crate::terminal::snapshot(s);
+    snap.panes = crate::panes::snapshot(s);
     snap
 }
 
@@ -204,7 +205,11 @@ pub fn restore(s: &mut Session, snap: &SessionSnapshot) -> RestoreSummary {
             s.lsp_did_close(path);
         }
     }
-    let terminals = crate::terminal::restore(s, &snap.terminals, snap.terminal_active);
+    let ids = crate::terminal::restore_ids(s, &snap.terminals, snap.terminal_active);
+    let terminals = ids.iter().flatten().count();
+    if let Some(panes) = &snap.panes {
+        crate::panes::restore(s, panes, &ids);
+    }
     if terminals > 0 {
         log::info!("restored {terminals} terminal tab(s)");
     }
