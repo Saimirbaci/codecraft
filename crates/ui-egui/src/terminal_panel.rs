@@ -52,7 +52,24 @@ pub struct TerminalUi {
     renaming: Option<(u64, String)>,
     /// The name field should take keyboard focus (it was just opened).
     rename_focus: bool,
+    /// Terminal Mode's unfocused panes: the shapes last painted, by tab (reused until the
+    /// screen, the pane's rectangle or the colours change).
+    pane_cache: std::collections::HashMap<u64, PaneCache>,
+    /// A pane size waiting to reach its PTY (sizes settle first, so dragging a divider does not
+    /// make every program redraw on every frame).
+    pending_size: std::collections::HashMap<u64, ((u16, u16), Instant)>,
 }
+
+struct PaneCache {
+    seq: u64,
+    rect: Rect,
+    colors: (Color32, Color32, Color32),
+    font: f32,
+    shapes: Vec<egui::Shape>,
+}
+
+/// How long a pane's new size must hold before its PTY is resized.
+const RESIZE_SETTLE: Duration = Duration::from_millis(120);
 
 /// The rename field's widget id.
 fn rename_id() -> Id {
@@ -89,14 +106,115 @@ pub fn show(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
     s.record_frame_section("terminal paint", started.elapsed());
 }
 
-fn show_inner(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
-    let ctx = ui.ctx().clone();
+/// Repaint on terminal output, and give programs the theme's colours (once).
+pub(crate) fn install(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
     if !st.terminal.installed {
         let waker_ctx = ctx.clone();
         s.terminal.set_waker(Arc::new(move || waker_ctx.request_repaint_after(std::time::Duration::from_millis(17))));
         s.terminal.set_palette(palette(&st.theme));
         st.terminal.installed = true;
     }
+}
+
+/// Terminal Mode's focused pane: the full interactive terminal (tab `index` is the active tab).
+pub(crate) fn focused_pane(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
+    let theme = st.theme.clone();
+    let mut actions = Vec::new();
+    grid(ui, s, st, &theme, &mut actions);
+    run_actions(ui.ctx(), s, st, actions);
+}
+
+/// Terminal Mode's other panes: painted only (from the cache while nothing changed), sized to
+/// their pane once the size settles, with a hollow cursor. True when clicked.
+pub(crate) fn passive_pane(ui: &mut Ui, s: &mut Session, st: &mut UiState, index: usize, rect: Rect) -> bool {
+    let theme = &st.theme;
+    let font_size = s.ws.settings.editor_font_size.clamp(6.0, 72.0);
+    let font = FontId::monospace(font_size);
+    let (cw, glyph_h) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+    let cw = cw.max(1.0);
+    let ch = (font_size * 1.3).max(glyph_h).round().max(1.0);
+    let text = Rect::from_min_max(
+        pos2(rect.left() + PAD_X, rect.top() + PAD_Y),
+        pos2((rect.right() - SCROLLBAR_W - PAD_X).max(rect.left() + PAD_X + 2.0 * cw), rect.bottom()),
+    );
+    let m = Metrics { font, cw, ch, glyph_h, text };
+    let cols = ((text.width() / cw).floor() as usize).clamp(2, usize::from(term::MAX_COLS)) as u16;
+    let rows = ((text.height() / ch).floor() as usize).clamp(1, usize::from(term::MAX_ROWS)) as u16;
+    let Some(tab) = s.terminal.tabs.get_mut(index) else { return false };
+    let id = tab.id;
+    if tab.term.size() != (cols, rows) {
+        let now = Instant::now();
+        match st.terminal.pending_size.get(&id) {
+            Some((size, since)) if *size == (cols, rows) && now.duration_since(*since) >= RESIZE_SETTLE => {
+                tab.term.resize(cols, rows, (cw.round() as u16, ch as u16));
+                tab.refresh();
+                st.terminal.pending_size.remove(&id);
+            }
+            Some((size, _)) if *size == (cols, rows) => ui.ctx().request_repaint_after(RESIZE_SETTLE),
+            _ => {
+                st.terminal.pending_size.insert(id, ((cols, rows), now));
+                ui.ctx().request_repaint_after(RESIZE_SETTLE);
+            }
+        }
+    } else {
+        st.terminal.pending_size.remove(&id);
+    }
+    let colors = (theme.editor_bg, theme.text_editor, theme.selection);
+    let fresh = st.terminal.pane_cache.get(&id).is_some_and(|c| {
+        c.seq == tab.screen_seq && c.rect == rect && c.colors == colors && c.font == font_size
+    });
+    if !fresh {
+        let mut shapes = Vec::new();
+        paint_cells(ui, &mut shapes, &tab.screen, &m, theme);
+        st.terminal.pane_cache.insert(id, PaneCache { seq: tab.screen_seq, rect, colors, font: font_size, shapes });
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, theme.editor_bg);
+    if let Some(cache) = st.terminal.pane_cache.get(&id) {
+        painter.extend(cache.shapes.iter().cloned());
+    }
+    if let Some(c) = tab.screen.cursor {
+        let r = m.cell_rect(c.row, c.col, 1);
+        painter.rect_stroke(r.shrink(0.5), 0.0, Stroke::new(1.0, theme.text_muted), egui::StrokeKind::Inside);
+    }
+    if let TabStatus::Exited(info) = &tab.status {
+        painter.text(
+            pos2(rect.left() + PAD_X, rect.bottom() - 4.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("Process finished: {}", info.describe()),
+            FontId::proportional(12.0),
+            theme.text_muted,
+        );
+    }
+    tab.bell = false;
+    ui.interact(rect, grid_id().with(("pane", id)), Sense::click()).clicked()
+}
+
+/// Forget cached panes whose tabs are gone.
+pub(crate) fn retain_panes(st: &mut UiState, tabs: &[u64]) {
+    st.terminal.pane_cache.retain(|id, _| tabs.contains(id));
+    st.terminal.pending_size.retain(|id, _| tabs.contains(id));
+}
+
+fn run_actions(ctx: &egui::Context, s: &mut Session, st: &mut UiState, actions: Vec<Action>) {
+    for action in actions {
+        match action {
+            Action::Command(id, params) => run_command(s, st, id, &params),
+            Action::OpenUrl(url) => {
+                // In Terminal Mode, web links open in a web pane beside the terminal.
+                if s.panes.mode {
+                    run_command(s, st, "web.open", &json!({ "url": url, "split": true }));
+                } else {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+        }
+    }
+}
+
+fn show_inner(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
+    let ctx = ui.ctx().clone();
+    install(&ctx, s, st);
     let frame = ctx.cumulative_frame_nr();
     let newly_shown = st.terminal.last_shown_frame.is_none_or(|f| f.saturating_add(1) < frame);
     st.terminal.last_shown_frame = Some(frame);
@@ -134,12 +252,7 @@ fn show_inner(ui: &mut Ui, s: &mut Session, st: &mut UiState) {
     } else {
         grid(ui, s, st, &theme, &mut actions);
     }
-    for action in actions {
-        match action {
-            Action::Command(id, params) => run_command(s, st, id, &params),
-            Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
-        }
-    }
+    run_actions(&ctx, s, st, actions);
 }
 
 // ---------------------------------------------------------------- tab strip
@@ -549,7 +662,9 @@ fn grid(ui: &mut Ui, s: &mut Session, st: &mut UiState, theme: &Theme, actions: 
     let screen = &tab.screen;
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme.editor_bg);
-    paint_cells(ui, &painter, screen, &m, theme);
+    let mut shapes = Vec::new();
+    paint_cells(ui, &mut shapes, screen, &m, theme);
+    painter.extend(shapes);
     if let Some((row, c0, c1, _)) = &link {
         let r = m.cell_rect(*row, *c0, c1.saturating_sub(*c0));
         painter.line_segment(
@@ -755,9 +870,11 @@ struct Style {
     strike: bool,
 }
 
-fn paint_cells(ui: &Ui, painter: &egui::Painter, screen: &Screen, m: &Metrics, theme: &Theme) {
+/// The cells as shapes (backgrounds, then text), for the caller to paint or keep.
+fn paint_cells(ui: &Ui, out: &mut Vec<egui::Shape>, screen: &Screen, m: &Metrics, theme: &Theme) {
     let dy = ((m.ch - m.glyph_h) / 2.0).max(0.0);
-    let paint_text = |text: &str, col: usize, row: usize, style: Style, width_cells: usize| {
+    let mut texts: Vec<egui::Shape> = Vec::new();
+    let mut paint_text = |text: &str, col: usize, row: usize, style: Style, width_cells: usize| {
         let mut job = LayoutJob::single_section(
             text.to_string(),
             TextFormat {
@@ -780,9 +897,9 @@ fn paint_cells(ui: &Ui, painter: &egui::Painter, screen: &Screen, m: &Metrics, t
         };
         let pos = pos2(x, cell.top() + dy);
         if style.bold {
-            painter.galley(pos + vec2(0.6, 0.0), galley.clone(), style.fg);
+            texts.push(egui::Shape::galley(pos + vec2(0.6, 0.0), galley.clone(), style.fg));
         }
-        painter.galley(pos, galley, style.fg);
+        texts.push(egui::Shape::galley(pos, galley, style.fg));
     };
     for row in 0..screen.rows {
         let cells = screen.row(row);
@@ -799,7 +916,7 @@ fn paint_cells(ui: &Ui, painter: &egui::Painter, screen: &Screen, m: &Metrics, t
                 end += 1;
             }
             if let Some(bg) = bg {
-                painter.rect_filled(m.cell_rect(row, col, end - col), 0.0, bg);
+                out.push(egui::Shape::rect_filled(m.cell_rect(row, col, end - col), 0.0, bg));
             }
             col = end;
         }
@@ -852,6 +969,7 @@ fn paint_cells(ui: &Ui, painter: &egui::Painter, screen: &Screen, m: &Metrics, t
             paint_text(&run, run_start, row, rs, 1);
         }
     }
+    out.append(&mut texts);
 }
 
 // ---------------------------------------------------------------- keyboard
@@ -923,6 +1041,32 @@ fn terminal_cmd_shortcut(key: Key, m: &Modifiers) -> Option<(&'static str, Value
     })
 }
 
+/// The other terminal panes that typing also goes to (Broadcast Input to All Panes).
+fn broadcast_tabs(s: &Session) -> Vec<u64> {
+    if !(s.panes.mode && s.panes.broadcast) {
+        return Vec::new();
+    }
+    let active = s.terminal.active_tab().map(|t| t.id);
+    s.panes
+        .layout
+        .panes()
+        .iter()
+        .filter_map(|p| match p.view {
+            codecraft_engine::workspace::panes::PaneView::Terminal { tab } => Some(tab),
+            _ => None,
+        })
+        .filter(|tab| Some(*tab) != active && s.terminal.tabs.iter().any(|t| t.id == *tab && t.alive()))
+        .collect()
+}
+
+/// Text to the active terminal, and to every pane while broadcasting.
+fn send_text(s: &mut Session, st: &mut UiState, id: &'static str, text: &str) {
+    run_command(s, st, id, &json!({ "text": text }));
+    for tab in broadcast_tabs(s) {
+        run_command(s, st, id, &json!({ "text": text, "tab": tab }));
+    }
+}
+
 /// Keyboard input while the terminal has focus: every key goes to the PTY (Ctrl-C/D/Z, arrows,
 /// Tab, Escape, function keys, Option as Meta when enabled), except Cmd shortcuts: Cmd+C/V/K/A
 /// and the tab keys act on the terminal, other Cmd shortcuts (Cmd+1…9, ⇧⌘A, …) and Alt+F12 run
@@ -944,6 +1088,11 @@ pub fn handle_keys(ctx: &egui::Context, events: &[Event], s: &mut Session, st: &
                 let ide_key = (m.mac_cmd && mac) || (*key == Key::F12 && m.alt && !m.ctrl && !m.mac_cmd);
                 if ide_key {
                     skip_next = true;
+                    if let Some((id, params)) = crate::pane_grid::shortcut(s, *key, m) {
+                        ctx.input_mut(|i| i.consume_key(*m, *key));
+                        run_command(s, st, id, &params);
+                        continue;
+                    }
                     if let Some((id, params)) = m.mac_cmd.then(|| terminal_cmd_shortcut(*key, m)).flatten() {
                         ctx.input_mut(|i| i.consume_key(*m, *key));
                         run_command(s, st, id, &params);
@@ -981,18 +1130,23 @@ pub fn handle_keys(ctx: &egui::Context, events: &[Event], s: &mut Session, st: &
                 {
                     t.term.send_key(tkey, mods);
                 }
+                for tab in broadcast_tabs(s) {
+                    if let Some(t) = s.terminal.tabs.iter().find(|t| t.id == tab) {
+                        t.term.send_key(tkey, mods);
+                    }
+                }
                 skip_next = is_char;
             }
             Event::Text(text) => {
                 if skip {
                     continue;
                 }
-                run_command(s, st, "terminal.sendText", &json!({ "text": text }));
+                send_text(s, st, "terminal.sendText", text);
             }
             Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty() => {
-                run_command(s, st, "terminal.sendText", &json!({ "text": text }));
+                send_text(s, st, "terminal.sendText", text);
             }
-            Event::Paste(text) => run_command(s, st, "terminal.paste", &json!({ "text": text })),
+            Event::Paste(text) => send_text(s, st, "terminal.paste", text),
             Event::Copy | Event::Cut => {
                 let has_selection = s.terminal.active_tab().is_some_and(|t| t.screen.selection.is_some());
                 if mac || has_selection {

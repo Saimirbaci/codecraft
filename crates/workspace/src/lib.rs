@@ -20,6 +20,7 @@ mod project;
 mod run;
 mod session_state;
 mod splits;
+pub mod panes;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

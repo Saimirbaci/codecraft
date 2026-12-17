@@ -10,6 +10,8 @@
 )]
 
 mod agent_access_ui;
+mod pane_grid;
+mod web_ui;
 mod agent_panel;
 mod appearance_ui;
 mod approvals_ui;
@@ -133,6 +135,7 @@ pub struct UiState {
     pub debug: debug_panel::DebugUi,
     /// Terminal tool window view state (selection drag, wheel, blink, focus).
     pub terminal: terminal_panel::TerminalUi,
+    pub web: web_ui::WebUi,
     /// Git tool windows, branch popup and dialogs view state.
     pub vcs: vcs_panels::VcsUi,
     /// Refactoring preview, file dialogs and Hierarchy view state.
@@ -180,6 +183,7 @@ impl UiState {
             db: database_panel::DbUi::default(),
             debug: debug_panel::DebugUi::default(),
             terminal: terminal_panel::TerminalUi::default(),
+            web: web_ui::WebUi::default(),
             vcs: vcs_panels::VcsUi::default(),
             refactor: refactor_ui::RefactorUi::default(),
             prefs: settings_ui::PrefsUi::default(),
@@ -566,6 +570,11 @@ impl App {
             terminal_panel::handle_keys(ctx, &events, s, st);
             return;
         }
+        // A web pane's page takes its own keys (and Terminal Mode's pane shortcuts).
+        if let Some(page) = web_ui::focused_content(ctx, s) {
+            web_ui::handle_keys(ctx, &events, s, st, page);
+            return;
+        }
 
         let completion_open = matches!(&s.popup, Some(Popup::Completion(c)) if !c.visible.is_empty());
         let mut consumed_text = false;
@@ -607,6 +616,13 @@ impl App {
             }
             // F7 / ⇧F7 over a diff step through its changes (the diff reads them itself).
             if diff_view::takes_key(ctx, *key, modifiers) {
+                continue;
+            }
+            // Terminal Mode's pane shortcuts (⌘D, ⌘⌥arrows, ⌘1…9, …) win over IDE bindings.
+            if let Some((id, params)) = pane_grid::shortcut(s, *key, modifiers) {
+                ctx.input_mut(|i| i.consume_key(*modifiers, *key));
+                consumed_text = true;
+                run_command(s, st, id, &params);
                 continue;
             }
             let found = st
@@ -774,13 +790,16 @@ impl App {
         if menu_bar {
             chrome::menu_bar(ui, s, st);
         }
-        if bars.toolbar {
+        // Terminal Mode: only the pane grid (and the status bar).
+        if bars.toolbar && !s.panes.mode {
             chrome::toolbar(ui, s, st);
         }
         if bars.status_bar {
             chrome::status_bar(ui, s, st);
         }
-        if s.ws.project.is_none() && s.ws.tabs().is_empty() {
+        if s.panes.mode {
+            pane_grid::show(ui, s, st);
+        } else if s.ws.project.is_none() && s.ws.tabs().is_empty() {
             chrome::welcome(ui, s, st, persisted);
         } else {
             if bars.stripes {

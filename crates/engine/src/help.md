@@ -10,6 +10,18 @@ command: find any of them with **Find Action** (⇧⌘A) or **Search Everywhere*
 - Run ⌃R, Debug ⌃D, Run Context Configuration ⌃⇧R, Stop ⌘F2.
 - Tool windows: Project ⌘1, Problems ⌘6, Run ⌘4, Terminal ⌥F12, Git ⌘9.
 
+## Terminal Mode
+
+View › Appearance › Terminal Mode (⌃⌘T) turns the window into a grid of terminal and web panes.
+⌘D / ⇧⌘D split right / down, ⌘⌥ + arrows move between panes, ⌘1…9 jump to a pane (hold ⌘ to see
+the numbers), ⇧⌘↩ maximizes one, ⌃⌘ + arrows resize, ⇧⌘⌥ + arrows swap, ⌥⌘I types into every
+terminal at once. The strip at the top lays the panes out as 2×2, 2×3 or 3×3.
+
+⌘L opens a web pane: an address or search words, shown as readable text with ads, trackers and
+scripts removed. In a page, `f` numbers the links (type the number to follow, ⇧F for a new pane),
+j/k and Space scroll, ⇧H/⇧L go back/forward, ⇧O opens the page in your browser. Your own block
+rules go in `web-filters.txt` next to `state.json` (`||host^`, `##.class`, `###id`).
+
 ## Language support
 
 rust-analyzer provides completion, navigation, diagnostics and refactorings. Install it with

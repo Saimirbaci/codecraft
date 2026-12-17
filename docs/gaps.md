@@ -37,6 +37,15 @@ Known shortfalls against RustRover, ranked. Update this list when you close one 
    themselves, so their cards stay all-or-nothing)). Remaining: the diff's right side is not
    editable, no syntax colouring, no go-to-source from a line, no expanding collapsed lines.
 3. ~~No terminal tool window~~ (landed in M3, with `claude` launched already connected).
+   Terminal Mode (2026-12-17): View › Appearance › Terminal Mode (⌃⌘T) shows only a grid of panes
+   (n-way split tree in `workspace::panes`; every terminal tab is a pane), with ⌘D/⇧⌘D splits,
+   ⌘⌥-arrow focus, ⌘1…9, maximize, resize, swap, broadcast input and 2×2/2×3/3×3 presets; the
+   layout is saved with the session. Unfocused panes repaint from cached shapes and resize their
+   PTY once the size settles. Web panes (`codecraft-web`: own forgiving HTML parser, reader view,
+   built-in ad/tracker rules plus `web-filters.txt`, no JavaScript or cookies) sit in the same
+   grid with link hints and history. Remaining: several pages of layouts (tabs of grids); a
+   `--terminal` launch without rust-analyzer and indexing; a shared scrollback memory budget;
+   images and forms in web panes; find in page.
 4. ~~Highlighting is lexical only~~ (M3: semantic tokens with mutable underline and unresolved
    references, inlay hints for types and parameters). ~~Parameter-name hints are not clickable;
    hints are not shown in non-active split views~~ (M10, 2026-10-13: semantic tokens and inlay

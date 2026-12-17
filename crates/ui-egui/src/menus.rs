@@ -60,6 +60,8 @@ pub(crate) const EXTRA: &[(&str, &str)] = &[
     // CodeCraft's own: the feedback overlay (also on the toolbar).
     ("Tools", "feedback.toggle"),
     ("Help", "version.list"),
+    // CodeCraft's own: Terminal Mode (a window of terminal and web panes).
+    ("View › Appearance", "view.terminalMode"),
 ];
 
 pub(crate) fn visible(item: &CatalogItem) -> bool {

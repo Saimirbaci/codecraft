@@ -1,0 +1,20 @@
+[package]
+name = "codecraft-web"
+description = "CodeCraft web panes: a forgiving HTML parser, reader view, ad and tracker blocking, and page fetching (no JavaScript)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+ureq = { version = "2", default-features = false, features = ["native-tls", "gzip"] }
+url = "2"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
