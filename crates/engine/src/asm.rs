@@ -278,12 +278,27 @@ fn cargo_subcommand(name: &str) -> Option<PathBuf> {
     })
 }
 
-/// The newest `.s` file of `crate_name` in `dir`.
-fn newest_asm(dir: &Path, crate_name: &str) -> Option<PathBuf> {
+/// The folders a profile's `.s` files can be in: `deps/` (older cargo) or
+/// `build/<package>/<hash>/out/` (cargo 1.100's build-dir layout).
+fn asm_dirs(profile: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![profile.join("deps")];
+    let subdirs = |p: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(p)
+            .map(|r| r.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+            .unwrap_or_default()
+    };
+    for package in subdirs(&profile.join("build")) {
+        dirs.extend(subdirs(&package).into_iter().map(|h| h.join("out")));
+    }
+    dirs
+}
+
+/// The newest `.s` file of `crate_name` in any of `dirs`.
+fn newest_asm(dirs: &[PathBuf], crate_name: &str) -> Option<PathBuf> {
     let prefix = format!("{crate_name}-");
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
+    dirs.iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|r| r.flatten())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "s"))
         .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
@@ -337,9 +352,9 @@ fn produce(request: &Request) -> Result<AsmOutput, String> {
             }
             args.extend(["--".into(), "--emit".into(), "asm".into(), "-C".into(), "codegen-units=1".into()]);
             run(cargo, &args, &cwd)?;
-            let deps = dir.join(if *release { "release" } else { "debug" }).join("deps");
-            let file = newest_asm(&deps, crate_name)
-                .ok_or_else(|| format!("rustc wrote no assembly to {}", deps.display()))?;
+            let profile_dir = dir.join(if *release { "release" } else { "debug" });
+            let file = newest_asm(&asm_dirs(&profile_dir), crate_name)
+                .ok_or_else(|| format!("rustc wrote no assembly to {}", profile_dir.display()))?;
             let text = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
             (format!("cargo rustc --emit asm ({})", if *release { "release" } else { "debug" }), text, false)
         }
@@ -562,6 +577,23 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assembly_is_found_in_the_old_and_the_new_cargo_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        assert_eq!(newest_asm(&asm_dirs(&profile), "demo"), None, "a missing folder is no file, not an error");
+        let old = profile.join("deps");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("demo-1.s"), "old").unwrap();
+        std::fs::write(old.join("other-1.s"), "x").unwrap();
+        assert_eq!(newest_asm(&asm_dirs(&profile), "demo"), Some(old.join("demo-1.s")));
+        let new = profile.join("build").join("demo").join("abc123").join("out");
+        std::fs::create_dir_all(&new).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(new.join("demo-2.s"), "new").unwrap();
+        assert_eq!(newest_asm(&asm_dirs(&profile), "demo"), Some(new.join("demo-2.s")), "the newest wins");
+    }
 
     #[test]
     fn function_paths_follow_impls_and_modules() {
