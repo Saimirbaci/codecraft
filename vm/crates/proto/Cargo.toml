@@ -1,0 +1,14 @@
+[package]
+name = "codecraft-engine-proto"
+description = "Shared types for the CodeCraft container engine: paths, config, host/guest wire protocol, control protocol, DNS and a tiny HTTP/1.1 client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

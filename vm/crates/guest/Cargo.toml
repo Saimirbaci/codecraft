@@ -1,0 +1,21 @@
+[package]
+name = "codecraft-guest"
+description = "Guest agent of the CodeCraft container engine: sets up the VM, supervises dockerd, serves the host over vsock, proxies egress and DNS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "codecraft-guest"
+path = "src/main.rs"
+
+[dependencies]
+codecraft-engine-proto.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
