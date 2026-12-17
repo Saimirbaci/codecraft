@@ -112,14 +112,14 @@ fn history_window(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
                         if ui.button("Revert").on_hover_text("Restore the file to this revision").clicked() {
                             cmds.push(("localHistory.revert", json!({ "id": r.id })));
                         }
-                        if ui.selectable_label(side_by_side, RichText::new("Side by side").small()).clicked() {
-                            side_by_side = !side_by_side;
-                        }
                     });
                 });
                 let font = egui::FontId::monospace((s.ws.settings.editor_font_size - 1.0).max(9.0));
-                let opts = DiffOptions { side_by_side, context: 3, max_height: (height - 30.0).max(120.0) };
-                diff_view::show(ui, &theme, &font, ("local-history", r.id), &view.old_text, &view.new_text, &opts);
+                let mut opts = DiffOptions { side_by_side, context: 3, max_height: (height - 56.0).max(120.0) };
+                let salt = ("local-history", r.id);
+                let (old, new) = (&view.old_text, &view.new_text);
+                diff_view::show_interactive(ui, &theme, &font, salt, old, new, &mut opts, true, &[]);
+                side_by_side = opts.side_by_side;
             });
         });
     });

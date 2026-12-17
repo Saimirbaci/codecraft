@@ -2027,6 +2027,45 @@ pub fn stage_hunk(s: &mut Session, doc: DocId, line: usize, stage: bool) -> Resu
     })
 }
 
+/// Recompute a document's change markers at the next pump (after an edit made outside typing).
+pub(crate) fn refresh_markers(s: &mut Session, doc: DocId) {
+    if let Some(m) = s.vcs.markers.get_mut(&doc) {
+        m.seen_at = None;
+        m.seen_revision = 0;
+    }
+}
+
+/// Stage (or unstage) the lines of one change shown in a diff of `rel`: `lines` are its
+/// working-copy lines (0-based, for staging) and `head_lines` its HEAD lines (for unstaging).
+pub(crate) fn stage_lines(
+    s: &mut Session,
+    rel: &str,
+    lines: std::ops::Range<usize>,
+    head_lines: std::ops::Range<usize>,
+    stage: bool,
+) -> Result<(), CommandError> {
+    let abs = s.vcs.abs(rel).ok_or_else(|| CommandError::Failed(format!("{rel} is outside the repository")))?;
+    let text = match s.ws.doc_by_path(&abs).and_then(|id| s.ws.doc(id)) {
+        Some(od) => od.doc.to_disk_text(),
+        None => codecraft_fs::read_text_file(&abs).map_err(|e| CommandError::Failed(e.to_string()))?,
+    };
+    let rel = rel.to_string();
+    let label = if stage { "Stage Lines" } else { "Unstage Lines" };
+    start_op(s, label, OpKind::Hunk, move |git| {
+        let done = if stage {
+            codecraft_vcs::hunks::stage_hunk(git, &rel, &text, lines.clone())?
+        } else {
+            codecraft_vcs::hunks::unstage_hunk(git, &rel, head_lines.clone())?
+        };
+        if !done {
+            let why = if stage { "These lines are already staged" } else { "These lines are not staged" };
+            return Err(GitError::Invalid(why.into()));
+        }
+        let n = if stage { lines.len() } else { head_lines.len() }.max(1);
+        Ok(format!("{n} line{} of {rel} {}", if n == 1 { "" } else { "s" }, if stage { "staged" } else { "unstaged" }))
+    })
+}
+
 /// Load the three versions of a conflicted file and open the merge view when they arrive.
 pub fn open_merge(s: &mut Session, rel: String) -> Result<(), CommandError> {
     let git = s.vcs.git().ok_or_else(|| CommandError::Failed("the project is not a Git repository".into()))?;

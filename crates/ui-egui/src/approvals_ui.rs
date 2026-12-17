@@ -4,12 +4,12 @@
 //! Click a card to focus it; then Enter allows and Esc denies. OWNED BY the agents track.
 
 use egui::{Align2, CornerRadius, FontId, Frame, Id, Key, Margin, Modifiers, RichText, Sense, Stroke, vec2};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use codecraft_engine::Session;
 use codecraft_engine::approvals::{ApprovalKind, ApprovalRequest};
 
-use crate::diff_view::{self, DiffOptions};
+use crate::diff_view::{self, DiffAction, DiffOptions};
 use crate::{UiState, run_command};
 
 const CARD_WIDTH: f32 = 440.0;
@@ -39,7 +39,7 @@ pub fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     let theme = st.theme.clone();
     let mono = FontId::monospace((s.ws.settings.editor_font_size - 1.0).max(9.0));
     let project = s.project_root();
-    let mut decisions: Vec<(u64, &'static str)> = Vec::new();
+    let mut commands: Vec<(&'static str, Value)> = Vec::new();
     let width = CARD_WIDTH.min(area.width() - 16.0).max(240.0);
 
     egui::Area::new(Id::new("codecraft-approvals"))
@@ -64,8 +64,8 @@ pub fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
             }
             for req in pending.iter().take(MAX_CARDS) {
                 ui.add_space(6.0);
-                if let Some(d) = card(ui, &theme, &mono, project.as_deref(), req, width) {
-                    decisions.push((req.id.0, d));
+                if let Some(c) = card(ui, &theme, &mono, project.as_deref(), req, width) {
+                    commands.push(c);
                 }
             }
             if pending.len() > MAX_CARDS {
@@ -75,12 +75,12 @@ pub fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
                 });
             }
         });
-    for (id, decision) in decisions {
-        run_command(s, st, "agent.approve", &json!({ "id": id, "decision": decision }));
+    for (id, params) in commands {
+        run_command(s, st, id, &params);
     }
 }
 
-/// One card; returns the decision if one was made this frame.
+/// One card; returns the command for a decision (or a reverted change) made this frame.
 fn card(
     ui: &mut egui::Ui,
     theme: &crate::theme::Theme,
@@ -88,8 +88,9 @@ fn card(
     project: Option<&std::path::Path>,
     req: &ApprovalRequest,
     width: f32,
-) -> Option<&'static str> {
+) -> Option<(&'static str, Value)> {
     let id = card_id(req);
+    let mut revert = None;
     // Clicking the card (outside its buttons) focuses it for Enter / Esc. The click area uses the
     // card's rect from the last frame and is registered first, so the buttons stay on top.
     if let Some(rect) = ui.ctx().data(|d| d.get_temp::<egui::Rect>(id)) {
@@ -142,8 +143,19 @@ fn card(
                         let stats = diff_view::stats(ui, ("approval", req.id.0), original, proposed);
                         diff_view::stats_label(ui, theme, &stats);
                     });
-                    let opts = DiffOptions { side_by_side: false, context: 2, max_height: 220.0 };
-                    diff_view::show(ui, theme, mono, ("approval", req.id.0), original, proposed, &opts);
+                    let mut opts = DiffOptions { side_by_side: false, context: 2, max_height: 220.0 };
+                    // Edits the asker applies from the final proposal can be trimmed change by change.
+                    let actions: &[DiffAction] = if req.editable {
+                        &[DiffAction { label: "Revert", hover: "Drop this change from the proposal" }]
+                    } else {
+                        &[]
+                    };
+                    let salt = ("approval", req.id.0);
+                    if let Some(click) = diff_view::show_interactive(
+                        ui, theme, mono, salt, original, proposed, &mut opts, false, actions,
+                    ) {
+                        revert = Some(click);
+                    }
                 }
                 ApprovalKind::Command { command, cwd } => {
                     Frame::new().fill(theme.editor_bg).corner_radius(4).inner_margin(6).show(ui, |ui| {
@@ -198,5 +210,9 @@ fn card(
     if clicked_inside && decision.is_none() {
         ui.memory_mut(|m| m.request_focus(id));
     }
-    decision
+    if let Some(click) = revert {
+        let params = json!({ "id": req.id.0, "change": click.change, "ignoreWhitespace": click.ignore_whitespace });
+        return Some(("agent.approval.revertChange", params));
+    }
+    decision.map(|d| ("agent.approve", json!({ "id": req.id.0, "decision": d })))
 }

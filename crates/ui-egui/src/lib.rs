@@ -605,6 +605,10 @@ impl App {
                 consumed_text = true;
                 continue;
             }
+            // F7 / ⇧F7 over a diff step through its changes (the diff reads them itself).
+            if diff_view::takes_key(ctx, *key, modifiers) {
+                continue;
+            }
             let found = st
                 .bindings
                 .iter()

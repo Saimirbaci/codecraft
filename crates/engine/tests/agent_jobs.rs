@@ -264,6 +264,58 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1}}}}'
     s.shutdown();
 }
 
+/// One change of a reviewed file can be reverted before accepting it: the project gets the rest.
+#[test]
+fn review_changes_are_reverted_one_by_one_before_accepting() {
+    if !have("git") {
+        eprintln!("skipping: git not found");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("src/a.rs"), "fn a() {}\n\nfn b() {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let fake = script(
+        tmp.path(),
+        "codex",
+        r#"echo '{"type":"thread.started","thread_id":"th-1"}'
+printf 'fn a() { one() }\n\nfn b() { two() }\n' > src/a.rs
+printf 'new\n' > src/new.rs
+echo '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Done."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1}}'
+"#,
+    );
+    let mut s = session();
+    s.execute("file.open", &json!({ "path": repo })).unwrap();
+    let worktrees = tmp.path().join("worktrees");
+    s.execute("agent.settings", &json!({ "binaries": { "codex": fake }, "worktreesDir": worktrees })).unwrap();
+    let id = start(&mut s, json!({ "backend": "codex", "mode": "review", "prompt": "Change both" }));
+    wait(&mut s, "the review", |s| {
+        s.agents.job(JobId(id)).is_some_and(|j| j.status == JobStatus::Reviewing && j.review.len() == 2)
+    });
+    let revert = |s: &mut Session, path: &str, change: usize| {
+        s.execute("agent.review.revertChange", &json!({ "job": id, "path": path, "change": change }))
+    };
+    let added = revert(&mut s, "src/new.rs", 0).unwrap_err();
+    assert!(format!("{added:?}").contains("as a whole"), "{added:?}");
+    assert!(revert(&mut s, "src/a.rs", 5).is_err(), "no such change");
+    // Drop the change to a(), keep the one to b().
+    let r = revert(&mut s, "src/a.rs", 0).unwrap();
+    assert_eq!(r["changesLeft"], 1);
+    let a = s.agents.job(JobId(id)).unwrap().review.iter().find(|f| f.rel == "src/a.rs").unwrap().clone();
+    assert_eq!(a.proposed.as_deref(), Some("fn a() {}\n\nfn b() { two() }\n"));
+    s.execute("agent.review.accept", &json!({ "job": id, "path": "src/a.rs" })).unwrap();
+    assert_eq!(std::fs::read_to_string(repo.join("src/a.rs")).unwrap(), "fn a() {}\n\nfn b() { two() }\n");
+    let decided = revert(&mut s, "src/a.rs", 0).unwrap_err();
+    assert!(format!("{decided:?}").contains("already decided"), "{decided:?}");
+    s.execute("agent.review.rejectAll", &json!({ "job": id })).unwrap();
+    wait(&mut s, "cleanup", |s| !s.agents.any_active());
+    s.shutdown();
+}
+
 #[test]
 fn review_with_no_changes_cleans_up_and_discard_removes_worktree() {
     if !have("git") {

@@ -407,6 +407,37 @@ fn claude_code_session_end_to_end() {
     s.shutdown();
 }
 
+/// A proposed diff can be trimmed change by change on its card before it is allowed: what is
+/// written, and what Claude Code is told was saved, is what is left.
+#[test]
+fn a_proposed_diff_is_trimmed_change_by_change() {
+    let mut f = fixture();
+    let mut claude = connect_claude(&mut f);
+    let s = &mut f.s;
+    let original = std::fs::read_to_string(&f.main_rs).unwrap();
+    let proposed = "// header\nfn main() {\n    println!(\"bye\");\n}\n";
+    let id = claude.send_request(
+        "tools/call",
+        json!({ "name": "openDiff", "arguments": {
+            "old_file_path": f.main_rs, "new_file_path": f.main_rs,
+            "new_file_contents": proposed, "tab_name": "trim" } }),
+    );
+    pump_until(s, "approval card", |s| !s.approvals.is_empty());
+    let card = s.approvals.pending().next().unwrap().clone();
+    assert!(card.editable, "Claude Code applies the final proposal itself");
+    let bad = s.execute("agent.approval.revertChange", &json!({ "id": card.id.0, "change": 2 }));
+    assert!(format!("{bad:?}").contains("has 2"), "{bad:?}");
+    // Drop the first change (the header); keep the second.
+    let r = s.execute("agent.approval.revertChange", &json!({ "id": card.id.0, "change": 0 })).unwrap();
+    assert_eq!(r["changesLeft"], 1);
+    let kept = original.replace("hi", "bye");
+    decide_pending(s, Decision::Allow, &f.main_rs, &kept);
+    let r = claude.wait_response(s, id);
+    assert_eq!(texts(&r["result"]), vec!["FILE_SAVED".to_string(), kept.clone()]);
+    assert_eq!(std::fs::read_to_string(&f.main_rs).unwrap(), kept);
+    s.shutdown();
+}
+
 #[test]
 fn enable_disable_restart_and_stale_cleanup() {
     let mut f = fixture();

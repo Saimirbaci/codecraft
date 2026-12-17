@@ -148,6 +148,76 @@ fn hunks_are_staged_and_unstaged_from_the_gutter() {
     s.shutdown();
 }
 
+fn preview_loaded(s: &mut Session, text: &str) {
+    settle(s, "preview", |s| s.vcs.preview.as_ref().is_some_and(|p| !p.loading && p.new == text));
+}
+
+/// The diff viewer's per-change buttons: stage, unstage and roll back one change of the Commit
+/// preview (a file on disk) and of the compare window (an open document, and another revision).
+#[test]
+fn diff_changes_are_staged_unstaged_and_rolled_back() {
+    if !git_available() {
+        return;
+    }
+    let env = Env::new();
+    let mut s = env.session(&[("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n"), ("b.txt", "x\r\ny\r\nz\r\n")]);
+    let edited = "1\nTWO\n3\n4\n5\n6\n7\n8\nnine\n";
+    env.write("a.txt", edited);
+    s.execute("vcs.refresh", &Value::Null).ok();
+    s.execute("vcs.selectChange", &json!({ "path": "a.txt" })).unwrap();
+    preview_loaded(&mut s, edited);
+    let change = |n: usize| json!({ "view": "preview", "change": n });
+    // Stage the second change (the appended line), then take it back out.
+    s.execute("vcs.diff.stageChange", &change(1)).unwrap();
+    finish_op(&mut s);
+    let cached = env.git(&env.root, &["diff", "--cached"]);
+    assert!(cached.contains("+nine") && !cached.contains("TWO"), "{cached}");
+    s.execute("vcs.diff.unstageChange", &change(1)).unwrap();
+    finish_op(&mut s);
+    assert_eq!(env.git(&env.root, &["diff", "--cached"]), "");
+    assert!(s.execute("vcs.diff.stageChange", &change(2)).is_err(), "there are two changes");
+    // Roll back the first: the file on disk loses it, keeps the other, and the preview reloads.
+    s.execute("vcs.diff.rollbackChange", &change(0)).unwrap();
+    let rolled = "1\n2\n3\n4\n5\n6\n7\n8\nnine\n";
+    assert_eq!(std::fs::read_to_string(env.root.join("a.txt")).unwrap(), rolled);
+    preview_loaded(&mut s, rolled);
+    // A file changed behind the diff is not rolled back from stale lines.
+    env.write("a.txt", "other\n");
+    let stale = s.execute("vcs.diff.rollbackChange", &change(0)).unwrap_err();
+    assert!(format!("{stale:?}").contains("changed since"), "{stale:?}");
+    assert_eq!(std::fs::read_to_string(env.root.join("a.txt")).unwrap(), "other\n");
+    preview_loaded(&mut s, "other\n");
+
+    // Show Diff on an open CRLF document: the rollback is an undoable edit, line endings kept.
+    s.execute("file.open", &json!({ "path": env.root.join("b.txt") })).unwrap();
+    s.execute("editor.setSelection", &json!({ "anchor": 2, "head": 3 })).unwrap();
+    s.execute("editor.type", &json!({ "text": "Y" })).unwrap();
+    s.execute("vcs.compare", &json!({ "path": "b.txt", "rev": "HEAD" })).unwrap();
+    settle(&mut s, "compare", |s| s.vcs.compare.as_ref().is_some_and(|c| !c.loading));
+    assert_eq!(s.vcs.compare.as_ref().unwrap().new, "x\nY\nz\n");
+    s.execute("vcs.diff.rollbackChange", &json!({ "view": "compare", "change": 0 })).unwrap();
+    assert_eq!(s.ws.active().unwrap().1.doc.text(), "x\ny\nz\n");
+    s.execute("file.saveAll", &Value::Null).unwrap();
+    assert_eq!(std::fs::read_to_string(env.root.join("b.txt")).unwrap(), "x\r\ny\r\nz\r\n");
+    s.execute("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.ws.active().unwrap().1.doc.text(), "x\nY\nz\n");
+
+    // Against an older revision a change can be rolled back to it, but not staged.
+    env.write("a.txt", "1\n2\n3\n");
+    env.git(&env.root, &["commit", "-qam", "second"]);
+    env.write("a.txt", "1\n2\n3\nlocal\n");
+    s.execute("vcs.compare", &json!({ "path": "a.txt", "rev": "HEAD~1" })).unwrap();
+    settle(&mut s, "compare", |s| {
+        s.vcs.compare.as_ref().is_some_and(|c| !c.loading && c.path == "a.txt" && c.new == "1\n2\n3\nlocal\n")
+    });
+    let at_rev = json!({ "view": "compare", "change": 0 });
+    let refused = s.execute("vcs.diff.stageChange", &at_rev).unwrap_err();
+    assert!(format!("{refused:?}").contains("against HEAD"), "{refused:?}");
+    s.execute("vcs.diff.rollbackChange", &at_rev).unwrap();
+    assert_eq!(std::fs::read_to_string(env.root.join("a.txt")).unwrap(), "1\n2\n3\n4\n5\n6\n7\n8\n");
+    s.shutdown();
+}
+
 #[test]
 fn conflicts_resolve_in_the_merge_view() {
     if !git_available() {
