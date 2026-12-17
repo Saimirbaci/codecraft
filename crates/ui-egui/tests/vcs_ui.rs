@@ -241,3 +241,53 @@ fn branches_popup_opens_without_the_toolbar() {
     h.run_steps(3);
     assert!(shown(&h), "Git › Branches… opens it");
 }
+
+/// The diff viewer: "change k of n" with F7 stepping while the pointer is over the diff, and the
+/// buttons on each change stage it or roll it back.
+#[test]
+fn diff_window_steps_through_changes_and_acts_on_one() {
+    if !git_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lines: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+    let committed = lines.join("\n") + "\n";
+    let (root, home) = repo(dir.path(), &[("a.txt", &committed)]);
+    let mut edited = lines.clone();
+    for i in [1, 29, 57] {
+        edited[i] = format!("CHANGED {i}");
+    }
+    let edited = edited.join("\n") + "\n";
+    std::fs::write(root.join("a.txt"), &edited).unwrap();
+    let mut h = harness(&root, &home);
+    h.state_mut().session.ws.settings.show_toolbar = false;
+    h.state_mut().session.execute("vcs.compare", &json!({ "path": "a.txt", "rev": "HEAD" })).unwrap();
+    settle(&mut h, "the diff", |a| a.session.vcs.compare.as_ref().is_some_and(|c| !c.loading));
+    h.run_steps(3);
+    assert!(h.query_by_label("1 of 3 changes").is_some(), "the toolbar counts the changes");
+    // F7 over the diff goes to the next change (not the debugger's Step Into).
+    h.get_by_label("Ignore whitespace").hover();
+    h.run_steps(2);
+    h.key_press(Key::F7);
+    h.run_steps(2);
+    assert!(h.query_by_label("2 of 3 changes").is_some(), "F7 steps to the next change");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F7);
+    h.run_steps(2);
+    assert!(h.query_by_label("1 of 3 changes").is_some(), "⇧F7 steps back");
+    // Each change has its buttons; stage the first change only.
+    assert_eq!(h.query_all_by_label("Stage").count(), 3);
+    h.get_all_by_label("Stage").next().unwrap().click();
+    h.run_steps(1);
+    settle(&mut h, "staging", |a| a.session.vcs.op.is_none());
+    let cached = git(&root, &home, &["diff", "--cached"]);
+    assert!(cached.contains("+CHANGED 1") && !cached.contains("CHANGED 29"), "{cached}");
+    // Roll back the last change: the file keeps the other two.
+    h.get_all_by_label("Rollback").last().unwrap().click();
+    h.run_steps(1);
+    let text = std::fs::read_to_string(root.join("a.txt")).unwrap();
+    assert!(text.contains("CHANGED 1\n") && text.contains("CHANGED 29\n") && text.contains("line 58\n"), "{text}");
+    settle(&mut h, "reload", |a| a.session.vcs.compare.as_ref().is_some_and(|c| !c.loading && c.new == text));
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("Rollback").count(), 2);
+    h.state_mut().session.shutdown();
+}

@@ -16,7 +16,7 @@ use codecraft_engine::agents::{
 };
 use codecraft_engine::approvals::AgentMode;
 
-use crate::diff_view::{self, DiffOptions};
+use crate::diff_view::{self, DiffAction, DiffOptions};
 use crate::theme::Theme;
 use crate::{UiState, run_command};
 
@@ -1248,8 +1248,6 @@ fn review(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, i
                     }
                 }
             }
-            ui.toggle_value(&mut st.agent.side_by_side, RichText::new("Split").small())
-                .on_hover_text("Side-by-side diff");
         });
     });
     let shown = st.agent.review_file.clone().filter(|r| files.iter().any(|f| &f.rel == r)).or_else(|| {
@@ -1321,20 +1319,39 @@ fn review(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, i
             );
         } else {
             let font = FontId::monospace((s.ws.settings.editor_font_size - 2.0).max(9.0));
-            let opts = DiffOptions {
+            let mut opts = DiffOptions {
                 side_by_side: st.agent.side_by_side,
                 context: 3,
                 max_height: (ui.available_height() * 0.45).clamp(120.0, 600.0),
             };
-            diff_view::show(
+            // A pending file's changes can be reverted one by one; accepting writes the rest.
+            let revertible = f.decision == ReviewDecision::Pending && f.original.is_some() && f.proposed.is_some();
+            let actions: &[DiffAction] = if revertible {
+                &[DiffAction { label: "Revert", hover: "Drop this change from the agent's version" }]
+            } else {
+                &[]
+            };
+            let click = diff_view::show_interactive(
                 ui,
                 theme,
                 &font,
                 ("review", id.0, f.rel.as_str()),
                 f.original.as_deref().unwrap_or(""),
                 f.proposed.as_deref().unwrap_or(""),
-                &opts,
+                &mut opts,
+                true,
+                actions,
             );
+            st.agent.side_by_side = opts.side_by_side;
+            if let Some(click) = click {
+                let params = json!({
+                    "job": id.0,
+                    "path": f.rel,
+                    "change": click.change,
+                    "ignoreWhitespace": click.ignore_whitespace,
+                });
+                cmd = Some(("agent.review.revertChange", params));
+            }
         }
     }
     if let Some((c, p)) = cmd {

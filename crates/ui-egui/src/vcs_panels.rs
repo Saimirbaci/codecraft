@@ -21,7 +21,7 @@ use codecraft_engine::vcs_git::ops::ResetMode;
 use codecraft_engine::vcs_git::{Blame, Commit, FileState, FileStatus, GraphRow, LineChangeKind, RefKind, RefLabel};
 use codecraft_workspace::DocId;
 
-use crate::diff_view::{self, DiffOptions};
+use crate::diff_view::{self, DiffAction, DiffClick, DiffOptions};
 use crate::theme::Theme;
 use crate::{UiState, run_command};
 
@@ -404,15 +404,15 @@ fn changes_view(
                             s.vcs.preview = None;
                             s.vcs.commit.selected = None;
                         }
-                        if ui.selectable_label(st.vcs.side_by_side, RichText::new("Side by side").small()).clicked() {
-                            st.vcs.side_by_side = !st.vcs.side_by_side;
-                        }
                         if ui.small_button("Diff Window").on_hover_text("Open in a diff window").clicked() {
                             *cmd = Some(("vcs.compare", json!({ "path": preview.path, "rev": "HEAD" })));
                         }
                     });
                 });
-                file_diff_view(ui, st, theme, "vcs-preview", &preview, ui.available_height());
+                let h = ui.available_height();
+                if let Some(click) = file_diff_view(ui, st, theme, "vcs-preview", &preview, h, &HEAD_ACTIONS) {
+                    *cmd = change_command("preview", click, &HEAD_COMMANDS);
+                }
             });
         s.ws.layout.remember_pane(PANE_PREVIEW, resp.response.rect.height());
     }
@@ -695,24 +695,52 @@ fn stashes_view(ui: &mut Ui, s: &mut Session, theme: &Theme, cmd: &mut Option<(&
     });
 }
 
-/// A file diff (or why there is none).
-fn file_diff_view(ui: &mut Ui, st: &UiState, theme: &Theme, salt: &str, d: &FileDiff, height: f32) {
+/// The per-change buttons of a working-copy diff against HEAD.
+const HEAD_ACTIONS: [DiffAction; 3] = [
+    DiffAction { label: "Stage", hover: "Stage this change" },
+    DiffAction { label: "Unstage", hover: "Take this change out of the index" },
+    DiffAction { label: "Rollback", hover: "Put the committed lines back in the file" },
+];
+const HEAD_COMMANDS: [&str; 3] = ["vcs.diff.stageChange", "vcs.diff.unstageChange", "vcs.diff.rollbackChange"];
+
+/// A file diff (or why there is none), with the toolbar and `actions` on each change. Returns the
+/// change button clicked.
+fn file_diff_view(
+    ui: &mut Ui,
+    st: &mut UiState,
+    theme: &Theme,
+    salt: &str,
+    d: &FileDiff,
+    height: f32,
+    actions: &[DiffAction],
+) -> Option<DiffClick> {
     if d.loading {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(12.0));
             ui.label(RichText::new("Loading…").color(theme.text_muted));
         });
-        return;
+        return None;
     }
+    let mut actions = actions;
     if let Some(note) = &d.note {
         ui.label(RichText::new(note).color(theme.text_muted));
         if d.old.is_empty() && d.new.is_empty() {
-            return;
+            return None;
         }
+        actions = &[];
     }
     let font = FontId::monospace(12.0);
-    let opts = DiffOptions { side_by_side: st.vcs.side_by_side, context: 3, max_height: height.max(60.0) };
-    diff_view::show(ui, theme, &font, (salt, &d.path), &d.old, &d.new, &opts);
+    let mut opts = DiffOptions { side_by_side: st.vcs.side_by_side, context: 3, max_height: (height - 26.0).max(60.0) };
+    let click =
+        diff_view::show_interactive(ui, theme, &font, (salt, &d.path), &d.old, &d.new, &mut opts, true, actions);
+    st.vcs.side_by_side = opts.side_by_side;
+    click
+}
+
+/// The command for a change button of a diff against HEAD (`HEAD_ACTIONS`).
+fn change_command(view: &str, click: DiffClick, commands: &[&'static str]) -> Option<(&'static str, Value)> {
+    let id = commands.get(click.action)?;
+    Some((id, json!({ "view": view, "change": click.change, "ignoreWhitespace": click.ignore_whitespace })))
 }
 
 // ---------------------------------------------------------------- Git tool window
@@ -1045,15 +1073,9 @@ fn details_view(
     s.ws.layout.remember_pane(PANE_LOG_FILES, resp.response.rect.height());
     if let Some(diff) = s.vcs.log.file_diff.clone() {
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&diff.path).small().strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.selectable_label(st.vcs.side_by_side, RichText::new("Side by side").small()).clicked() {
-                    st.vcs.side_by_side = !st.vcs.side_by_side;
-                }
-            });
-        });
-        file_diff_view(ui, st, theme, "vcs-commit-diff", &diff, ui.available_height());
+        ui.label(RichText::new(&diff.path).small().strong());
+        let h = ui.available_height();
+        file_diff_view(ui, st, theme, "vcs-commit-diff", &diff, h, &[]);
     }
 }
 
@@ -1075,6 +1097,7 @@ fn compare_window(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
     let Some(d) = s.vcs.compare.clone() else { return };
     let theme = st.theme.clone();
     let mut open = true;
+    let mut cmd = None;
     let title = format!("{}: {} ↔ {}", d.path, if d.old_title.is_empty() { "…" } else { &d.old_title }, d.new_title);
     crate::windows::resizable(egui::Window::new(title).default_size([900.0, 560.0]), st, "vcs-compare")
         .id(Id::new("vcs-compare"))
@@ -1082,19 +1105,28 @@ fn compare_window(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
         .collapsible(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut st.vcs.side_by_side, "Side by side");
-            });
             // Lay the diff out in a child ui that does not report its size back to the window: egui never
             // lets a window be smaller than its content, so a diff sized from `available_height` would
             // ratchet and the window could only grow.
             let rect = ui.available_rect_before_wrap();
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             let h = rect.height();
-            file_diff_view(&mut body, st, &theme, "vcs-compare", &d, h);
+            // Against HEAD a change can be staged too; against any revision, rolled back to it.
+            let rollback = [DiffAction { label: "Rollback", hover: "Put this revision's lines back in the file" }];
+            let (actions, commands): (&[DiffAction], &[&'static str]) = if d.old_title == "HEAD" {
+                (&HEAD_ACTIONS, &HEAD_COMMANDS)
+            } else {
+                (&rollback, &["vcs.diff.rollbackChange"])
+            };
+            if let Some(click) = file_diff_view(&mut body, st, &theme, "vcs-compare", &d, h, actions) {
+                cmd = change_command("compare", click, commands);
+            }
         });
     if !open {
         s.vcs.compare = None;
+    }
+    if let Some((id, params)) = cmd {
+        run_command(s, st, id, &params);
     }
 }
 

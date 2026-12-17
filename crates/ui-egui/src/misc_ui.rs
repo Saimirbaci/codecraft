@@ -311,10 +311,13 @@ fn compare_window(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             ui.label(RichText::new(format!("{}  →  {}", view.left_title, view.right_title)).color(theme.text_muted));
-            let stats = diff_view::stats(ui, ("misc-compare", &view.title), &view.left, &view.right);
-            ui.horizontal(|ui| diff_view::stats_label(ui, &theme, &stats));
-            let opts = DiffOptions { side_by_side: true, context: 3, max_height: (ui.available_height() - 8.0).max(160.0) };
-            diff_view::show(ui, &theme, &font, ("misc-compare", &view.title), &view.left, &view.right, &opts);
+            let sbs_id = Id::new("misc-compare-side-by-side");
+            let side_by_side = ui.ctx().data(|d| d.get_temp::<bool>(sbs_id)).unwrap_or(true);
+            let max_height = (ui.available_height() - 30.0).max(160.0);
+            let mut opts = DiffOptions { side_by_side, context: 3, max_height };
+            let salt = ("misc-compare", &view.title);
+            diff_view::show_interactive(ui, &theme, &font, salt, &view.left, &view.right, &mut opts, true, &[]);
+            ui.ctx().data_mut(|d| d.insert_temp(sbs_id, opts.side_by_side));
         });
     if !open || escape_pressed(ctx) {
         run_command(s, st, "compare.close", &Value::Null);

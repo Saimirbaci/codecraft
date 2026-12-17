@@ -26,7 +26,16 @@ Known shortfalls against RustRover, ranked. Update this list when you close one 
    missing). ~~The merge view is per-chunk cards, not an editable 3-pane editor; the change
    popup doesn't show whether a hunk is staged; no View Pull Requests, Sync Fork or Share on
    GitHub~~ (VC, 2026-10-15: see item 47). Remaining: no GitLab API features (GitLab clone is
-   plain git); see item 47 for what the new Git/GitHub features still lack.
+   plain git); see item 47 for what the new Git/GitHub features still lack. ~~The diff viewer is
+   read-only: no change navigation, no per-change actions~~ (2026-12-15: diffs in the Commit
+   preview, the compare window, commit details, Local History, Compare With… and agent reviews
+   have a toolbar: previous/next change (▲▼, F7/⇧F7 over the diff), "change k of n", Side by
+   side, Ignore whitespace, All lines; each change has buttons: Stage/Unstage/Rollback against
+   HEAD (`vcs.diff.stageChange`/`unstageChange`/`rollbackChange`), Rollback to another revision,
+   Revert one change of an agent review file or of Claude Code's proposed diff before accepting
+   the rest (`agent.review.revertChange`, `agent.approval.revertChange`; ACP agents write files
+   themselves, so their cards stay all-or-nothing)). Remaining: the diff's right side is not
+   editable, no syntax colouring, no go-to-source from a line, no expanding collapsed lines.
 3. ~~No terminal tool window~~ (landed in M3, with `claude` launched already connected).
 4. ~~Highlighting is lexical only~~ (M3: semantic tokens with mutable underline and unresolved
    references, inlay hints for types and parameters). ~~Parameter-name hints are not clickable;
