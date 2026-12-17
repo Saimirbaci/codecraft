@@ -388,6 +388,8 @@ const READ_COMMANDS: &[&str] = &[
     "debug.agentSummary",
     "debug.variablesOf",
     "debug.sessions",
+    "docker.engines",
+    "docker.stats",
     "files.read",
     "inspections.results",
     "lsp.query",
@@ -412,6 +414,8 @@ const READ_COMMANDS: &[&str] = &[
     "runConfig.generate.list",
     "runConfig.list",
     "runConfig.templates.list",
+    "sandbox.list",
+    "sandbox.output",
     "spec.config",
     "spec.list",
     "spec.open",
@@ -515,7 +519,8 @@ pub fn command_capability(id: &str) -> Option<Capability> {
     if id.starts_with("db.") {
         return Some(Capability::DbWrite);
     }
-    let run = ["run.", "cargo.", "build.", "test.", "coverage.", "terminal.", "zig.", "docker.", "inspections."]
+    let run =
+        ["run.", "cargo.", "build.", "test.", "coverage.", "terminal.", "zig.", "docker.", "sandbox.", "inspections."]
         .iter()
         .any(|p| id.starts_with(p))
         || matches!(id, "code.inspectCode" | "analysis.analyzeFile");

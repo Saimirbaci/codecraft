@@ -22,6 +22,16 @@ scripts removed. In a page, `f` numbers the links (type the number to follow, �
 j/k and Space scroll, ⇧H/⇧L go back/forward, ⇧O opens the page in your browser. Your own block
 rules go in `web-filters.txt` next to `state.json` (`||host^`, `##.class`, `###id`).
 
+## Containers and sandboxes
+
+Services › Docker talks to the container engine's socket directly (OrbStack, Docker Desktop,
+Colima, Podman or the CodeCraft engine; no `docker` program needed for lists, start/stop, logs,
+inspect or pulls), updates when the engine reports a change, and shows each running container's
+CPU and memory. Under 🛡 Sandboxes, **New for Project** makes a container with only the project
+mounted, no network, 4 GB and 2 CPUs; **Light Terminal** opens your shell under the OS sandbox
+(writes only to the project; SSH keys and cloud credentials unreadable). The agent composer's
+**Sandbox** box (and Settings › Tools) runs agent jobs in that OS sandbox.
+
 ## Language support
 
 rust-analyzer provides completion, navigation, diagnostics and refactorings. Install it with

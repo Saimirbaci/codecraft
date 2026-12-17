@@ -180,6 +180,8 @@ mod pane_cmds;
 pub mod panes;
 pub mod web;
 mod web_cmds;
+pub mod sandbox;
+mod sandbox_cmds;
 pub mod vcs_merge;
 mod view_cmds;
 mod watch;
@@ -200,6 +202,7 @@ pub use codecraft_mcp as mcp;
 pub use codecraft_syntax as syntax;
 pub use codecraft_term as term;
 pub use codecraft_web as webpage;
+pub use codecraft_containers as containers;
 pub use codecraft_text as text;
 pub use codecraft_vcs as vcs_git;
 pub use codecraft_workspace as workspace;
@@ -270,6 +273,8 @@ pub struct Session {
     pub panes: panes::PaneState,
     /// The pages of web panes.
     pub web: web::WebState,
+    /// Container sandboxes and sandboxed command runs.
+    pub sandbox: sandbox::SandboxState,
     pub ws: Workspace,
     pub popup: Option<Popup>,
     pub find_bar: Option<FindBar>,
@@ -426,6 +431,7 @@ impl Session {
             app_update: app_update::State::default(),
             panes: panes::PaneState::default(),
             web: web::WebState::default(),
+            sandbox: sandbox::SandboxState::default(),
             ws: Workspace::new(),
             popup: None,
             find_bar: None,
@@ -637,6 +643,7 @@ impl Session {
         // Nor the user's Docker (QA M15: a UI test showing Services › Docker would have listed the
         // real daemon's containers); tests that want Docker point `docker.program` at a fake.
         self.docker.program = dir.join("docker-isolated").display().to_string();
+        self.docker.api = docker::api::ApiMode::Off;
         self.docker.devcontainer_program = dir.join("devcontainer-isolated").display().to_string();
         self.docker.config_dir = Some(dir.join("docker"));
         // Font scans look only in `dir/fonts`, never at the user's fonts.
@@ -702,6 +709,7 @@ impl Session {
         changed |= misc::pump(self);
         changed |= appearance::pump(self);
         changed |= docker::pump(self);
+        changed |= sandbox::pump(self);
         let section_started = std::time::Instant::now();
         changed |= remote::pump(self);
         self.record_frame_section("remote::pump", section_started.elapsed());
@@ -737,6 +745,7 @@ impl Session {
         !self.servers.is_empty()
             || self.selfupdate.busy
             || self.web.loading()
+            || self.sandbox.busy()
             || self.runs.any_running()
             || self.jobs.any_running()
             || self.agents.any_active()

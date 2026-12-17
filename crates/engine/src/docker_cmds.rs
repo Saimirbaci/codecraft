@@ -78,6 +78,28 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             ok()
         }),
         simple("docker.list", "Docker: List", always, list),
+        spec(
+            "docker.stats",
+            "Docker: Container Stats",
+            None,
+            "{} — live CPU and memory of running containers (engine socket connections; sampled every 2 s \
+             while asked for or while the Docker section is visible: the first call starts sampling and CPU needs \
+             two samples) → {stats: {id: {cpuPercent, memUsed, memLimit, memPercent, netRx, netTx, pids}}, api}",
+            Context::Global,
+            always,
+            stats,
+        ),
+        spec(
+            "docker.engines",
+            "Docker: Engines",
+            None,
+            "{} — container engines found on this machine (DOCKER_HOST, Docker contexts, OrbStack, Docker Desktop, \
+             Colima, Podman, the CodeCraft engine) and the selected one's version → {engines: [{name, product, \
+             socket, context}], selected, engine}",
+            Context::Global,
+            always,
+            engines,
+        ),
         spec("docker.container.start", "Docker: Start Container", None, ID, Context::Global, always, |s, p| {
             container_op(s, p, "start", "Starting")
         }),
@@ -358,6 +380,9 @@ fn list(s: &mut Session, _: &Value) -> CmdResult {
         .collect();
     Ok(json!({
         "connection": d.connection,
+        "product": d.product(),
+        "engine": d.engine,
+        "stats": d.stats,
         "contexts": d.contexts,
         "loading": d.loading,
         "error": d.error,
@@ -369,6 +394,50 @@ fn list(s: &mut Session, _: &Value) -> CmdResult {
         "devContainers": d.dev_containers,
         "logs": logs,
         "operations": d.operations,
+    }))
+}
+
+fn stats(s: &mut Session, _: &Value) -> CmdResult {
+    let api = s.docker.client().is_some();
+    if api {
+        if !s.docker.loaded && !s.docker.loading {
+            docker::refresh(s);
+        }
+        docker::want_stats(s);
+    }
+    let stats: serde_json::Map<String, Value> = s
+        .docker
+        .stats
+        .iter()
+        .map(|(id, st)| {
+            (
+                id.clone(),
+                json!({
+                    "cpuPercent": (st.cpu_percent * 10.0).round() / 10.0,
+                    "memUsed": st.mem_used,
+                    "memLimit": st.mem_limit,
+                    "memPercent": (st.mem_percent() * 10.0).round() / 10.0,
+                    "netRx": st.net_rx,
+                    "netTx": st.net_tx,
+                    "pids": st.pids,
+                }),
+            )
+        })
+        .collect();
+    Ok(json!({ "stats": stats, "api": api }))
+}
+
+fn engines(s: &mut Session, _: &Value) -> CmdResult {
+    let api = s.docker.client().is_some();
+    if api && s.docker.engine.is_none() && !s.docker.loading {
+        docker::refresh(s);
+    }
+    Ok(json!({
+        "engines": s.docker.endpoints,
+        "selected": s.docker.connection_label(),
+        "product": s.docker.product(),
+        "engine": s.docker.engine,
+        "api": api,
     }))
 }
 

@@ -422,6 +422,18 @@ Known shortfalls against RustRover, ranked. Update this list when you close one 
     completion or inspections. M16 track RT (item 62) closed the run-target part: Docker images,
     running containers and Compose services (`docker compose run`) now debug (debugpy,
     gdbserver/lldb-server), test and profile, not only run, with the mount mapped back.
+    Engine socket (2026-12-17): with a local connection the panel uses the Docker Engine API
+    (`codecraft-containers`: endpoint discovery, a small HTTP client over the socket, multiplexed
+    streams) for lists, actions, inspect, logs and pulls, reloads on engine events instead of
+    polling, and shows live CPU/memory (`docker.stats`, `docker.engines`); the `docker` program
+    stays for Compose, exec terminals and remote contexts, and is also looked up in
+    `~/.codecraft/engine/bin`. Sandboxes (`sandbox.*`): the light one (Seatbelt / bubblewrap:
+    writes only to the tree, secrets hidden, network off by default) for commands and for agent
+    jobs (`agent.start {sandbox}`, the agents setting), and container sandboxes (tree mounted at
+    the same path, no network, capped resources, no privilege escalation). Remaining: the
+    CodeCraft engine itself (own VM, branch `vm-engine`); a network allow-list (crates.io, npm,
+    GitHub) instead of on/off; snapshots and rollback of a sandbox; Ask-mode (ACP) agents are not
+    sandboxed; container exec terminals still need the `docker` CLI; Windows named pipes.
 32. SSH and remote (track S): SSH servers from `~/.ssh/config` plus `$CODECRAFT_HOME/ssh.json`
     (keys/agent only), Start SSH Session, all of Tools › Deployment (upload, download, sync with
     preview, compare with deployed, automatic upload), File Transfer and Remote Host tool

@@ -26,6 +26,7 @@ codecraft-agent = { path = "crates/agent" }
 codecraft-mcp = { path = "crates/mcp" }
 codecraft-term = { path = "crates/term" }
 codecraft-web = { path = "crates/web" }
+codecraft-containers = { path = "crates/containers" }
 codecraft-vcs = { path = "crates/vcs" }
 codecraft-http = { path = "crates/http" }
 codecraft-remote = { path = "crates/remote" }

@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 
 use codecraft_engine::Session;
 use codecraft_engine::docker::{self, Container, PruneKind};
+use codecraft_engine::docker::api::{human_mem, human_size};
+use codecraft_engine::containers::Stats;
 use codecraft_engine::docker_target::{DEFAULT_MOUNT, DockerTarget};
 
 use crate::theme::Theme;
@@ -28,7 +30,7 @@ fn selection_id() -> egui::Id {
 pub fn show_services(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     docker::auto_refresh(s);
     let busy = s.docker.busy();
-    ui.ctx().request_repaint_after(if busy { Duration::from_millis(100) } else { Duration::from_secs(2) });
+    ui.ctx().request_repaint_after(if busy { Duration::from_millis(100) } else { Duration::from_secs(1) });
     let theme = st.theme.clone();
     let mut cmds: Cmds = Vec::new();
     toolbar(ui, s, &theme, &mut cmds);
@@ -222,7 +224,11 @@ fn container_menu(ui: &mut egui::Ui, c: &Container, cmds: &mut Cmds) {
 fn tree(ui: &mut egui::Ui, s: &Session, theme: &Theme, selected: Option<&str>, cmds: &mut Cmds) {
     let d = &s.docker;
     ScrollArea::vertical().id_salt("docker-tree-scroll").auto_shrink([false, false]).show(ui, |ui| {
-        let header = format!("🐳 {}", d.connection_label());
+        let header = match (d.product(), &d.engine) {
+            (Some(p), Some(e)) => format!("🐳 {} · {p} · Docker {}", d.connection_label(), e.version),
+            (Some(p), None) if p != d.connection_label() => format!("🐳 {} · {p}", d.connection_label()),
+            _ => format!("🐳 {}", d.connection_label()),
+        };
         egui::CollapsingHeader::new(RichText::new(header).strong()).id_salt("docker-conn").default_open(true).show(
             ui,
             |ui| {
@@ -238,7 +244,7 @@ fn tree(ui: &mut egui::Ui, s: &Session, theme: &Theme, selected: Option<&str>, c
                     ui,
                     |ui| {
                         for c in &loose {
-                            container_row(ui, c, theme, selected, cmds);
+                            container_row(ui, c, d.stats.get(&c.id), theme, selected, cmds);
                         }
                         if loose.is_empty() {
                             ui.label(
@@ -262,7 +268,7 @@ fn tree(ui: &mut egui::Ui, s: &Session, theme: &Theme, selected: Option<&str>, c
                                     .show(ui, |ui| {
                                         for id in &p.containers {
                                             if let Some(c) = d.data.container(id) {
-                                                container_row(ui, c, theme, selected, cmds);
+                                                container_row(ui, c, d.stats.get(&c.id), theme, selected, cmds);
                                             }
                                         }
                                     });
@@ -353,18 +359,88 @@ fn tree(ui: &mut egui::Ui, s: &Session, theme: &Theme, selected: Option<&str>, c
                         .default_open(true)
                         .show(ui, |ui| {
                             for c in &d.dev_containers {
-                                container_row(ui, c, theme, selected, cmds);
+                                container_row(ui, c, d.stats.get(&c.id), theme, selected, cmds);
                             }
                         });
                 }
             },
         );
+        sandboxes(ui, s, theme, cmds);
     });
 }
 
-fn container_row(ui: &mut egui::Ui, c: &Container, theme: &Theme, selected: Option<&str>, cmds: &mut Cmds) {
+/// Sandboxes: container sandboxes on this engine and the light (OS) sandbox.
+fn sandboxes(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
+    use codecraft_engine::sandbox::Status;
+    let list = &s.sandbox.sandboxes;
+    egui::CollapsingHeader::new(RichText::new(format!("🛡 Sandboxes ({})", list.len())).strong())
+        .id_salt("docker-sandboxes")
+        .default_open(!list.is_empty())
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let has_project = s.project_root().is_some();
+                if ui
+                    .add_enabled(has_project, egui::Button::new("New for Project").small())
+                    .on_hover_text("A container with only this project mounted, no network, 4 GB and 2 CPUs")
+                    .clicked()
+                {
+                    cmds.push(("sandbox.create", json!({})));
+                }
+                if ui
+                    .add_enabled(has_project, egui::Button::new("Light Terminal").small())
+                    .on_hover_text("Your shell under the OS sandbox: writes only to the project, no keys or credentials")
+                    .clicked()
+                {
+                    cmds.push(("sandbox.terminal", json!({ "sandbox": "light" })));
+                }
+            });
+            for b in list {
+                let (dot, state) = match &b.status {
+                    Status::Ready => (theme.success, "ready".to_string()),
+                    Status::Creating => (theme.warning, "creating…".to_string()),
+                    Status::Removing => (theme.text_disabled, "removing…".to_string()),
+                    Status::Failed(e) => (theme.error, format!("failed: {e}")),
+                };
+                let key = format!("sandbox:{}", b.name);
+                let detail = format!("{}  {state}", b.image);
+                let resp = row(ui, None, &key, Some(dot), &b.name, &detail, theme)
+                    .on_hover_text(format!("{}\nMounted: {}", b.image, b.root.display()));
+                if resp.double_clicked() && b.status == Status::Ready {
+                    cmds.push(("sandbox.terminal", json!({ "sandbox": b.name })));
+                }
+                resp.context_menu(|ui| {
+                    if ui.add_enabled(b.status == Status::Ready, egui::Button::new("Open Terminal")).clicked() {
+                        cmds.push(("sandbox.terminal", json!({ "sandbox": b.name })));
+                        ui.close();
+                    }
+                    if ui.button("Remove").clicked() {
+                        cmds.push(("sandbox.remove", json!({ "sandbox": b.name })));
+                        ui.close();
+                    }
+                });
+            }
+        });
+}
+
+/// `12.5% · 120.0MiB` for a row.
+pub(crate) fn stats_brief(st: &Stats) -> String {
+    format!("{:.1}% · {}", st.cpu_percent, human_mem(st.mem_used))
+}
+
+fn container_row(
+    ui: &mut egui::Ui,
+    c: &Container,
+    stats: Option<&Stats>,
+    theme: &Theme,
+    selected: Option<&str>,
+    cmds: &mut Cmds,
+) {
     let key = format!("container:{}", c.id);
-    let resp = row(ui, selected, &key, Some(state_color(theme, c)), &c.name, &c.image, theme)
+    let detail = match stats {
+        Some(st) => format!("{}  {}", c.image, stats_brief(st)),
+        None => c.image.clone(),
+    };
+    let resp = row(ui, selected, &key, Some(state_color(theme, c)), &c.name, &detail, theme)
         .on_hover_text(format!("{}\n{}\n{}", c.status, c.command, c.ports));
     if resp.double_clicked() {
         cmds.push(("docker.container.logs", json!({ "id": c.id })));
@@ -444,6 +520,29 @@ fn details(ui: &mut egui::Ui, s: &Session, theme: &Theme, selected: Option<&str>
                 if let (Some(p), Some(svc)) = (c.compose_project(), c.compose_service()) {
                     ui.label(RichText::new("Compose").color(theme.text_muted));
                     ui.label(format!("{p} › {svc}"));
+                    ui.end_row();
+                }
+                if let Some(st) = d.stats.get(&c.id) {
+                    ui.label(RichText::new("CPU").color(theme.text_muted));
+                    ui.label(format!("{:.1}%", st.cpu_percent));
+                    ui.end_row();
+                    ui.label(RichText::new("Memory").color(theme.text_muted));
+                    ui.horizontal(|ui| {
+                        let limit = if st.mem_limit > 0 { human_mem(st.mem_limit) } else { "no limit".into() };
+                        let frac = (st.mem_percent() / 100.0) as f32;
+                        ui.add(
+                            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                                .desired_width(120.0)
+                                .fill(if frac > 0.9 { theme.error } else { theme.accent }),
+                        );
+                        ui.label(format!("{} / {limit}", human_mem(st.mem_used)));
+                    });
+                    ui.end_row();
+                    ui.label(RichText::new("Network").color(theme.text_muted));
+                    ui.label(format!("↓ {}  ↑ {}", human_size(st.net_rx), human_size(st.net_tx)));
+                    ui.end_row();
+                    ui.label(RichText::new("Processes").color(theme.text_muted));
+                    ui.label(st.pids.to_string());
                     ui.end_row();
                 }
             });

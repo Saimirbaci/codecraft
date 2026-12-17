@@ -196,6 +196,8 @@ pub struct Job {
     /// Where the agent runs (the project, or its directory inside the worktree).
     pub cwd: PathBuf,
     pub worktree: Option<Worktree>,
+    /// Auto/Review turns run in the OS sandbox.
+    pub sandboxed: bool,
     pub status: JobStatus,
     pub activity: VecDeque<Activity>,
     /// Files the agent reported changing (absolute paths as the agent saw them).
@@ -300,6 +302,7 @@ impl Job {
             "cwd": self.cwd,
             "project": self.project,
             "worktree": self.worktree.as_ref().map(|w| &w.path),
+            "sandboxed": self.sandboxed,
             "branch": self.worktree.as_ref().map(|w| &w.branch),
             "sessionId": self.session_id,
             "session": self.session_key,
@@ -338,11 +341,16 @@ pub struct AgentSettings {
     pub worktrees_dir: Option<PathBuf>,
     /// Explicit CLI paths and ACP commands.
     pub overrides: Overrides,
+    /// Run Auto and Review jobs in the OS sandbox ([`codecraft_containers::sandbox`]): they may
+    /// write only their working tree, temp folders and their own state, and cannot read keys
+    /// and credentials. A job's `sandbox` param overrides it.
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        Self { scrub_api_keys: true, worktrees_dir: None, overrides: Overrides::default() }
+        Self { scrub_api_keys: true, worktrees_dir: None, overrides: Overrides::default(), sandbox: false }
     }
 }
 
@@ -461,6 +469,8 @@ pub struct StartRequest {
     pub include_file: bool,
     /// Include the active selection in the prompt.
     pub include_selection: bool,
+    /// Run in the OS sandbox (`None`: the agents setting).
+    pub sandbox: Option<bool>,
 }
 
 /// The prompt plus IDE context: project root, active file and selection, attachments. The CLIs
@@ -559,6 +569,9 @@ pub(crate) fn start(s: &mut Session, req: StartRequest) -> Result<JobId, Command
     }
     let title = req.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| default_title(&req.prompt));
     let mut job = new_job(s, req.backend, req.mode, title, req.prompt.clone(), project.clone());
+    if let Some(sandbox) = req.sandbox {
+        job.sandboxed = sandbox;
+    }
     let id = job.id;
     job.attachments = req.attachments.clone();
     job.push(Activity::Prompt { text: req.prompt.clone() });
@@ -623,6 +636,7 @@ pub(crate) fn new_job(
         cwd: project.clone(),
         project,
         worktree: None,
+        sandboxed: s.agents.settings.sandbox,
         status: JobStatus::Running,
         activity: VecDeque::new(),
         changed_files: Vec::new(),
@@ -717,6 +731,7 @@ fn launch(
             if cli::mcp_support(job.backend) == cli::McpSupport::UserConfig && !follow_up && !mcp_servers.is_empty() {
                 job.push(Activity::Info { text: user_config_mcp_hint(job.backend) });
             }
+            let wrapper = if job.sandboxed { Some(sandbox_wrapper(job)?) } else { None };
             let req = CliRequest {
                 backend: job.backend,
                 program,
@@ -729,6 +744,7 @@ fn launch(
                 mcp_servers,
                 // A bridge the user registered with the CLI (`mcp --ide`) finds this IDE and job.
                 env: crate::agent_mcp::job_env(s, job.id),
+                wrapper,
             };
             let process = codecraft_agent::process::spawn_cli(&req, job.events_tx.clone())
                 .map_err(|e| CommandError::Failed(e.to_string()))?;
@@ -736,6 +752,36 @@ fn launch(
         }
     }
     Ok(())
+}
+
+/// The OS sandbox around a job's CLI: writes only to its working tree (and, for a worktree, the
+/// repository's git metadata), temp folders and the agent's own state; keys and credentials
+/// unreadable. The network stays on (the agent talks to its model and to CodeCraft).
+fn sandbox_wrapper(job: &mut Job) -> Result<(PathBuf, Vec<String>), CommandError> {
+    use codecraft_containers::sandbox::{Light, Network, Policy};
+    let light = Light::detect().ok_or_else(|| {
+        CommandError::Failed(
+            "no OS sandbox on this machine (macOS sandbox-exec, or bubblewrap `bwrap` on Linux); \
+             turn the job's sandbox off or install bubblewrap"
+                .into(),
+        )
+    })?;
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut policy = Policy::for_agent(&job.cwd, &home, Network::Full);
+    if job.worktree.is_some() || job.cwd != job.project {
+        policy.writable.push(job.project.join(".git"));
+    }
+    let first = !job.activity.iter().any(|a| matches!(a, Activity::Info { text } if text.starts_with("Sandboxed")));
+    if first {
+        job.push(Activity::Info {
+            text: format!(
+                "Sandboxed ({}): writes only to {} and the agent's own state; keys and credentials are hidden",
+                light.name(),
+                job.cwd.display()
+            ),
+        });
+    }
+    Ok(light.wrap(&policy))
 }
 
 /// Shown when a headless agent can't be given CodeCraft's tools on its command line (Grok).

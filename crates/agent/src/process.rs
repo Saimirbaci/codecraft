@@ -370,6 +370,7 @@ mod tests {
             scrub_api_keys: true,
             mcp_servers: Vec::new(),
             env: Vec::new(),
+            wrapper: None,
         }
     }
 

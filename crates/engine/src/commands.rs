@@ -166,6 +166,7 @@ pub fn registry() -> &'static Registry {
         specs.extend(crate::diff_cmds::specs());
         specs.extend(crate::pane_cmds::specs());
         specs.extend(crate::web_cmds::specs());
+        specs.extend(crate::sandbox_cmds::specs());
         specs.extend(crate::vcs::changelists::specs());
         specs.extend(crate::vcs::shelf::specs());
         specs.extend(crate::github_prs::specs());
