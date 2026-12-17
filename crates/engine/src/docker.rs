@@ -1,16 +1,21 @@
-//! Docker: connections, containers, images, volumes, networks and Compose projects through the `docker` CLI (M11 track D).
+//! Docker: connections, containers, images, volumes, networks and Compose projects (M11 track D).
 //!
-//! Everything goes through the `docker` program (no Docker API crates): lists use
+//! When the selected connection is a local engine socket (OrbStack, Docker Desktop, Colima,
+//! Podman, the CodeCraft engine), lists, container actions, inspect, logs, engine events and
+//! live stats go over the Docker Engine API ([`api`], `codecraft-containers`): no `docker`
+//! process per call, and the panel works without the CLI installed. Compose, remote
+//! connections and everything else use the `docker` program: lists use
 //! `--format '{{json .}}'` (one JSON object per line) and are parsed by the pure `parse_*`
 //! functions; every call runs on a worker thread and reports through a channel drained by
 //! [`pump`]. Container logs follow `docker logs -f` in a child process that is killed when the
 //! log view closes or the session shuts down. [`DockerState::program`] is the test seam: tests
 //! point it at a fake `docker` script.
 
+pub mod api;
 pub mod devcontainer;
 pub mod run;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use codecraft_cargo::{RunEvent, RunHandle};
+use codecraft_containers::http::Closer;
+use codecraft_containers::{Client, EngineInfo, Endpoint, Sample, Stats};
 use codecraft_workspace::NotificationLevel;
 
 use crate::Session;
@@ -38,10 +45,18 @@ const MAX_LOG_VIEWS: usize = 20;
 const MAX_OUTPUT_LINES: usize = 500;
 /// Automatic refresh interval while the Docker section is visible.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(10);
+/// Refresh interval while engine events report changes (a safety net only).
+pub const REFRESH_WITH_EVENTS: Duration = Duration::from_secs(60);
+/// Wait after an engine event before reloading (events come in bursts).
+const EVENT_SETTLE: Duration = Duration::from_millis(300);
+/// Live stats interval while the Docker section is visible.
+pub const STATS_EVERY: Duration = Duration::from_secs(2);
 /// Timeout of list and inspect calls.
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Timeout of start/stop/remove/prune/compose calls.
 const OP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long the output of a finished `docker` call may take to close.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 /// Timeout of `docker pull`.
 const PULL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -235,6 +250,8 @@ pub struct LogView {
     pub lines: VecDeque<String>,
     pub running: bool,
     handle: Option<RunHandle>,
+    /// The API log stream (instead of a `docker logs -f` process).
+    closer: Option<Closer>,
     events: Option<Receiver<RunEvent>>,
 }
 
@@ -244,6 +261,9 @@ impl LogView {
             && let Err(e) = h.kill()
         {
             log::warn!("docker logs: {e}");
+        }
+        if let Some(c) = self.closer.take() {
+            c.close();
         }
         self.events = None;
         self.running = false;
@@ -273,6 +293,9 @@ enum Msg {
     DevContainers(Result<Vec<Container>, String>),
     Op { label: String, result: Result<String, String>, refresh: bool },
     Inspect { title: String, result: Result<String, String> },
+    /// `connection`: [`DockerState::connection_gen`] when the work started.
+    Info { connection: u64, result: Result<EngineInfo, String> },
+    Stats { connection: u64, samples: Vec<(String, Sample)> },
 }
 
 #[derive(Debug)]
@@ -306,6 +329,26 @@ pub struct DockerState {
     /// Output of finished operations, newest last.
     pub output: VecDeque<String>,
     pub registry: Option<RegistryStatus>,
+    /// How to reach the engine's API (default: discover sockets).
+    pub api: api::ApiMode,
+    /// Engines found on this machine (sockets), the preferred first.
+    pub endpoints: Vec<Endpoint>,
+    /// The selected engine's version and resources (API connections only).
+    pub engine: Option<EngineInfo>,
+    /// Live CPU/memory of running containers by short id (API connections, while visible).
+    pub stats: HashMap<String, Stats>,
+    samples: HashMap<String, Sample>,
+    stats_pending: bool,
+    last_stats: Option<Instant>,
+    /// The engine-events watcher and its change signal.
+    watcher: Option<(Closer, Receiver<()>)>,
+    /// Sample stats until then even while the Docker section is hidden.
+    stats_wanted: Option<Instant>,
+    /// An engine event arrived at this time and the lists are not reloaded yet.
+    dirty: Option<Instant>,
+    endpoints_loaded: bool,
+    /// Bumped when the connection changes (drops answers about the previous engine).
+    connection_gen: u64,
     last_refresh: Option<Instant>,
     generation: u64,
     pending: usize,
@@ -334,6 +377,18 @@ impl Default for DockerState {
             operations: Vec::new(),
             output: VecDeque::new(),
             registry: None,
+            api: api::ApiMode::Auto,
+            endpoints: Vec::new(),
+            engine: None,
+            stats: HashMap::new(),
+            samples: HashMap::new(),
+            stats_pending: false,
+            last_stats: None,
+            watcher: None,
+            stats_wanted: None,
+            dirty: None,
+            endpoints_loaded: false,
+            connection_gen: 0,
             last_refresh: None,
             generation: 0,
             pending: 0,
@@ -346,7 +401,10 @@ impl Default for DockerState {
 impl DockerState {
     /// Whether background work is in flight.
     pub fn busy(&self) -> bool {
-        self.pending > 0 || self.logs.iter().any(|l| l.running)
+        self.pending > 0
+            || self.logs.iter().any(|l| l.running)
+            || self.dirty.is_some()
+            || self.stats_wanted.is_some_and(|t| Instant::now() < t)
     }
 
     /// The `docker` program, resolved on `PATH` and the usual tool directories.
@@ -373,6 +431,31 @@ impl DockerState {
             .clone()
             .or_else(|| self.contexts.iter().find(|c| c.current).map(|c| c.name.clone()))
             .unwrap_or_else(|| "Docker".into())
+    }
+
+    /// The API client of the selected connection; `None` = use the `docker` program. A
+    /// specific `docker` program (tests with a fake CLI) keeps the CLI unless a socket is set.
+    pub fn client(&mut self) -> Option<Client> {
+        if self.api == api::ApiMode::Auto && self.program != "docker" {
+            return None;
+        }
+        if !self.endpoints_loaded {
+            self.endpoints = api::discover(&self.api);
+            self.endpoints_loaded = true;
+        }
+        api::client_for(&self.api, &self.endpoints, self.connection.as_deref())
+    }
+
+    /// The selected engine's product ("OrbStack", "CodeCraft Engine", …) when known.
+    pub fn product(&self) -> Option<&str> {
+        let name = self.connection.as_deref();
+        codecraft_containers::endpoint::select(&self.endpoints, name).map(|e| e.product.as_str())
+    }
+
+    fn stop_watcher(&mut self) {
+        if let Some((c, _)) = self.watcher.take() {
+            c.close();
+        }
     }
 
     pub fn log(&self, id: u64) -> Option<&LogView> {
@@ -408,7 +491,14 @@ pub fn resolve_program(program: &str) -> PathBuf {
     if p.components().count() > 1 {
         return p;
     }
-    codecraft_lsp::which(program).unwrap_or(p)
+    codecraft_lsp::which(program)
+        .or_else(|| {
+            // The CodeCraft engine ships its own `docker` CLI (no OrbStack or Docker Desktop needed).
+            let home = std::env::var_os("HOME")?;
+            let bundled = PathBuf::from(home).join(".codecraft/engine/bin").join(program);
+            bundled.is_file().then_some(bundled)
+        })
+        .unwrap_or(p)
 }
 
 // ---------------------------------------------------------------- parsing
@@ -620,6 +710,15 @@ fn read_capped(r: Option<impl Read>) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+/// Read a pipe to the end (capped) on a thread; the text arrives on the channel.
+fn reader<R: Read + Send + 'static>(r: Option<R>) -> Receiver<String> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(read_capped(r));
+    });
+    rx
+}
+
 /// Run `program args…` with stdin closed and wait (at most `timeout`) for its output. Called on
 /// worker threads only.
 pub(crate) fn run_cli(program: &Path, args: &[String], timeout: Duration) -> Result<CliOutput, String> {
@@ -630,10 +729,10 @@ pub(crate) fn run_cli(program: &Path, args: &[String], timeout: Duration) -> Res
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
-    let out = child.stdout.take();
-    let err = child.stderr.take();
-    let out = std::thread::spawn(move || read_capped(out));
-    let err = std::thread::spawn(move || read_capped(err));
+    // Readers report through channels: a process that leaves a child holding its output open
+    // (or one that inherited the pipe from a concurrent spawn) must not hang the call.
+    let out = reader(child.stdout.take());
+    let err = reader(child.stderr.take());
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -652,8 +751,8 @@ pub(crate) fn run_cli(program: &Path, args: &[String], timeout: Duration) -> Res
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
+    let stdout = out.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
+    let stderr = err.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
     match status {
         Some(st) => Ok(CliOutput { ok: st.success(), stdout, stderr }),
         None => Err(format!("{} timed out after {} s", program.display(), timeout.as_secs())),
@@ -686,6 +785,12 @@ fn load_snapshot(program: &Path, base: &[String]) -> Result<Snapshot, String> {
 pub fn load_contexts(s: &mut Session) {
     let program = s.docker.program_path();
     s.docker.contexts_loaded = true;
+    s.docker.endpoints_loaded = false;
+    if s.docker.client().is_some() && !program.is_file() {
+        // No CLI: the connections are the engines found on this machine.
+        s.docker.contexts = api::contexts_from(&s.docker.endpoints);
+        return;
+    }
     s.docker.spawn(move || {
         let r = run_cli(&program, &strings(&["context", "ls", "--format", "{{json .}}"]), LIST_TIMEOUT)
             .and_then(CliOutput::into_result)
@@ -701,6 +806,14 @@ pub fn refresh(s: &mut Session) {
     d.loading = true;
     d.last_refresh = Some(Instant::now());
     let (program, base, generation) = (d.program_path(), d.base_args(), d.generation);
+    if let Some(client) = d.client() {
+        if d.engine.is_none() {
+            let (c, connection) = (client.clone(), d.connection_gen);
+            d.spawn(move || Msg::Info { connection, result: c.info().map_err(|e| e.to_string()) });
+        }
+        d.spawn(move || Msg::Snapshot { generation, result: api::load_snapshot(&client) });
+        return;
+    }
     d.spawn(move || Msg::Snapshot { generation, result: load_snapshot(&program, &base) });
 }
 
@@ -710,10 +823,61 @@ pub fn auto_refresh(s: &mut Session) {
     if !s.docker.contexts_loaded {
         load_contexts(s);
     }
-    let due = s.docker.last_refresh.is_none_or(|t| t.elapsed() >= REFRESH_EVERY);
+    let client = s.docker.client();
+    if let Some(c) = &client
+        && s.docker.watcher.is_none()
+    {
+        let (tx, rx) = crossbeam_channel::bounded(256);
+        match api::watch_events(c, tx) {
+            Ok(closer) => s.docker.watcher = Some((closer, rx)),
+            Err(e) => log::debug!("docker events: {e}"),
+        }
+    }
+    let every = if s.docker.watcher.is_some() { REFRESH_WITH_EVENTS } else { REFRESH_EVERY };
+    let settled = s.docker.dirty.is_some_and(|t| t.elapsed() >= EVENT_SETTLE);
+    let due = settled || s.docker.last_refresh.is_none_or(|t| t.elapsed() >= every);
     if due && !s.docker.loading {
+        s.docker.dirty = None;
         refresh(s);
     }
+    if let Some(c) = client {
+        sample_stats(s, c);
+    }
+}
+
+/// Keep sampling stats for the next 30 s even when the Docker section is hidden (`docker.stats`).
+pub fn want_stats(s: &mut Session) {
+    s.docker.stats_wanted = Some(Instant::now() + std::time::Duration::from_secs(30));
+    if let Some(c) = s.docker.client() {
+        sample_stats(s, c);
+    }
+}
+
+/// Called from [`pump`]: keep sampling while an agent asked for stats recently.
+fn pump_stats(s: &mut Session) {
+    if s.docker.stats_wanted.is_some_and(|t| Instant::now() < t)
+        && let Some(c) = s.docker.client()
+    {
+        sample_stats(s, c);
+    }
+}
+
+/// Sample the running containers' CPU and memory every [`STATS_EVERY`] (one worker at a time).
+fn sample_stats(s: &mut Session, client: Client) {
+    let d = &mut s.docker;
+    if d.stats_pending || d.last_stats.is_some_and(|t| t.elapsed() < STATS_EVERY) {
+        return;
+    }
+    let ids: Vec<String> = d.data.containers.iter().filter(|c| c.is_running()).map(|c| c.id.clone()).collect();
+    d.last_stats = Some(Instant::now());
+    if ids.is_empty() {
+        d.stats.clear();
+        d.samples.clear();
+        return;
+    }
+    d.stats_pending = true;
+    let connection = d.connection_gen;
+    d.spawn(move || Msg::Stats { connection, samples: api::sample_all(&client, &ids) });
 }
 
 /// Select a connection (`None` = the CLI's current context) and reload.
@@ -723,6 +887,12 @@ pub fn select_connection(s: &mut Session, name: Option<String>) {
         s.docker.data = Snapshot::default();
         s.docker.loaded = false;
         s.docker.error = None;
+        s.docker.engine = None;
+        s.docker.connection_gen = s.docker.connection_gen.wrapping_add(1);
+        s.docker.stats_pending = false;
+        s.docker.stats.clear();
+        s.docker.samples.clear();
+        s.docker.stop_watcher();
     }
     refresh(s);
 }
@@ -733,12 +903,15 @@ pub fn run_op(s: &mut Session, label: impl Into<String>, args: Vec<String>, refr
     let label = label.into();
     let timeout = if args.first().is_some_and(|a| a == "pull") { PULL_TIMEOUT } else { OP_TIMEOUT };
     let d = &mut s.docker;
+    let client = d.client();
     let (program, mut full) = (d.program_path(), d.base_args());
-    full.extend(args);
+    full.extend(args.iter().cloned());
     d.operations.push(label.clone());
     s.status = format!("{label}…");
     d.spawn(move || {
-        let result = run_cli(&program, &full, timeout).and_then(CliOutput::into_result);
+        let over_api = client.as_ref().and_then(|c| api::op(c, &args));
+        let result =
+            over_api.unwrap_or_else(|| run_cli(&program, &full, timeout).and_then(CliOutput::into_result));
         Msg::Op { label, result, refresh }
     });
 }
@@ -752,9 +925,14 @@ pub fn inspect(s: &mut Session, kind: &str, id: &str) {
         _ => strings(&["inspect", id]),
     };
     let d = &mut s.docker;
+    let title = format!("Inspect {id}");
+    if let Some(client) = d.client() {
+        let (kind, id) = (kind.to_string(), id.to_string());
+        d.spawn(move || Msg::Inspect { title, result: api::inspect(&client, &kind, &id) });
+        return;
+    }
     let (program, mut full) = (d.program_path(), d.base_args());
     full.extend(args);
-    let title = format!("Inspect {id}");
     d.spawn(move || {
         let result = run_cli(&program, &full, LIST_TIMEOUT).and_then(CliOutput::into_result).map(|t| pretty_json(&t));
         Msg::Inspect { title, result }
@@ -764,6 +942,10 @@ pub fn inspect(s: &mut Session, kind: &str, id: &str) {
 /// List the Dev Containers (containers labelled `devcontainer.local_folder`) in the background.
 pub fn load_dev_containers(s: &mut Session) {
     let d = &mut s.docker;
+    if let Some(client) = d.client() {
+        d.spawn(move || Msg::DevContainers(api::dev_containers(&client)));
+        return;
+    }
     let (program, base) = (d.program_path(), d.base_args());
     d.spawn(move || {
         let args =
@@ -791,11 +973,19 @@ pub fn open_logs(s: &mut Session, container: &str, tail: usize) -> Result<u64, S
             None => return Err(format!("too many log views (at most {MAX_LOG_VIEWS})")),
         }
     }
-    let mut args = s.docker.base_args();
-    args.extend(strings(&["logs", "-f", "--tail", &tail.to_string(), container]));
-    let cwd = s.project_root().filter(|p| p.is_dir()).unwrap_or_else(std::env::temp_dir);
-    let (handle, events) =
-        codecraft_cargo::spawn_process(&s.docker.program_path(), &args, &cwd, &[], false).map_err(|e| e.to_string())?;
+    let (handle, closer, events) = if let Some(client) = s.docker.client() {
+        // Opening the stream is quick (the engine answers at once); reading happens on a thread.
+        let stream = client.logs(container, tail, true).map_err(|e| e.to_string())?;
+        let (tx, rx) = unbounded();
+        (None, Some(api::follow_logs(stream, tx)), rx)
+    } else {
+        let mut args = s.docker.base_args();
+        args.extend(strings(&["logs", "-f", "--tail", &tail.to_string(), container]));
+        let cwd = s.project_root().filter(|p| p.is_dir()).unwrap_or_else(std::env::temp_dir);
+        let (handle, events) = codecraft_cargo::spawn_process(&s.docker.program_path(), &args, &cwd, &[], false)
+            .map_err(|e| e.to_string())?;
+        (Some(handle), None, events)
+    };
     let id = s.docker.next_log;
     s.docker.next_log += 1;
     let title = s.docker.data.container(container).map(|c| c.name.clone()).unwrap_or_else(|| container.to_string());
@@ -805,7 +995,8 @@ pub fn open_logs(s: &mut Session, container: &str, tail: usize) -> Result<u64, S
         title,
         lines: VecDeque::new(),
         running: true,
-        handle: Some(handle),
+        handle,
+        closer,
         events: Some(events),
     });
     s.docker.active_log = Some(id);
@@ -850,6 +1041,7 @@ pub(crate) fn shutdown(s: &mut Session) {
     for l in &mut s.docker.logs {
         l.stop();
     }
+    s.docker.stop_watcher();
 }
 
 // ---------------------------------------------------------------- pump
@@ -863,7 +1055,29 @@ pub(crate) fn pump(s: &mut Session) -> bool {
         handle(s, m);
     }
     changed |= pump_logs(&mut s.docker);
+    changed |= pump_events(&mut s.docker);
+    pump_stats(s);
     changed
+}
+
+/// Note engine events (the lists reload once they settle); a dead watcher is restarted later.
+fn pump_events(d: &mut DockerState) -> bool {
+    let Some((_, rx)) = &d.watcher else { return false };
+    let mut got = false;
+    loop {
+        match rx.try_recv() {
+            Ok(()) => got = true,
+            Err(crossbeam_channel::TryRecvError::Empty) => break,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                d.watcher = None;
+                break;
+            }
+        }
+    }
+    if got && d.dirty.is_none() {
+        d.dirty = Some(Instant::now());
+    }
+    got
 }
 
 fn handle(s: &mut Session, m: Msg) {
@@ -903,6 +1117,21 @@ fn handle(s: &mut Session, m: Msg) {
             }
             if then_refresh {
                 refresh(s);
+            }
+        }
+        Msg::Info { connection, result } => {
+            if connection == s.docker.connection_gen {
+                match result {
+                    Ok(info) => s.docker.engine = Some(info),
+                    Err(e) => log::debug!("docker info: {e}"),
+                }
+            }
+        }
+        Msg::Stats { connection, samples } => {
+            let d = &mut s.docker;
+            if connection == d.connection_gen {
+                d.stats_pending = false;
+                api::update_stats(&mut d.samples, &mut d.stats, samples);
             }
         }
         Msg::Inspect { title, result } => match result {
@@ -1029,6 +1258,18 @@ not json
         assert_eq!(parse_containers("{\"ID\":7,\"Names\":null}")[0].id, "7");
         assert_eq!(pretty_json("[1]"), "[\n  1\n]");
         assert_eq!(pretty_json("nope"), "nope");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_whose_child_keeps_the_output_open_does_not_hang() {
+        let start = Instant::now();
+        // Short: the background `sleep` may also hold pipes of other tests' processes.
+        let args = vec!["-c".to_string(), "echo done; sleep 8 &".to_string()];
+        let out = run_cli(Path::new("/bin/sh"), &args, Duration::from_secs(60)).unwrap();
+        assert!(out.ok);
+        // The output grace is 2 s; waiting for the background `sleep` would take 8.
+        assert!(start.elapsed() < Duration::from_secs(7), "returned after {:?}", start.elapsed());
     }
 
     #[test]

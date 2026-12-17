@@ -388,6 +388,8 @@ const READ_COMMANDS: &[&str] = &[
     "debug.agentSummary",
     "debug.variablesOf",
     "debug.sessions",
+    "docker.engines",
+    "docker.stats",
     "files.read",
     "inspections.results",
     "lsp.query",

@@ -200,6 +200,7 @@ pub use codecraft_mcp as mcp;
 pub use codecraft_syntax as syntax;
 pub use codecraft_term as term;
 pub use codecraft_web as webpage;
+pub use codecraft_containers as containers;
 pub use codecraft_text as text;
 pub use codecraft_vcs as vcs_git;
 pub use codecraft_workspace as workspace;
@@ -637,6 +638,7 @@ impl Session {
         // Nor the user's Docker (QA M15: a UI test showing Services › Docker would have listed the
         // real daemon's containers); tests that want Docker point `docker.program` at a fake.
         self.docker.program = dir.join("docker-isolated").display().to_string();
+        self.docker.api = docker::api::ApiMode::Off;
         self.docker.devcontainer_program = dir.join("devcontainer-isolated").display().to_string();
         self.docker.config_dir = Some(dir.join("docker"));
         // Font scans look only in `dir/fonts`, never at the user's fonts.

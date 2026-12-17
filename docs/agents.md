@@ -489,6 +489,13 @@ debugpy`); CodeCraft never installs anything on a target. Remote interpreters:
 python}`, `python.remoteInterpreters {target?}` (results), `…use {config, python, target?}` (the
 interpreter a configuration uses there).
 
+### Containers and sandboxes
+
+The Docker panel's data come from the engine's socket when the connection is local
+(`docker.engines` lists the engines found: `DOCKER_HOST`, Docker contexts, OrbStack, Docker
+Desktop, Colima, Podman, the CodeCraft engine). `docker.stats` gives live CPU and memory of
+running containers (the first call starts sampling every 2 s for 30 s; CPU needs two samples).
+
 ### Databases
 
 **`db_sources`** — `{}` → `[{ "id": "ds-1", "name": "Shop", "kind": "sqlite", "readOnly": false, "confirmWrites": false, "status": "connected", "schemas": [{ "name": "main", "tables": ["items"] }] }]`.

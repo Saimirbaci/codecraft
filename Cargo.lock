@@ -872,6 +872,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "codecraft-containers"
+version = "0.5.18"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "codecraft-dap"
 version = "0.5.18"
 dependencies = [
@@ -914,6 +924,7 @@ dependencies = [
  "base64 0.22.1",
  "codecraft-agent",
  "codecraft-cargo",
+ "codecraft-containers",
  "codecraft-dap",
  "codecraft-db",
  "codecraft-fs",

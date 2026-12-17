@@ -1,0 +1,18 @@
+[package]
+name = "codecraft-containers"
+description = "CodeCraft containers: a Docker Engine API client over the engine's socket (OrbStack, Docker Desktop, Colima, Podman, the CodeCraft engine), endpoint discovery and stats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
