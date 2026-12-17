@@ -1,0 +1,179 @@
+//! The guest agent's only `unsafe` code: Linux syscalls std does not wrap (vsock sockets,
+//! `SO_ORIGINAL_DST`, pseudo-terminals, signals, `SO_LINGER`).
+//!
+//! vsock connections are returned as `UnixStream`: std's `UnixStream` only uses generic socket
+//! syscalls (`read`, `write`, `shutdown`, `dup`) on its fd, which behave the same for `AF_VSOCK`.
+#![allow(unsafe_code)]
+
+use std::io;
+use std::mem;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+
+/// The host's vsock CID.
+pub const VMADDR_CID_HOST: u32 = 2;
+const VMADDR_CID_ANY: u32 = u32::MAX;
+const SO_ORIGINAL_DST: libc::c_int = 80;
+
+fn cvt(rc: libc::c_int) -> io::Result<libc::c_int> {
+    if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc) }
+}
+
+fn vsock_addr(cid: u32, port: u32) -> libc::sockaddr_vm {
+    // SAFETY: sockaddr_vm is plain old data; all-zero is a valid value.
+    let mut addr: libc::sockaddr_vm = unsafe { mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_cid = cid;
+    addr.svm_port = port;
+    addr
+}
+
+fn vsock_socket() -> io::Result<OwnedFd> {
+    // SAFETY: socket() has no memory preconditions.
+    let fd = cvt(unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) })?;
+    // SAFETY: `fd` is a fresh descriptor we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Listens on vsock `port` for connections from the host.
+pub fn vsock_listen(port: u32) -> io::Result<OwnedFd> {
+    let fd = vsock_socket()?;
+    let addr = vsock_addr(VMADDR_CID_ANY, port);
+    // SAFETY: `addr` is a valid sockaddr_vm and the length matches it.
+    cvt(unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    })?;
+    // SAFETY: plain fd and backlog.
+    cvt(unsafe { libc::listen(fd.as_raw_fd(), 128) })?;
+    Ok(fd)
+}
+
+/// Accepts one connection on a [`vsock_listen`] socket.
+pub fn vsock_accept(listener: &OwnedFd) -> io::Result<UnixStream> {
+    loop {
+        // SAFETY: NULL address pointers are allowed by accept4.
+        let rc = unsafe {
+            libc::accept4(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC)
+        };
+        match cvt(rc) {
+            // SAFETY: `fd` is a fresh descriptor we own.
+            Ok(fd) => return Ok(UnixStream::from(unsafe { OwnedFd::from_raw_fd(fd) })),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Connects to the host's vsock `port`.
+pub fn vsock_connect_host(port: u32) -> io::Result<UnixStream> {
+    let fd = vsock_socket()?;
+    let addr = vsock_addr(VMADDR_CID_HOST, port);
+    loop {
+        // SAFETY: `addr` is a valid sockaddr_vm and the length matches it.
+        let rc = unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                (&raw const addr).cast::<libc::sockaddr>(),
+                mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+            )
+        };
+        match cvt(rc) {
+            Ok(_) => return Ok(UnixStream::from(fd)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The destination a connection had before nftables redirected it to us.
+pub fn original_dst(stream: &TcpStream) -> io::Result<SocketAddrV4> {
+    // SAFETY: sockaddr_in is plain old data; all-zero is valid.
+    let mut addr: libc::sockaddr_in = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: `addr`/`len` describe a writable sockaddr_in buffer.
+    cvt(unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_IP, SO_ORIGINAL_DST, (&raw mut addr).cast(), &mut len)
+    })?;
+    let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+    Ok(SocketAddrV4::new(ip, u16::from_be(addr.sin_port)))
+}
+
+/// Makes `close()` send a RST, so a refused upstream looks refused to the client.
+pub fn set_linger_zero(stream: &TcpStream) {
+    let l = libc::linger { l_onoff: 1, l_linger: 0 };
+    // SAFETY: `l` is a valid linger struct of the given size.
+    let _ = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const l).cast(),
+            mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+}
+
+fn winsize(rows: u16, cols: u16) -> libc::winsize {
+    libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 }
+}
+
+/// Opens a pseudo-terminal pair `(master, slave)` of the given size.
+pub fn openpty(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut master: RawFd = -1;
+    let mut slave: RawFd = -1;
+    let ws = winsize(rows, cols);
+    // SAFETY: out-pointers are valid; NULL name/termios are allowed.
+    cvt(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws) })?;
+    // SAFETY: openpty returned two fresh descriptors we now own.
+    let pair = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    for fd in [&pair.0, &pair.1] {
+        // SAFETY: plain fcntl on an fd we own.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    Ok(pair)
+}
+
+/// Resizes a terminal.
+pub fn set_winsize(fd: &OwnedFd, rows: u16, cols: u16) {
+    let ws = winsize(rows, cols);
+    // SAFETY: TIOCSWINSZ reads a winsize struct.
+    let _ = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+}
+
+/// Makes the calling process a session leader with stdin as its controlling terminal. Only
+/// async-signal-safe calls: meant for `CommandExt::pre_exec`.
+pub fn become_session_leader_with_ctty() -> io::Result<()> {
+    // SAFETY: setsid and ioctl are async-signal-safe and have no memory preconditions.
+    unsafe {
+        cvt(libc::setsid())?;
+        cvt(libc::ioctl(0, libc::TIOCSCTTY, 0))?;
+    }
+    Ok(())
+}
+
+/// Runs `f` between fork and exec of `cmd`.
+pub fn set_pre_exec(cmd: &mut std::process::Command, f: fn() -> io::Result<()>) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `f` only makes async-signal-safe calls (see become_session_leader_with_ctty).
+    unsafe {
+        cmd.pre_exec(f);
+    }
+}
+
+/// Sends `signal` to `pid`.
+pub fn kill(pid: u32, signal: libc::c_int) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: kill has no memory preconditions.
+    cvt(unsafe { libc::kill(pid, signal) }).map(drop)
+}
+
+/// Flushes filesystem buffers.
+pub fn sync() {
+    // SAFETY: sync has no preconditions.
+    unsafe { libc::sync() };
+}

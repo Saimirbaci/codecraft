@@ -1,0 +1,22 @@
+[package]
+name = "codecraft-engined"
+description = "The CodeCraft container engine daemon: owns the Docker API socket, runs the VM on demand, forwards ports, provides guest egress and DNS, stops the VM when idle."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "codecraft-engined"
+path = "src/main.rs"
+
+[dependencies]
+codecraft-engine-proto.workspace = true
+codecraft-vmm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+sha2 = "0.10"
+
+[lints]
+workspace = true

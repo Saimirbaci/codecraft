@@ -1,0 +1,19 @@
+[package]
+name = "ccengine"
+description = "CLI of the CodeCraft container engine: start/stop/status, logs, shell into the VM, docker CLI install, docker context."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ccengine"
+path = "src/main.rs"
+
+[dependencies]
+codecraft-engine-proto.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[lints]
+workspace = true

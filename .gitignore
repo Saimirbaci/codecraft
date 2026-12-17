@@ -6,3 +6,4 @@
 /log/
 /.claude/worktrees/
 /dist
+/vm/target

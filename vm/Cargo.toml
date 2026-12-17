@@ -1,0 +1,39 @@
+# CodeCraft container engine: its own cargo workspace, separate from the IDE workspace,
+# because the hypervisor FFI and the guest agent need `unsafe` (the IDE forbids it).
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/vmm", "crates/guest", "crates/daemon", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+libloading = "0.8"
+codecraft-engine-proto = { path = "crates/proto" }
+codecraft-vmm = { path = "crates/vmm" }
+
+[workspace.lints.rust]
+# Only the FFI modules (vmm::ffi, guest::sys) may use unsafe; each opts in with
+# #[allow(unsafe_code)] and SAFETY comments.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

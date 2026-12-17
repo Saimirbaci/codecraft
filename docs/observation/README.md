@@ -9,6 +9,7 @@ follow `docs/clean-room.md`: visible UI and bundle metadata only.
 | `rustrover-2026.1-menus.txt` | The same as an indented outline | `menus_outline.py <dump>` |
 | `rustrover-2026.1-rea-inventory.md` | REA 6.4.0 execution-free artifact inventory and Apple application projection: formats, sizes, native helpers | `rea inspect-artifact`, `rea project-apple-application-graph` |
 | `rustrover-2026.1-bundled-plugins.txt` | Names of the plugin directories in the app bundle | `ls RustRover.app/Contents/plugins` |
+| `orbstack-2.1.1-features.md` | OrbStack's CLI surface, settings and bundle layout, for the container engine (`vm/`) | `orbctl --help`, `orbctl config show`, `Info.plist`, `ls` of the bundle, `docker info` |
 
 ## Bundle facts
 
