@@ -65,9 +65,10 @@ pub(crate) const EXTRA: &[(&str, &str)] = &[
 pub(crate) fn visible(item: &CatalogItem) -> bool {
     // CLion's Valgrind import is implemented (track CL) although the observed install lists it
     // as a third-party plugin item. File › Remote Development… is implemented (M11 track S, M17)
-    // although the observed install lists it as a plugin item.
+    // although the observed install lists it as a plugin item. Check for Updates… is Code Craft's
+    // own GitHub release check.
     !matches!(item.scope, Scope::Out | Scope::Os)
-        || matches!(item.id, "run.importValgrindXmlResults" | "file.remoteDevelopment")
+        || matches!(item.id, "run.importValgrindXmlResults" | "file.remoteDevelopment" | "app.checkForUpdates")
 }
 
 fn children<'a>(path: &'a [&'a str]) -> impl Iterator<Item = &'static CatalogItem> + 'a {

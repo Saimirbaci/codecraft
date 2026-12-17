@@ -124,6 +124,17 @@ fn a_newer_signed_release_is_staged_and_offered_for_restart() {
 }
 
 #[test]
+fn the_app_menu_item_checks_for_updates() {
+    let mut f = fixture();
+    publish(&f, "0.99.0", &f.secret.clone());
+    assert_eq!(codecraft_engine::registry().menu_path("app.checkForUpdates").map(|p| p.len()), Some(1));
+    f.session.execute("app.checkForUpdates", &serde_json::Value::Null).unwrap();
+    settle(&mut f.session);
+    assert_eq!(f.session.app_update.available.as_ref().map(|m| m.version.as_str()), Some("0.99.0"));
+    assert!(last_notification(&f.session).contains("Update available"), "{}", last_notification(&f.session));
+}
+
+#[test]
 fn the_current_version_is_up_to_date_and_stages_nothing() {
     let mut f = fixture();
     publish(&f, env!("CARGO_PKG_VERSION"), &f.secret.clone());
