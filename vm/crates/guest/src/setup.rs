@@ -112,6 +112,17 @@ fn mounted(path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The source (device or virtio-fs tag) of the topmost mount at `path`, from
+/// `/proc/self/mountinfo` text: `id parent maj:min root mountpoint opts [optional…] - fstype
+/// source superopts`.
+pub fn mount_source<'a>(mountinfo: &'a str, path: &str) -> Option<&'a str> {
+    mountinfo
+        .lines()
+        .filter(|l| l.split_whitespace().nth(4) == Some(path))
+        .filter_map(|l| l.split_once(" - ").and_then(|(_, rest)| rest.split_whitespace().nth(1)))
+        .next_back()
+}
+
 /// Formats (first boot) and mounts the data disk, and points dockerd/containerd state at it.
 pub fn data_disk() -> Result<(), String> {
     let mut head = vec![0u8; 2048];
@@ -157,7 +168,11 @@ pub fn shares(boot: &BootConfig) {
         }
         for alias in &m.aliases {
             let _ = fs::create_dir_all(alias);
-            if !mounted(alias) {
+            // An alias may already carry another mount (the guest's own tmpfs on /tmp, mounted
+            // at boot before the shares): the share goes on top, or `-v /tmp/x:/x` would bind
+            // a guest-only directory instead of the host's.
+            let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            if mount_source(&info, alias) != Some(m.tag.as_str()) {
                 run_args(&["mount", "--bind", &m.path, alias]);
             }
         }
@@ -297,6 +312,20 @@ mod tests {
         let cmds = network_commands();
         assert!(cmds.iter().any(|c| c.join(" ") == "ip route replace default via 10.200.0.1 dev cc0"));
         assert!(cmds.iter().any(|c| c.join(" ") == "ip addr add 10.200.0.2/24 dev cc0"));
+    }
+
+    #[test]
+    fn mount_source_reads_the_topmost_mount() {
+        let info = "22 1 0:20 / /tmp rw,nosuid - tmpfs tmpfs rw\n\
+            30 22 0:31 / /tmp rw shared:5 - virtiofs share1 rw\n\
+            31 1 0:31 / /private/tmp rw - virtiofs share1 rw\n\
+            32 1 0:21 / /run rw - tmpfs tmpfs rw\n";
+        assert_eq!(mount_source(info, "/tmp"), Some("share1"));
+        assert_eq!(mount_source(info, "/run"), Some("tmpfs"));
+        assert_eq!(mount_source(info, "/var/folders"), None);
+        let only_tmpfs = "22 1 0:20 / /tmp rw,nosuid - tmpfs tmpfs rw\n";
+        assert_eq!(mount_source(only_tmpfs, "/tmp"), Some("tmpfs"));
+        assert_eq!(mount_source("garbage\n1 2 3 4 /tmp no-separator\n", "/tmp"), None);
     }
 
     #[test]
