@@ -26,8 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use codecraft_cargo::{RunEvent, RunHandle};
+use codecraft_containers::engine::{Home as EngineHome, Status as EngineStatus};
 use codecraft_containers::http::Closer;
-use codecraft_containers::{Client, EngineInfo, Endpoint, Sample, Stats};
+use codecraft_containers::{Client, Endpoint, EngineInfo, Sample, Stats};
 use codecraft_workspace::NotificationLevel;
 
 use crate::Session;
@@ -59,6 +60,8 @@ const OP_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 /// Timeout of `docker pull`.
 const PULL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// How often the CodeCraft engine's status is read while the Docker section is visible.
+pub const ENGINE_STATUS_EVERY: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------- model
 
@@ -289,13 +292,79 @@ pub struct RegistryStatus {
 
 enum Msg {
     Contexts(Result<Vec<DockerContext>, String>),
-    Snapshot { generation: u64, result: Result<Snapshot, String> },
+    Snapshot {
+        generation: u64,
+        result: Result<Snapshot, String>,
+    },
     DevContainers(Result<Vec<Container>, String>),
-    Op { label: String, result: Result<String, String>, refresh: bool },
-    Inspect { title: String, result: Result<String, String> },
+    Op {
+        label: String,
+        result: Result<String, String>,
+        refresh: bool,
+    },
+    Inspect {
+        title: String,
+        result: Result<String, String>,
+    },
     /// `connection`: [`DockerState::connection_gen`] when the work started.
-    Info { connection: u64, result: Result<EngineInfo, String> },
-    Stats { connection: u64, samples: Vec<(String, Sample)> },
+    Info {
+        connection: u64,
+        result: Result<EngineInfo, String>,
+    },
+    Stats {
+        connection: u64,
+        samples: Vec<(String, Sample)>,
+    },
+    /// The CodeCraft engine's status after `action` (`None` = a status poll).
+    Local {
+        action: Option<LocalAction>,
+        result: Result<EngineStatus, String>,
+    },
+}
+
+/// What was asked of the CodeCraft engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalAction {
+    Start,
+    Stop,
+}
+
+impl LocalAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Starting the CodeCraft engine",
+            Self::Stop => "Stopping the CodeCraft engine",
+        }
+    }
+}
+
+/// The CodeCraft container engine on this machine (`vm/`; `docs/engine-design.md` §5).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LocalEngine {
+    /// Its home (`~/.codecraft/engine`, or `$CODECRAFT_ENGINE_HOME`); `None` without a home dir.
+    #[serde(skip)]
+    pub home: Option<EngineHome>,
+    /// The last status read (`None` until read).
+    pub status: Option<EngineStatus>,
+    /// A start or stop in flight.
+    pub action: Option<LocalAction>,
+    /// Why the last start or stop failed.
+    pub error: Option<String>,
+    #[serde(skip)]
+    polling: bool,
+    #[serde(skip)]
+    last_poll: Option<Instant>,
+}
+
+impl LocalEngine {
+    pub fn installed(&self) -> bool {
+        self.home.as_ref().is_some_and(EngineHome::installed)
+    }
+
+    pub fn running(&self) -> bool {
+        self.status.as_ref().is_some_and(EngineStatus::running)
+    }
 }
 
 #[derive(Debug)]
@@ -349,6 +418,11 @@ pub struct DockerState {
     endpoints_loaded: bool,
     /// Bumped when the connection changes (drops answers about the previous engine).
     connection_gen: u64,
+    /// The CodeCraft engine: start, stop, status.
+    pub local: LocalEngine,
+    /// Connections added from discovered sockets that have no Docker context (the CodeCraft
+    /// engine); reached with `docker --host`.
+    added_contexts: Vec<String>,
     last_refresh: Option<Instant>,
     generation: u64,
     pending: usize,
@@ -389,6 +463,8 @@ impl Default for DockerState {
             dirty: None,
             endpoints_loaded: false,
             connection_gen: 0,
+            local: LocalEngine { home: EngineHome::current(), ..LocalEngine::default() },
+            added_contexts: Vec::new(),
             last_refresh: None,
             generation: 0,
             pending: 0,
@@ -405,6 +481,7 @@ impl DockerState {
             || self.logs.iter().any(|l| l.running)
             || self.dirty.is_some()
             || self.stats_wanted.is_some_and(|t| Instant::now() < t)
+            || self.local.action.is_some()
     }
 
     /// The `docker` program, resolved on `PATH` and the usual tool directories.
@@ -417,12 +494,51 @@ impl DockerState {
         Some(resolve_program(&self.devcontainer_program)).filter(|p| p.is_file())
     }
 
-    /// `--context <name>` for the selected connection.
+    /// `--context <name>` for the selected connection (`--host unix://…` for an engine found
+    /// by its socket only, such as the CodeCraft engine).
     pub fn base_args(&self) -> Vec<String> {
         match &self.connection {
-            Some(c) => vec!["--context".into(), c.clone()],
+            Some(c) => match self.endpoints.iter().find(|e| e.name == *c && !e.context) {
+                Some(e) => vec!["--host".into(), format!("unix://{}", e.socket.display())],
+                None => vec!["--context".into(), c.clone()],
+            },
             None => Vec::new(),
         }
+    }
+
+    /// Whether the panel may use engine sockets (not with a fake `docker` program in tests).
+    fn api_enabled(&self) -> bool {
+        match self.api {
+            api::ApiMode::Off => false,
+            api::ApiMode::Auto => self.program == "docker",
+            api::ApiMode::Socket(_) => true,
+        }
+    }
+
+    /// The CodeCraft engine's Docker socket (as it reported it, else the default path).
+    fn engine_socket(&self) -> Option<PathBuf> {
+        self.local
+            .status
+            .as_ref()
+            .and_then(EngineStatus::socket)
+            .or_else(|| self.local.home.as_ref().map(EngineHome::docker_sock))
+    }
+
+    /// List the CodeCraft engine as a connection too when it has no Docker context.
+    fn merge_engine_contexts(&mut self) {
+        let added = std::mem::take(&mut self.added_contexts);
+        self.contexts.retain(|c| !added.contains(&c.name));
+        let ours = self.engine_socket();
+        let extra: Vec<DockerContext> = api::contexts_from(&self.endpoints)
+            .into_iter()
+            .zip(&self.endpoints)
+            .filter(|(c, e)| {
+                !e.context && ours.as_ref() == Some(&e.socket) && !self.contexts.iter().any(|k| k.name == c.name)
+            })
+            .map(|(c, _)| DockerContext { current: false, ..c })
+            .collect();
+        self.added_contexts = extra.iter().map(|c| c.name.clone()).collect();
+        self.contexts.extend(extra);
     }
 
     /// The selected connection's name for display.
@@ -499,6 +615,127 @@ pub fn resolve_program(program: &str) -> PathBuf {
             bundled.is_file().then_some(bundled)
         })
         .unwrap_or(p)
+}
+
+// ---------------------------------------------------------------- the CodeCraft engine
+
+/// Read the CodeCraft engine's status in the background (at most every
+/// [`ENGINE_STATUS_EVERY`]; `force` reads now). Nothing happens when it is not installed.
+pub fn poll_engine_now(s: &mut Session, force: bool) {
+    let l = &s.docker.local;
+    let Some(home) = l.home.clone().filter(EngineHome::installed) else { return };
+    if l.polling || l.action.is_some() || (!force && l.last_poll.is_some_and(|t| t.elapsed() < ENGINE_STATUS_EVERY)) {
+        return;
+    }
+    s.docker.local.polling = true;
+    s.docker.local.last_poll = Some(Instant::now());
+    s.docker.spawn(move || Msg::Local { action: None, result: home.status().map_err(|e| e.to_string()) });
+}
+
+fn poll_engine(s: &mut Session) {
+    poll_engine_now(s, false);
+}
+
+/// Start the CodeCraft engine (`ccengine start`); when it is up the Docker panel switches to it.
+pub fn start_engine(s: &mut Session) -> Result<(), String> {
+    let home = s.docker.local.home.clone().filter(EngineHome::installed).ok_or_else(|| {
+        "The CodeCraft engine is not installed (vm/scripts/install.sh installs it in ~/.codecraft/engine)".to_string()
+    })?;
+    if s.docker.local.action.is_some() {
+        return Ok(());
+    }
+    s.docker.local.action = Some(LocalAction::Start);
+    s.docker.local.error = None;
+    s.status = format!("{}…", LocalAction::Start.label());
+    s.docker.spawn(move || Msg::Local {
+        action: Some(LocalAction::Start),
+        result: home.start().map_err(|e| e.to_string()),
+    });
+    Ok(())
+}
+
+/// Stop the CodeCraft engine's VM and daemon (its containers stop). When the panel shows it,
+/// it goes back to the CLI's current connection first, so its own watcher does not keep the
+/// engine busy.
+pub fn stop_engine(s: &mut Session) -> Result<(), String> {
+    let home = s.docker.local.home.clone().ok_or_else(|| "no home directory".to_string())?;
+    if s.docker.local.action.is_some() {
+        return Ok(());
+    }
+    if showing_engine(&s.docker) {
+        select_connection(s, None);
+    }
+    s.docker.local.action = Some(LocalAction::Stop);
+    s.docker.local.error = None;
+    s.status = format!("{}…", LocalAction::Stop.label());
+    s.docker.spawn(move || Msg::Local {
+        action: Some(LocalAction::Stop),
+        result: home.shutdown().map_err(|e| e.to_string()),
+    });
+    Ok(())
+}
+
+/// The name of the connection that reaches the CodeCraft engine, when it is known.
+pub fn engine_connection(d: &DockerState) -> Option<String> {
+    let sock = d.engine_socket()?;
+    d.endpoints.iter().find(|e| e.socket == sock).map(|e| e.name.clone())
+}
+
+/// Whether the selected connection is the CodeCraft engine.
+pub fn showing_engine(d: &DockerState) -> bool {
+    d.connection.is_some() && engine_connection(d) == d.connection
+}
+
+fn local_done(s: &mut Session, action: Option<LocalAction>, result: Result<EngineStatus, String>) {
+    let d = &mut s.docker;
+    if action.is_none() {
+        d.local.polling = false;
+    } else {
+        d.local.action = None;
+    }
+    match result {
+        Ok(status) => {
+            let was_running = d.local.running();
+            let socket = status.socket();
+            let running = status.running();
+            d.local.status = Some(status);
+            if running != was_running || action.is_some() {
+                // The engine's socket appeared or went away: find the engines again.
+                d.endpoints = if d.api_enabled() { api::discover(&d.api) } else { Vec::new() };
+                d.endpoints_loaded = true;
+                if running
+                    && let Some(sock) = socket
+                    && !d.endpoints.iter().any(|e| e.socket == sock)
+                {
+                    d.endpoints.push(Endpoint {
+                        name: "codecraft".into(),
+                        product: "CodeCraft Engine".into(),
+                        socket: sock,
+                        context: false,
+                    });
+                }
+                d.merge_engine_contexts();
+            }
+            match action {
+                Some(LocalAction::Start) => {
+                    s.status = "The CodeCraft engine is running".into();
+                    if let Some(name) = engine_connection(&s.docker) {
+                        select_connection(s, Some(name));
+                    }
+                }
+                Some(LocalAction::Stop) => s.status = "The CodeCraft engine stopped".into(),
+                None => {}
+            }
+        }
+        Err(e) => match action {
+            Some(a) => {
+                d.local.error = Some(e.clone());
+                d.push_output(&format!("{}: {e}", a.label()));
+                s.notify(NotificationLevel::Error, a.label(), e);
+            }
+            None => log::debug!("codecraft engine status: {e}"),
+        },
+    }
 }
 
 // ---------------------------------------------------------------- parsing
@@ -823,6 +1060,7 @@ pub fn auto_refresh(s: &mut Session) {
     if !s.docker.contexts_loaded {
         load_contexts(s);
     }
+    poll_engine(s);
     let client = s.docker.client();
     if let Some(c) = &client
         && s.docker.watcher.is_none()
@@ -910,8 +1148,7 @@ pub fn run_op(s: &mut Session, label: impl Into<String>, args: Vec<String>, refr
     s.status = format!("{label}…");
     d.spawn(move || {
         let over_api = client.as_ref().and_then(|c| api::op(c, &args));
-        let result =
-            over_api.unwrap_or_else(|| run_cli(&program, &full, timeout).and_then(CliOutput::into_result));
+        let result = over_api.unwrap_or_else(|| run_cli(&program, &full, timeout).and_then(CliOutput::into_result));
         Msg::Op { label, result, refresh }
     });
 }
@@ -1082,7 +1319,15 @@ fn pump_events(d: &mut DockerState) -> bool {
 
 fn handle(s: &mut Session, m: Msg) {
     match m {
-        Msg::Contexts(Ok(list)) => s.docker.contexts = list,
+        Msg::Contexts(Ok(list)) => {
+            s.docker.contexts = list;
+            s.docker.added_contexts.clear();
+            if !s.docker.endpoints_loaded && s.docker.api_enabled() {
+                s.docker.endpoints = api::discover(&s.docker.api);
+                s.docker.endpoints_loaded = true;
+            }
+            s.docker.merge_engine_contexts();
+        }
         Msg::Contexts(Err(e)) => s.docker.push_output(&format!("docker context ls: {e}")),
         Msg::Snapshot { generation, result } => {
             if generation != s.docker.generation {
@@ -1119,6 +1364,7 @@ fn handle(s: &mut Session, m: Msg) {
                 refresh(s);
             }
         }
+        Msg::Local { action, result } => local_done(s, action, result),
         Msg::Info { connection, result } => {
             if connection == s.docker.connection_gen {
                 match result {

@@ -32,6 +32,11 @@ mounted, no network, 4 GB and 2 CPUs; **Light Terminal** opens your shell under 
 (writes only to the project; SSH keys and cloud credentials unreadable). The agent composer's
 **Sandbox** box (and Settings › Tools) runs agent jobs in that OS sandbox.
 
+The **CodeCraft Engine** line at the top of Services › Docker (shown when the engine is installed
+in `~/.codecraft/engine`) starts CodeCraft's own container engine, a small Linux VM with Docker
+inside, in about a second, and switches the panel to it; **Stop** shuts it down with its
+containers. It runs side by side with OrbStack or Docker Desktop.
+
 ## Language support
 
 rust-analyzer provides completion, navigation, diagnostics and refactorings. Install it with

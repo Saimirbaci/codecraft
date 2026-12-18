@@ -644,6 +644,7 @@ impl Session {
         // real daemon's containers); tests that want Docker point `docker.program` at a fake.
         self.docker.program = dir.join("docker-isolated").display().to_string();
         self.docker.api = docker::api::ApiMode::Off;
+        self.docker.local.home = Some(containers::engine::Home::new(dir.join("engine-isolated")));
         self.docker.devcontainer_program = dir.join("devcontainer-isolated").display().to_string();
         self.docker.config_dir = Some(dir.join("docker"));
         // Font scans look only in `dir/fonts`, never at the user's fonts.

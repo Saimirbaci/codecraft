@@ -9,9 +9,11 @@
 //! - [`http`]: a minimal HTTP/1.1 client over a Unix socket.
 //! - [`api`]: the calls and their data ([`api::Client`]).
 //! - [`stream`]: multiplexed log streams and line splitting.
+//! - [`engine`]: the CodeCraft engine's status, start and stop.
 
 pub mod api;
 pub mod endpoint;
+pub mod engine;
 pub mod http;
 pub mod sandbox;
 pub mod stream;
