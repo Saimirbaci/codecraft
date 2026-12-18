@@ -106,3 +106,27 @@ fn engine_runs_containers_end_to_end() {
     let _ = docker(&env, &["rm", "-f", &name], None);
     assert!(body.is_some(), "published port {port} did not answer");
 }
+
+/// A host port taken by another program makes `docker run -p` fail like Docker ("port is
+/// already allocated") and leaves the container created, not running with its port going to
+/// the other program.
+#[test]
+fn taken_host_port_fails_the_start() {
+    let Some(env) = env() else { return };
+    let out = Command::new(&env.ccengine).args(["start", "--json"]).output().unwrap();
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    for (holder, publish) in [("127.0.0.1", "127.0.0.1:{port}:80"), ("0.0.0.0", "{port}:80")] {
+        let held = TcpListener::bind((holder, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let publish = publish.replace("{port}", &port.to_string());
+        let name = format!("ccengine-e2e-clash-{port}");
+        let (ok, text) = docker(&env, &["run", "-d", "--name", &name, "-p", &publish, "alpine", "sleep", "60"], None);
+        let (_, state) = docker(&env, &["inspect", "-f", "{{.State.Status}}", &name], None);
+        let _ = docker(&env, &["rm", "-f", &name], None);
+        assert!(!ok, "run with a taken port {publish} succeeded: {text}");
+        assert!(text.contains("port is already allocated"), "{text}");
+        assert_eq!(state.trim(), "created", "{name}");
+        drop(held);
+    }
+}

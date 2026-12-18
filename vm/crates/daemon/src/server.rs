@@ -1,7 +1,8 @@
 //! The daemon's two client sockets:
 //! - `docker.sock`: Docker Engine API. The first connection starts the VM; each connection is
 //!   spliced to dockerd's socket in the guest (HTTP, streaming, hijacked attach/exec all pass
-//!   through untouched, half-close included).
+//!   through untouched, half-close included), with container starts checked for taken host
+//!   ports first (`api`).
 //! - `engine.sock`: the control protocol (`codecraft_engine_proto::control`).
 
 use std::io::Write;
@@ -13,7 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use codecraft_engine_proto::control::ControlRequest;
-use codecraft_engine_proto::splice::{copy_bidirectional, splice};
+use codecraft_engine_proto::splice::copy_bidirectional;
 use codecraft_engine_proto::wire::{self, GUEST_DOCKER_SOCK, Response, Target};
 
 use crate::engine::Engine;
@@ -59,7 +60,8 @@ fn docker_conn(engine: Arc<Engine>, mut conn: UnixStream) {
     }
     match engine.agent_connect(Target::Unix(GUEST_DOCKER_SOCK.into())) {
         Ok(upstream) => {
-            let _ = splice(conn, upstream);
+            let checker = Arc::clone(&engine);
+            let _ = crate::api::proxy(conn, upstream, move |id| crate::ports::check_start(&checker, id));
         }
         Err(e) => {
             let _ = conn.write_all(&http_error(503, &format!("CodeCraft engine: cannot reach dockerd: {e}")));

@@ -1,6 +1,6 @@
 //! VM lifecycle: provision, start, readiness, stop, adoption after a daemon restart, idle stop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
@@ -50,6 +50,8 @@ pub struct Engine {
     active: AtomicUsize,
     last_activity: Mutex<Instant>,
     pub forwards: Mutex<BTreeMap<(String, u16), Forwarder>>,
+    /// Containers being stopped because a published port is taken on the host.
+    pub clash_stops: Mutex<BTreeSet<String>>,
 }
 
 /// Counts an open client connection; the VM is not idle while one exists.
@@ -87,6 +89,7 @@ impl Engine {
             active: AtomicUsize::new(0),
             last_activity: Mutex::new(Instant::now()),
             forwards: Mutex::new(BTreeMap::new()),
+            clash_stops: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -106,6 +109,11 @@ impl Engine {
 
     pub fn generation(&self) -> u64 {
         lock(&self.inner).generation
+    }
+
+    /// Records a problem for `status.last_error` (cleared by the next VM start).
+    pub fn set_last_error(&self, message: String) {
+        lock(&self.inner).last_error = Some(message);
     }
 
     pub fn set_containers_running(&self, n: usize) {
