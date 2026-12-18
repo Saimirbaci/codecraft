@@ -87,6 +87,10 @@ fn the_engine_starts_shows_in_the_panel_and_stops() {
     assert_eq!(st["installed"], true);
     pump_until(&mut s, "the first status", |s| s.docker.local.status.is_some());
     assert!(!s.docker.local.running(), "no daemon yet: stopped");
+    // The daemon's control socket (status answers "running" from now on; a status poll may land
+    // at any time).
+    let ops = Arc::new(Mutex::new(Vec::new()));
+    control_socket(&engine.join("engine.sock"), ops.clone());
 
     s.execute("docker.engine.start", &Value::Null).unwrap();
     assert!(s.docker.busy());
@@ -108,14 +112,13 @@ fn the_engine_starts_shows_in_the_panel_and_stops() {
     assert_eq!(st["selected"], true);
 
     // Stop: the panel goes back to the current connection, then the engine shuts down.
-    let ops = Arc::new(Mutex::new(Vec::new()));
-    control_socket(&engine.join("engine.sock"), ops.clone());
     s.execute("docker.engine.stop", &Value::Null).unwrap();
     assert_eq!(s.docker.connection, None, "the panel left the engine before stopping it");
     pump_until(&mut s, "the stop", |s| s.docker.local.action.is_none());
     assert_eq!(s.docker.local.error, None);
     assert!(!s.docker.local.running());
-    assert_eq!(ops.lock().unwrap().as_slice(), ["shutdown"]);
+    let asked: Vec<String> = ops.lock().unwrap().iter().filter(|o| *o != "status").cloned().collect();
+    assert_eq!(asked, ["shutdown"]);
     assert!(!s.docker.contexts.iter().any(|c| c.name == "codecraft"), "a stopped engine is no connection");
     assert!(s.docker.contexts.iter().any(|c| c.name == "default"));
 
