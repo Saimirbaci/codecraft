@@ -164,8 +164,24 @@ pub fn shares(boot: &BootConfig) {
     }
 }
 
+/// Kernel settings written at boot, as (`/proc/sys` or `/sys` path, value).
+///
+/// `rcu_expedited`: container start and removal wait for RCU grace periods many times (network
+/// namespace and veth setup and teardown, nftables commits, overlay mounts). With mostly idle
+/// vCPUs a normal grace period takes tens of milliseconds in this VM; expedited ones finish in
+/// microseconds at the cost of an IPI to each vCPU. `docker run --rm alpine true` went from
+/// 0.42 s to 0.26 s.
+pub fn kernel_tunables() -> Vec<(&'static str, &'static str)> {
+    vec![("/sys/kernel/rcu_expedited", "1")]
+}
+
 /// Basic mounts and identity.
 pub fn base(boot: &BootConfig) {
+    for (path, value) in kernel_tunables() {
+        if let Err(e) = fs::write(path, value) {
+            eprintln!("codecraft-guest: cannot set {path}: {e}");
+        }
+    }
     for (fstype, path) in [("tmpfs", "/run"), ("tmpfs", "/tmp")] {
         if !mounted(path) {
             run_args(&["mount", "-t", fstype, "-o", "mode=1777,nosuid,nodev", fstype, path]);
@@ -281,5 +297,10 @@ mod tests {
         let cmds = network_commands();
         assert!(cmds.iter().any(|c| c.join(" ") == "ip route replace default via 10.200.0.1 dev cc0"));
         assert!(cmds.iter().any(|c| c.join(" ") == "ip addr add 10.200.0.2/24 dev cc0"));
+    }
+
+    #[test]
+    fn rcu_is_expedited() {
+        assert!(kernel_tunables().contains(&("/sys/kernel/rcu_expedited", "1")));
     }
 }
