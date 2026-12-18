@@ -133,12 +133,61 @@ bind is **127.0.0.1** (and `::1` for browsers' `localhost`) even when the contai
 interfaces; `publish_on_all_interfaces: true` restores Docker's `0.0.0.0`. An explicit host IP in
 `-p 127.0.0.1:…` is kept. UDP ports are not forwarded yet.
 
+A taken host port fails like Docker. dockerd only sees the guest's ports, so on its own it would
+start a container whose host port another program (OrbStack, Docker Desktop, a dev server) holds,
+and the port would silently keep going to that program. The daemon's Docker API proxy
+(`daemon/src/api.rs`) follows HTTP/1.1 request framing in the client-to-guest direction (responses
+and hijacked streams are not parsed; anything it does not understand drops to a raw copy) and,
+before forwarding `POST /containers/{id}/start`, inspects the container and tries each fixed host
+TCP port (`ports::check_start`): first a connect to it (something listening, including another
+program's `*:port` listener, which macOS would let us bind over and steal loopback traffic from),
+then a bind. A taken port gets Docker's answer, HTTP 500 `{"message": "driver failed programming
+external connectivity on endpoint web: Bind for 127.0.0.1:8080 failed: port is already allocated
+…"}`; `docker run` exits 125, compose reports it, and the container stays `created`. Ports this
+engine already forwards are left to dockerd (which refuses duplicates itself). Starts that do not
+pass the check (restart policies, `docker restart`, a port taken between check and listen) are
+caught by the port watcher: when it cannot listen on a new forward it stops the container and sets
+`status.last_error`. With `publish_on_all_interfaces` the check binds `0.0.0.0` and probes
+loopback. UDP is not forwarded and not checked. The proxy costs nothing measurable on `docker
+cp` (300 MB in 1.2 s either way) and ~10 % on a legacy-builder context upload (300 MB: 6.8 s vs
+6.2 s); request bytes are coalesced into 64 KiB frames (writing each chunk-size line as its own
+vsock frame made it 4× slower).
+
 ### File sharing
 
 virtio-fs shares mounted at the same path in the guest: `$HOME`, `/private/tmp` (also bind-mounted
-at the guest's `/tmp`) and `/private/var/folders` on macOS; `$HOME` and `/tmp` on Linux.
-`docker run -v $PWD:/app` works for any path under them. Configurable (`shares`, read-only
-shares). Files created by containers belong to the host user.
+at the guest's `/tmp`, over the tmpfs the agent mounts there at boot) and `/private/var/folders` on
+macOS; `$HOME` and `/tmp` on Linux. `docker run -v $PWD:/app` works for any path under them.
+Configurable (`shares`, read-only shares). Files created by containers belong to the host user.
+
+Coherency: libkrun's defaults (FUSE close-to-open caching, 5 s attribute and entry timeouts,
+no writeback cache, no DAX) are kept, so a file saved on the host is seen by the next `open` in
+the container (a `stat` may show old metadata for up to 5 s), and container writes reach the host
+file before `write` returns.
+
+Small-file performance and what was tried (M2 Max, macOS 14.5, host under load; 2000 × `echo x >
+/w/m/$i` on a bind mount, timed inside the container): ours 0.8–0.9 s, OrbStack 0.22–0.3 s.
+`cat` of the 2000 files 0.34 s vs 0.04 s, `rm -rf` 0.4 s vs 0.13 s, `ls -l` 0.03 s vs 0.01 s.
+Each file costs five synchronous FUSE round trips (LOOKUP, CREATE, WRITE, FLUSH, RELEASE) through
+one libkrun worker thread per share, ~40 µs each, plus the host syscalls (create + write + close
+on APFS: 75–200 µs natively on this machine). OrbStack is faster than a native host loop, so its
+file server answers some of these without waiting for the host. Options libkrun 1.19 exposes:
+- DAX window (`krun_add_virtiofs3` `shm_size`, guest `-o dax=always`): works, but makes small
+  files slower (`cat` 0.35 → 0.66 s; each open maps a window). Not used.
+- `LinuxSimplified` permission semantics (`krun_add_virtiofs4`): no xattr per create, but libkrun
+  then sets the attribute timeout to 0, so `ls -l` 0.03 → 0.26 s, `rm` 0.4 → 0.8 s, creates no
+  faster. Not used.
+- Cache policy, entry/attribute timeouts, writeback cache and the number of request queues are
+  fixed inside libkrun (not in its C API); the guest kernel's virtio-fs mount has no `cache=`
+  option (that is a virtiofsd setting).
+- Raising the VMM threads' QoS class: no measurable change.
+- Pinning the container to vCPU 0 (`--cpuset-cpus=0`, where all virtio interrupts land): creates
+  0.9 → 0.65 s, `cat` 0.4 → 0.24 s. Cross-vCPU wakeups (an IPI to an idle vCPU = a host thread
+  wakeup) are a large part of the round trip; not something a default can fix.
+What did help is container start (part of every `docker run`): `rcu_expedited` (below) took the
+user benchmark (`docker run --rm -v …` with the 2000-file loop) from 1.28–1.38 s to 0.94–1.10 s.
+Closing the rest needs libkrun work (asynchronous RELEASE/close, no FLUSH round trip, lower
+wakeup latency); see Known gaps.
 
 ### Lifecycle
 
@@ -155,7 +204,20 @@ shares). Files created by containers belong to the host user.
 
 - Guest RAM (default 4 GiB) is only host memory once touched. libkrun's free page reporting in
   `REPLACE` mode returns freed 2 MiB blocks to macOS; the agent compacts memory every minute (so
-  free memory forms whole blocks) and drops the page cache when it exceeds a quarter of RAM.
+  free memory forms whole blocks). Free page reporting only returns *free* memory, and Linux keeps
+  everything it read or wrote in the page cache, so after a container wrote and read a 512 MB file
+  the VM kept ~1.3 GB RSS (700 MB footprint) indefinitely. The agent (`guest/src/memory.rs`) samples
+  `/proc/stat` and `/proc/vmstat` every 5 s; after 15 s with CPU below 10 %, block I/O below 8 MiB
+  and fewer than 5000 context switches per sample (waiting on virtio-fs looks idle to the CPU
+  counters but is thousands of wakeups), it syncs, drops the page cache and dentries/inodes
+  (`drop_caches=3`) and compacts memory. It drops again only after 64 MiB more cache builds up,
+  so an idle VM is not woken over and over. A cache above a quarter of RAM is still dropped while
+  busy, at most once a minute. The guest cache duplicates the host's: `data.img` and shared files
+  are in macOS's cache too, so a re-read after a drop is a host-cache hit.
+- `rcu_expedited=1` is set at boot: container create/start/remove wait for RCU grace periods many
+  times (netns and veth setup/teardown, nftables commits, overlay mounts), and with mostly idle
+  vCPUs a normal grace period takes tens of ms here. `docker run --rm alpine true` 0.42 s → 0.26 s
+  (OrbStack 0.23 s); idle CPU unchanged (0.4 %).
 - `data.img` is sparse; ext4 is mounted with `discard` and the agent runs `fstrim` every 10 min and
   at shutdown, which punches freed blocks out of the host file.
 
@@ -189,6 +251,10 @@ Apple M2 Max, 32 GB, macOS 14.5; VM 4 vCPU / 4 GiB; engine release build.
 | VM stopped, daemon up → `docker ps` (socket activation) | **0.79 s** | < 3 s |
 | VM process start → dockerd `/_ping` OK (warm, from daemon log) | 0.75–0.80 s (agent up after ~160 ms) | — |
 | `docker run --rm alpine echo hi` (image present) | 0.70 s | — |
+| `docker run --rm alpine true`, warm (2026-12-17, with `rcu_expedited`) | 0.24–0.32 s (before 0.40–0.45 s; OrbStack 0.22–0.27 s) | — |
+| `docker run --rm -v $DIR:/w alpine sh -c '…2000 × echo x > /w/m/$i'` | 0.94–1.10 s (before 1.28–1.38 s; OrbStack 0.42–1.1 s) | OrbStack |
+| 512 MB `dd … conv=fsync` + read back on a bind mount, whole `docker run` | 1.5–2.5 s (OrbStack 4.3–5.0 s) | — |
+| VM memory after that 512 MB run, idle | footprint 680 MB → 159 MB, RSS 1.44 GB → 396 MB, 20–25 s after the run (before: stayed ~1.3 GB RSS / 700 MB footprint) | < 60 s |
 | Idle CPU, VM + daemon (`top`, 30 s) | 0.3 % + 0.0 % | ≈ 0 |
 | Idle memory, VM process, dockerd running, no containers | `footprint`: 162–166 MB; RSS 235–244 MB after the first housekeeping pass (566 MB right after boot); Activity Monitor's phys_footprint 422 MB (2 GiB guest) / 528 MB (4 GiB guest) | < 300 MB |
 | Free page reporting | 1.5 GB tmpfs in a container: 645 MB → 2.1 GB → back to 636 MB within 15 s of deleting it | — |
@@ -222,7 +288,10 @@ e2e` (3.2 s).
   hijacked attach/exec streams and half-close. The first request after the VM stopped waits for
   the boot (~1 s; up to ~60 s on the very first start while the image is built): use a generous
   timeout for the first call, or call `start` first. If the VM cannot start, the socket answers
-  `HTTP 503` with a Docker-style JSON body `{"message": "CodeCraft engine: …"}`.
+  `HTTP 503` with a Docker-style JSON body `{"message": "CodeCraft engine: …"}`. A container
+  start whose published host port is taken on the host answers `HTTP 500` `{"message": "… Bind
+  for 127.0.0.1:8080 failed: port is already allocated …"}`, as Docker does; a container stopped
+  by the port watcher for the same reason is named in `status.last_error`.
 - **Start**: run `~/.codecraft/engine/bin/ccengine start --json` (idempotent; launches the daemon
   detached if needed, waits until Docker answers, prints a `Status` JSON on stdout, non-zero exit
   with a message on stderr on failure). Or speak the control socket.
@@ -264,6 +333,12 @@ pipes (`//./pipe/docker_engine`) instead of unix sockets in the daemon and CLI. 
 ## 7. Known gaps
 
 - UDP port publishing; IPv6 egress; UDP egress other than DNS (QUIC falls back to TCP).
+- Small-file I/O on bind mounts is 3–4× slower than OrbStack (see File sharing): libkrun's
+  virtio-fs answers every request synchronously on one thread per share, and waking an idle vCPU
+  costs a host thread wakeup. Needs libkrun changes (async RELEASE, no FLUSH round trip, more
+  request queues, wakeup latency), either upstream or as a patch in `build-libkrun.sh`.
+- The port check covers starts through the API; a container started by a restart policy at VM
+  boot whose host port is taken is stopped after the fact (`status.last_error` says why).
 - Pausing the VM during host sleep; clock resync after long sleeps (libkrun's guest clock
   continues; not yet tested across sleep).
 - Rosetta/amd64 images (only arm64 images run on Apple silicon; no binfmt emulation bundled).

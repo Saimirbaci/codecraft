@@ -9,6 +9,8 @@ use std::process::Command;
 use codecraft_engine_proto::boot::{BootConfig, DATA_DEVICE};
 use codecraft_engine_proto::wire::{EGRESS_PROXY_PORT, GATEWAY_IP, GUEST_IP, UPLINK_PREFIX};
 
+use crate::memory;
+
 /// Name of the guest's uplink: a dummy interface that only exists so outbound packets have a
 /// route; nftables redirects their TCP to the egress proxy before they would leave.
 pub const UPLINK: &str = "cc0";
@@ -110,6 +112,17 @@ fn mounted(path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The source (device or virtio-fs tag) of the topmost mount at `path`, from
+/// `/proc/self/mountinfo` text: `id parent maj:min root mountpoint opts [optional…] - fstype
+/// source superopts`.
+pub fn mount_source<'a>(mountinfo: &'a str, path: &str) -> Option<&'a str> {
+    mountinfo
+        .lines()
+        .filter(|l| l.split_whitespace().nth(4) == Some(path))
+        .filter_map(|l| l.split_once(" - ").and_then(|(_, rest)| rest.split_whitespace().nth(1)))
+        .next_back()
+}
+
 /// Formats (first boot) and mounts the data disk, and points dockerd/containerd state at it.
 pub fn data_disk() -> Result<(), String> {
     let mut head = vec![0u8; 2048];
@@ -155,15 +168,35 @@ pub fn shares(boot: &BootConfig) {
         }
         for alias in &m.aliases {
             let _ = fs::create_dir_all(alias);
-            if !mounted(alias) {
+            // An alias may already carry another mount (the guest's own tmpfs on /tmp, mounted
+            // at boot before the shares): the share goes on top, or `-v /tmp/x:/x` would bind
+            // a guest-only directory instead of the host's.
+            let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            if mount_source(&info, alias) != Some(m.tag.as_str()) {
                 run_args(&["mount", "--bind", &m.path, alias]);
             }
         }
     }
 }
 
+/// Kernel settings written at boot, as (`/proc/sys` or `/sys` path, value).
+///
+/// `rcu_expedited`: container start and removal wait for RCU grace periods many times (network
+/// namespace and veth setup and teardown, nftables commits, overlay mounts). With mostly idle
+/// vCPUs a normal grace period takes tens of milliseconds in this VM; expedited ones finish in
+/// microseconds at the cost of an IPI to each vCPU. `docker run --rm alpine true` went from
+/// 0.42 s to 0.26 s.
+pub fn kernel_tunables() -> Vec<(&'static str, &'static str)> {
+    vec![("/sys/kernel/rcu_expedited", "1")]
+}
+
 /// Basic mounts and identity.
 pub fn base(boot: &BootConfig) {
+    for (path, value) in kernel_tunables() {
+        if let Err(e) = fs::write(path, value) {
+            eprintln!("codecraft-guest: cannot set {path}: {e}");
+        }
+    }
     for (fstype, path) in [("tmpfs", "/run"), ("tmpfs", "/tmp")] {
         if !mounted(path) {
             run_args(&["mount", "-t", fstype, "-o", "mode=1777,nosuid,nodev", fstype, path]);
@@ -195,39 +228,52 @@ pub fn dockerd_config(boot: &BootConfig) -> Result<(), String> {
     fs::write("/etc/docker/daemon.json", text).map_err(|e| e.to_string())
 }
 
-/// Whether the page cache is large enough to drop, from `/proc/meminfo` text: more than a
-/// quarter of RAM.
-pub fn should_drop_caches(meminfo: &str) -> bool {
-    let kib = |key: &str| -> Option<u64> {
-        meminfo.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches("kB").trim().parse().ok())
-    };
-    match (kib("MemTotal:"), kib("Cached:")) {
-        (Some(total), Some(cached)) => total > 0 && cached > total / 4,
-        _ => false,
-    }
-}
-
 /// Background housekeeping that keeps the VM cheap for the host:
-/// - memory: the VMM returns free guest memory to the host in 2 MiB blocks (virtio-balloon
-///   free page reporting), so once a minute the agent compacts memory to form whole free
-///   blocks, and drops a page cache grown past a quarter of RAM (image layers read once during
-///   pulls and builds would otherwise pin host memory indefinitely);
+/// - memory: every [`memory::SAMPLE_SECS`] s the agent samples CPU, I/O and the page cache;
+///   when the VM has been quiet for a while it drops the caches and compacts memory so free
+///   page reporting can hand the memory back to the host (policy in [`crate::memory`]); memory
+///   is also compacted once a minute so freed pages form whole 2 MiB blocks;
 /// - disk: every 10 minutes `fstrim` punches the data disk's freed blocks out of the sparse
 ///   `data.img` on the host (deleted images and containers give their space back).
 pub fn housekeeping_forever() -> ! {
-    let mut minute: u64 = 0;
+    let read = |p: &str| fs::read_to_string(p).unwrap_or_default();
+    let sample = || memory::Sample::parse(&read("/proc/stat"), &read("/proc/vmstat"), &read("/proc/meminfo"));
+    let mut reclaimer = memory::Reclaimer::default();
+    let _ = reclaimer.step(sample());
+    let mut tick: u64 = 0;
+    let per_minute = 60 / memory::SAMPLE_SECS;
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        minute = minute.wrapping_add(1);
-        if should_drop_caches(&fs::read_to_string("/proc/meminfo").unwrap_or_default()) {
-            let _ = fs::write("/proc/sys/vm/drop_caches", "1");
+        std::thread::sleep(std::time::Duration::from_secs(memory::SAMPLE_SECS));
+        tick = tick.wrapping_add(1);
+        match reclaimer.step(sample()) {
+            memory::Action::DropCaches => {
+                let before = sample().reclaimable_kib;
+                // Dirty pages are not dropped: write them out first.
+                sync();
+                let _ = fs::write("/proc/sys/vm/drop_caches", "3");
+                let _ = fs::write("/proc/sys/vm/compact_memory", "1");
+                let after = sample().reclaimable_kib;
+                eprintln!("codecraft-guest: idle: dropped caches ({} MiB -> {} MiB)", before / 1024, after / 1024);
+            }
+            memory::Action::Nothing => {
+                if tick.is_multiple_of(per_minute) {
+                    let _ = fs::write("/proc/sys/vm/compact_memory", "1");
+                }
+            }
         }
-        let _ = fs::write("/proc/sys/vm/compact_memory", "1");
-        if minute.is_multiple_of(10) {
+        if tick.is_multiple_of(10 * per_minute) {
             let _ = Command::new("fstrim").arg(DATA_MOUNT).status();
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+fn sync() {
+    crate::sys::sync();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync() {}
 
 #[cfg(test)]
 mod tests {
@@ -269,10 +315,21 @@ mod tests {
     }
 
     #[test]
-    fn page_cache_threshold() {
-        assert!(should_drop_caches("MemTotal: 4000 kB\nCached: 1500 kB\n"));
-        assert!(!should_drop_caches("MemTotal: 4000 kB\nCached: 900 kB\n"));
-        assert!(!should_drop_caches("garbage"));
-        assert!(!should_drop_caches("MemTotal: 0 kB\nCached: 10 kB\n"));
+    fn mount_source_reads_the_topmost_mount() {
+        let info = "22 1 0:20 / /tmp rw,nosuid - tmpfs tmpfs rw\n\
+            30 22 0:31 / /tmp rw shared:5 - virtiofs share1 rw\n\
+            31 1 0:31 / /private/tmp rw - virtiofs share1 rw\n\
+            32 1 0:21 / /run rw - tmpfs tmpfs rw\n";
+        assert_eq!(mount_source(info, "/tmp"), Some("share1"));
+        assert_eq!(mount_source(info, "/run"), Some("tmpfs"));
+        assert_eq!(mount_source(info, "/var/folders"), None);
+        let only_tmpfs = "22 1 0:20 / /tmp rw,nosuid - tmpfs tmpfs rw\n";
+        assert_eq!(mount_source(only_tmpfs, "/tmp"), Some("tmpfs"));
+        assert_eq!(mount_source("garbage\n1 2 3 4 /tmp no-separator\n", "/tmp"), None);
+    }
+
+    #[test]
+    fn rcu_is_expedited() {
+        assert!(kernel_tunables().contains(&("/sys/kernel/rcu_expedited", "1")));
     }
 }

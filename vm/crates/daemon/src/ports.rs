@@ -5,10 +5,20 @@
 //! with their published TCP ports. A host connection to a published port is carried over vsock
 //! to the same port on the guest's loopback, where dockerd's userland proxy forwards it to the
 //! container.
+//!
+//! dockerd only sees the guest's ports, so a host port taken by another program (another
+//! container engine, a dev server) is invisible to it. Two checks make that fail like Docker:
+//! - before a start: the API proxy (`api`) asks [`check_start`], which tries the container's
+//!   host ports and refuses the start with Docker's "port is already allocated" error;
+//! - after the fact (a start that bypassed the proxy: restart policies, `docker restart`): when
+//!   [`reconcile`] cannot listen on a new forward, it stops the container and records the error
+//!   in `status.last_error`, instead of leaving it running with the port going elsewhere.
+//!
+//! UDP ports are not forwarded (a known gap) and not checked.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -31,6 +41,116 @@ pub struct Forwarder {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The host address a published port listens on, for the address the container asked for.
+/// "All interfaces" means loopback unless `publish_on_all_interfaces` is on.
+pub fn host_ip(requested: &str, all_interfaces: bool) -> &str {
+    match requested {
+        "" | "0.0.0.0" | "::" => {
+            if all_interfaces {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            }
+        }
+        "::1" => "127.0.0.1",
+        other => other,
+    }
+}
+
+/// The fixed host TCP ports a container will publish, from its `/containers/{id}/json`:
+/// `(host_ip, host_port)` after [`host_ip`] mapping. Random ports (`-p 80`), port ranges, UDP,
+/// and containers in the host's or another container's network namespace are skipped.
+pub fn wanted_bindings(inspect: &serde_json::Value, all_interfaces: bool) -> Vec<(String, u16)> {
+    let mut out: Vec<(String, u16)> = Vec::new();
+    let host_config = inspect.get("HostConfig");
+    let mode = host_config.and_then(|h| h.get("NetworkMode")).and_then(|m| m.as_str()).unwrap_or("");
+    if mode == "host" || mode == "none" || mode.starts_with("container:") {
+        return out;
+    }
+    let Some(bindings) = host_config.and_then(|h| h.get("PortBindings")).and_then(|b| b.as_object()) else {
+        return out;
+    };
+    for (port, list) in bindings {
+        if !port.ends_with("/tcp") && port.contains('/') {
+            continue;
+        }
+        for b in list.as_array().map(Vec::as_slice).unwrap_or_default() {
+            let Some(host_port) = b
+                .get("HostPort")
+                .and_then(|v| v.as_str())
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|p| *p != 0)
+            else {
+                continue;
+            };
+            let ip = host_ip(b.get("HostIp").and_then(|v| v.as_str()).unwrap_or(""), all_interfaces).to_string();
+            if !out.contains(&(ip.clone(), host_port)) {
+                out.push((ip, host_port));
+            }
+        }
+    }
+    out
+}
+
+/// Why a host TCP port cannot be published, or `None` if it is free. Something accepting
+/// connections there counts as taken even when a bind would succeed (macOS lets a specific
+/// address be bound over another program's wildcard listener, which would steal its loopback
+/// traffic); then the bind itself is tried.
+pub fn port_unavailable(ip: &str, port: u16) -> Option<String> {
+    let probe_ip: IpAddr = match ip.parse::<IpAddr>() {
+        Ok(a) if a.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+        Ok(a) => a,
+        Err(_) => return Some(format!("invalid host address {ip:?}")),
+    };
+    if TcpStream::connect_timeout(&SocketAddr::new(probe_ip, port), Duration::from_millis(300)).is_ok() {
+        return Some("port is already allocated".into());
+    }
+    match TcpListener::bind((ip, port)) {
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some("port is already allocated".into()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// Docker's wording for a port that cannot be published.
+fn bind_error(container: &str, ip: &str, port: u16, why: &str) -> String {
+    let addr = (ip, port).to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| a.to_string());
+    let addr = addr.unwrap_or_else(|| format!("{ip}:{port}"));
+    format!(
+        "driver failed programming external connectivity on endpoint {container}: Bind for {addr} failed: {why} \
+         (the host port is in use outside the CodeCraft engine)"
+    )
+}
+
+/// Before `POST /containers/{id}/start`: `Err(message)` if one of the container's host ports
+/// is taken on the host by something other than this engine. Problems talking to dockerd are
+/// not this check's business (`Ok`, dockerd answers the start itself).
+pub fn check_start(engine: &Arc<Engine>, container: &str) -> Result<(), String> {
+    let Ok(resp) = engine.docker_request("GET", &format!("/containers/{container}/json")) else { return Ok(()) };
+    if resp.head.status != 200 {
+        return Ok(());
+    }
+    let Ok(inspect) = serde_json::from_slice::<serde_json::Value>(&resp.body) else { return Ok(()) };
+    if inspect.pointer("/State/Running").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(());
+    }
+    let name = inspect.get("Name").and_then(|n| n.as_str()).unwrap_or(container).trim_start_matches('/').to_string();
+    let wanted = wanted_bindings(&inspect, engine.config.publish_on_all_interfaces);
+    let ours: BTreeSet<(String, u16)> = lock(&engine.forwards).keys().cloned().collect();
+    for (ip, port) in wanted {
+        // Already forwarded by us (another container of this engine): dockerd decides.
+        if ours.contains(&(ip.clone(), port)) {
+            continue;
+        }
+        if let Some(why) = port_unavailable(&ip, port) {
+            let message = bind_error(&name, &ip, port, &why);
+            log!("refused to start {name}: {message}");
+            return Err(message);
+        }
+    }
+    Ok(())
 }
 
 /// Running container count and the forwards they ask for, from a `/containers/json` body.
@@ -63,19 +183,8 @@ pub fn desired(containers: &serde_json::Value, all_interfaces: bool) -> (usize, 
                 continue;
             }
             let ip = p.get("IP").and_then(|v| v.as_str()).unwrap_or("");
-            let host_ip = match ip {
-                "" | "0.0.0.0" | "::" => {
-                    if all_interfaces {
-                        "0.0.0.0"
-                    } else {
-                        "127.0.0.1"
-                    }
-                }
-                "::1" => "127.0.0.1",
-                other => other,
-            };
             out.insert(PortForward {
-                host_ip: host_ip.to_string(),
+                host_ip: host_ip(ip, all_interfaces).to_string(),
                 host_port: public,
                 protocol: "tcp".into(),
                 container: name.clone(),
@@ -109,17 +218,50 @@ pub fn reconcile(engine: &Arc<Engine>) -> std::io::Result<()> {
             log!("unpublished {}:{}", key.0, key.1);
         }
     }
+    let mut failed: Vec<(String, String)> = Vec::new();
     for f in want {
         let key = (f.host_ip.clone(), f.host_port);
         if forwards.contains_key(&key) {
             continue;
         }
-        match Forwarder::open(Arc::clone(engine), f.clone()) {
+        let opened = match port_unavailable(&f.host_ip, f.host_port) {
+            Some(why) => Err(why),
+            None => Forwarder::open(Arc::clone(engine), f.clone()).map_err(|e| e.to_string()),
+        };
+        match opened {
             Ok(fw) => {
                 log!("published {}:{} -> {}", f.host_ip, f.host_port, f.container);
                 forwards.insert(key, fw);
             }
-            Err(e) => log!("cannot publish {}:{} for {}: {e}", f.host_ip, f.host_port, f.container),
+            Err(why) => {
+                if lock(&engine.clash_stops).contains(&f.container) {
+                    continue;
+                }
+                let message = bind_error(&f.container, &f.host_ip, f.host_port, &why);
+                log!("cannot publish {}:{} for {}: {why}; stopping it", f.host_ip, f.host_port, f.container);
+                if !failed.iter().any(|(c, _)| *c == f.container) {
+                    failed.push((f.container.clone(), message));
+                }
+            }
+        }
+    }
+    drop(forwards);
+    // A container whose port goes to another program must not look healthy: stop it, as
+    // Docker would have refused to start it, and say why in the engine status.
+    for (container, message) in failed {
+        if !lock(&engine.clash_stops).insert(container.clone()) {
+            continue;
+        }
+        engine.set_last_error(format!("stopped container {container}: {message}"));
+        let (e2, c2) = (Arc::clone(engine), container.clone());
+        let spawned = thread::Builder::new().name("port-clash".into()).spawn(move || {
+            if let Err(e) = e2.docker_request("POST", &format!("/containers/{c2}/stop?t=2")) {
+                log!("cannot stop {c2}: {e}");
+            }
+            lock(&e2.clash_stops).remove(&c2);
+        });
+        if spawned.is_err() {
+            lock(&engine.clash_stops).remove(&container);
         }
     }
     Ok(())
@@ -273,6 +415,77 @@ mod tests {
         let (_, fwd) = desired(&containers(), true);
         let got: Vec<(String, u16)> = fwd.into_iter().map(|f| (f.host_ip, f.host_port)).collect();
         assert_eq!(got, vec![("0.0.0.0".into(), 8080), ("127.0.0.1".into(), 15432)]);
+    }
+
+    #[test]
+    fn wanted_bindings_from_inspect() {
+        let inspect = serde_json::json!({
+            "Name": "/web",
+            "HostConfig": {
+                "NetworkMode": "bridge",
+                "PortBindings": {
+                    "80/tcp": [{"HostIp": "", "HostPort": "8080"}, {"HostIp": "::", "HostPort": "8080"}],
+                    "443/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8443"}],
+                    "53/udp": [{"HostIp": "", "HostPort": "5353"}],
+                    "81/tcp": [{"HostIp": "", "HostPort": ""}],
+                    "82/tcp": [{"HostIp": "", "HostPort": "9000-9010"}],
+                    "83/tcp": [{"HostIp": "10.0.0.5", "HostPort": "83"}],
+                    "84/tcp": null
+                }
+            }
+        });
+        let got = wanted_bindings(&inspect, false);
+        assert_eq!(
+            got,
+            vec![("127.0.0.1".to_string(), 8443), ("127.0.0.1".to_string(), 8080), ("10.0.0.5".to_string(), 83)]
+        );
+        let all = wanted_bindings(&inspect, true);
+        assert!(all.contains(&("0.0.0.0".to_string(), 8080)));
+        for mode in ["host", "none", "container:abc"] {
+            let mut i = inspect.clone();
+            i["HostConfig"]["NetworkMode"] = serde_json::json!(mode);
+            assert!(wanted_bindings(&i, false).is_empty(), "{mode}");
+        }
+        assert!(wanted_bindings(&serde_json::json!({"HostConfig": 3}), false).is_empty());
+        assert!(wanted_bindings(&serde_json::json!([]), false).is_empty());
+    }
+
+    #[test]
+    fn a_port_held_by_another_listener_is_unavailable() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert_eq!(port_unavailable("127.0.0.1", port).as_deref(), Some("port is already allocated"));
+        // All-interfaces publishing collides with a loopback listener too.
+        assert_eq!(port_unavailable("0.0.0.0", port).as_deref(), Some("port is already allocated"));
+        drop(held);
+        assert_eq!(port_unavailable("127.0.0.1", port), None);
+        assert!(port_unavailable("not-an-ip", port).is_some());
+    }
+
+    #[test]
+    fn a_wildcard_listener_blocks_a_loopback_publish() {
+        // Another program on *:port: binding 127.0.0.1:port may succeed on macOS, but the port
+        // is not free (Docker on Linux would refuse it).
+        let Ok(held) = TcpListener::bind("0.0.0.0:0") else { return };
+        let port = held.local_addr().unwrap().port();
+        assert_eq!(port_unavailable("127.0.0.1", port).as_deref(), Some("port is already allocated"));
+    }
+
+    #[test]
+    fn bind_errors_read_like_docker() {
+        let m = bind_error("web", "127.0.0.1", 18089, "port is already allocated");
+        assert!(m.starts_with("driver failed programming external connectivity on endpoint web: "), "{m}");
+        assert!(m.contains("Bind for 127.0.0.1:18089 failed: port is already allocated"), "{m}");
+        let v6 = bind_error("web", "::1", 80, "x");
+        assert!(v6.contains("Bind for [::1]:80 failed"), "{v6}");
+    }
+
+    #[test]
+    fn host_ip_mapping() {
+        assert_eq!(host_ip("", false), "127.0.0.1");
+        assert_eq!(host_ip("::", true), "0.0.0.0");
+        assert_eq!(host_ip("::1", true), "127.0.0.1");
+        assert_eq!(host_ip("192.168.1.2", false), "192.168.1.2");
     }
 
     #[test]

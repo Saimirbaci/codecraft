@@ -7,6 +7,7 @@
 //! Usually started by `ccengine start` (detached, logging to `logs/daemon.log`); run it in a
 //! terminal with `codecraft-engined` to watch it. SIGTERM/SIGINT stop the VM cleanly and exit.
 
+mod api;
 mod engine;
 mod hostsvc;
 mod log;
