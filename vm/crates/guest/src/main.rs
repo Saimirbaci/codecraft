@@ -11,6 +11,8 @@
 
 #[cfg(target_os = "linux")]
 mod egress;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod memory;
 #[cfg(target_os = "linux")]
 mod server;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
