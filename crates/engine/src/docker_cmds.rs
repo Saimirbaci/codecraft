@@ -100,6 +100,43 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             always,
             engines,
         ),
+        spec(
+            "docker.engine.status",
+            "Docker: CodeCraft Engine Status",
+            None,
+            "{} — the CodeCraft container engine (its own VM; `~/.codecraft/engine`): whether it is installed and \
+             its last status (read in the background; call again for a fresh one) → {installed, home, status: \
+             {state, engine_version, uptime_secs, last_boot_ms, containers_running, cpus, memory_mib, ports, \
+             last_error, …}|null, action: \"start\"|\"stop\"|null, error, connection, selected}",
+            Context::Global,
+            always,
+            engine_status,
+        ),
+        spec(
+            "docker.engine.start",
+            "Docker: Start CodeCraft Engine",
+            None,
+            "{} — start the CodeCraft container engine (about 1 s; the very first start builds its system image) \
+             and show it in Services › Docker; asynchronous: poll `docker.engine.status` until state is running",
+            Context::Global,
+            engine_installed,
+            |s, _| {
+                docker::start_engine(s).map_err(CommandError::Failed)?;
+                Ok(json!({ "action": "start" }))
+            },
+        ),
+        spec(
+            "docker.engine.stop",
+            "Docker: Stop CodeCraft Engine",
+            None,
+            "{} — stop the CodeCraft engine's VM and daemon (its containers stop); asynchronous",
+            Context::Global,
+            engine_installed,
+            |s, _| {
+                docker::stop_engine(s).map_err(CommandError::Failed)?;
+                Ok(json!({ "action": "stop" }))
+            },
+        ),
         spec("docker.container.start", "Docker: Start Container", None, ID, Context::Global, always, |s, p| {
             container_op(s, p, "start", "Starting")
         }),
@@ -425,6 +462,24 @@ fn stats(s: &mut Session, _: &Value) -> CmdResult {
         })
         .collect();
     Ok(json!({ "stats": stats, "api": api }))
+}
+
+fn engine_installed(s: &Session) -> Result<(), String> {
+    if s.docker.local.installed() { Ok(()) } else { Err("The CodeCraft engine is not installed".into()) }
+}
+
+fn engine_status(s: &mut Session, _: &Value) -> CmdResult {
+    docker::poll_engine_now(s, true);
+    let d = &s.docker;
+    Ok(json!({
+        "installed": d.local.installed(),
+        "home": d.local.home.as_ref().map(|h| h.root.display().to_string()),
+        "status": d.local.status,
+        "action": d.local.action,
+        "error": d.local.error,
+        "connection": docker::engine_connection(d),
+        "selected": docker::showing_engine(d),
+    }))
 }
 
 fn engines(s: &mut Session, _: &Value) -> CmdResult {

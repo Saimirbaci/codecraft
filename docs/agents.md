@@ -495,6 +495,10 @@ The Docker panel's data come from the engine's socket when the connection is loc
 (`docker.engines` lists the engines found: `DOCKER_HOST`, Docker contexts, OrbStack, Docker
 Desktop, Colima, Podman, the CodeCraft engine). `docker.stats` gives live CPU and memory of
 running containers (the first call starts sampling every 2 s for 30 s; CPU needs two samples).
+`docker.engine.start` starts CodeCraft's own engine (a VM with dockerd; `docs/engine-design.md`)
+and switches the panel to it (connection `codecraft`, reached with `docker --host`);
+`docker.engine.status` → `{installed, status: {state, containers_running, cpus, memory_mib,
+ports, last_error, …}, action, error, connection, selected}`; `docker.engine.stop` shuts it down.
 
 Sandboxes are for running untrusted builds and tests. **`sandbox.exec {command}`** runs a shell
 command line in the **light** sandbox by default: on this machine, in the project, under the OS

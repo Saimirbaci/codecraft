@@ -431,7 +431,7 @@ Known shortfalls against RustRover, ranked. Update this list when you close one 
     writes only to the tree, secrets hidden, network off by default) for commands and for agent
     jobs (`agent.start {sandbox}`, the agents setting), and container sandboxes (tree mounted at
     the same path, no network, capped resources, no privilege escalation). Remaining: the
-    CodeCraft engine itself (own VM, branch `vm-engine`); a network allow-list (crates.io, npm,
+    CodeCraft engine itself is merged (`vm/`) and started/stopped from the panel (`docker.engine.*`); a network allow-list (crates.io, npm,
     GitHub) instead of on/off; snapshots and rollback of a sandbox; Ask-mode (ACP) agents are not
     sandboxed; container exec terminals still need the `docker` CLI; Windows named pipes.
 32. SSH and remote (track S): SSH servers from `~/.ssh/config` plus `$CODECRAFT_HOME/ssh.json`

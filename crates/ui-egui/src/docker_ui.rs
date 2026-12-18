@@ -10,9 +10,9 @@ use egui::{Color32, FontId, Frame, Margin, RichText, ScrollArea, TextEdit};
 use serde_json::{Value, json};
 
 use codecraft_engine::Session;
-use codecraft_engine::docker::{self, Container, PruneKind};
-use codecraft_engine::docker::api::{human_mem, human_size};
 use codecraft_engine::containers::Stats;
+use codecraft_engine::docker::api::{human_mem, human_size};
+use codecraft_engine::docker::{self, Container, PruneKind};
 use codecraft_engine::docker_target::{DEFAULT_MOUNT, DockerTarget};
 
 use crate::theme::Theme;
@@ -34,6 +34,7 @@ pub fn show_services(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     let theme = st.theme.clone();
     let mut cmds: Cmds = Vec::new();
     toolbar(ui, s, &theme, &mut cmds);
+    engine_strip(ui, s, &theme, &mut cmds);
     if let Some(c) = &s.docker.confirm {
         Frame::new().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -63,6 +64,68 @@ pub fn show_services(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     for (id, p) in cmds {
         run_command(s, st, id, &p);
     }
+}
+
+/// The CodeCraft engine (when installed): its state, Start/Stop, and switching the panel to it.
+fn engine_strip(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
+    let l = &s.docker.local;
+    if !l.installed() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        let state = l.status.as_ref().map(|st| st.state.as_str()).unwrap_or("…");
+        let (dot, text) = match l.action {
+            Some(docker::LocalAction::Start) => (theme.warning, "starting…".to_string()),
+            Some(docker::LocalAction::Stop) => (theme.warning, "stopping…".to_string()),
+            None => match l.status.as_ref() {
+                Some(st) if st.running() => {
+                    let n = st.containers_running;
+                    let gb = st.memory_mib as f64 / 1024.0;
+                    (
+                        theme.success,
+                        format!(
+                            "running · {n} container{} · {} CPUs · {gb:.0} GB",
+                            if n == 1 { "" } else { "s" },
+                            st.cpus
+                        ),
+                    )
+                }
+                Some(st) if st.state == "failed" => (theme.error, "failed".to_string()),
+                _ => (theme.text_disabled, state.to_string()),
+            },
+        };
+        ui.label(RichText::new("●").color(dot));
+        let mut hover = "CodeCraft's own container engine (no OrbStack or Docker Desktop needed)".to_string();
+        if let Some(e) = l.error.as_ref().or(l.status.as_ref().and_then(|st| st.last_error.as_ref())) {
+            hover = format!("{hover}\n{e}");
+        }
+        ui.label(RichText::new(format!("CodeCraft Engine: {text}")).color(theme.text_muted)).on_hover_text(hover);
+        let busy = l.action.is_some();
+        if l.running() {
+            if !docker::showing_engine(&s.docker)
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Show").small())
+                    .on_hover_text("Show this engine's containers")
+                    .clicked()
+                && let Some(name) = docker::engine_connection(&s.docker)
+            {
+                cmds.push(("tools.services.docker.connection", json!({ "context": name })));
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("Stop").small())
+                .on_hover_text("Stop the engine and its containers")
+                .clicked()
+            {
+                cmds.push(("docker.engine.stop", Value::Null));
+            }
+        } else if ui
+            .add_enabled(!busy, egui::Button::new("Start").small())
+            .on_hover_text("Start the engine (about a second) and show its containers")
+            .clicked()
+        {
+            cmds.push(("docker.engine.start", Value::Null));
+        }
+    });
 }
 
 fn toolbar(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
@@ -388,7 +451,9 @@ fn sandboxes(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
                 }
                 if ui
                     .add_enabled(has_project, egui::Button::new("Light Terminal").small())
-                    .on_hover_text("Your shell under the OS sandbox: writes only to the project, no keys or credentials")
+                    .on_hover_text(
+                        "Your shell under the OS sandbox: writes only to the project, no keys or credentials",
+                    )
                     .clicked()
                 {
                     cmds.push(("sandbox.terminal", json!({ "sandbox": "light" })));
@@ -403,8 +468,11 @@ fn sandboxes(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
                 };
                 let key = format!("sandbox:{}", b.name);
                 let detail = format!("{}  {state}", b.image);
-                let resp = row(ui, None, &key, Some(dot), &b.name, &detail, theme)
-                    .on_hover_text(format!("{}\nMounted: {}", b.image, b.root.display()));
+                let resp = row(ui, None, &key, Some(dot), &b.name, &detail, theme).on_hover_text(format!(
+                    "{}\nMounted: {}",
+                    b.image,
+                    b.root.display()
+                ));
                 if resp.double_clicked() && b.status == Status::Ready {
                     cmds.push(("sandbox.terminal", json!({ "sandbox": b.name })));
                 }
@@ -530,11 +598,11 @@ fn details(ui: &mut egui::Ui, s: &Session, theme: &Theme, selected: Option<&str>
                     ui.horizontal(|ui| {
                         let limit = if st.mem_limit > 0 { human_mem(st.mem_limit) } else { "no limit".into() };
                         let frac = (st.mem_percent() / 100.0) as f32;
-                        ui.add(
-                            egui::ProgressBar::new(frac.clamp(0.0, 1.0))
-                                .desired_width(120.0)
-                                .fill(if frac > 0.9 { theme.error } else { theme.accent }),
-                        );
+                        ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).desired_width(120.0).fill(if frac > 0.9 {
+                            theme.error
+                        } else {
+                            theme.accent
+                        }));
                         ui.label(format!("{} / {limit}", human_mem(st.mem_used)));
                     });
                     ui.end_row();
