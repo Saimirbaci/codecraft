@@ -8,8 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[path = "support/glyphs.rs"]
-mod glyphs;
+use crate::glyphs;
 
 use egui_kittest::Harness;
 use serde_json::{Value, json};

@@ -316,8 +316,11 @@ enum Msg {
         samples: Vec<(String, Sample)>,
     },
     /// The CodeCraft engine's status after `action` (`None` = a status poll).
+    /// `epoch`: [`LocalEngine`]'s start/stop count when the work began; a status poll from before
+    /// a start or stop is stale and dropped.
     Local {
         action: Option<LocalAction>,
+        epoch: u64,
         result: Result<EngineStatus, String>,
     },
 }
@@ -355,6 +358,9 @@ pub struct LocalEngine {
     polling: bool,
     #[serde(skip)]
     last_poll: Option<Instant>,
+    /// Bumped by every start and stop.
+    #[serde(skip)]
+    epoch: u64,
 }
 
 impl LocalEngine {
@@ -629,7 +635,8 @@ pub fn poll_engine_now(s: &mut Session, force: bool) {
     }
     s.docker.local.polling = true;
     s.docker.local.last_poll = Some(Instant::now());
-    s.docker.spawn(move || Msg::Local { action: None, result: home.status().map_err(|e| e.to_string()) });
+    let epoch = s.docker.local.epoch;
+    s.docker.spawn(move || Msg::Local { action: None, epoch, result: home.status().map_err(|e| e.to_string()) });
 }
 
 fn poll_engine(s: &mut Session) {
@@ -646,9 +653,12 @@ pub fn start_engine(s: &mut Session) -> Result<(), String> {
     }
     s.docker.local.action = Some(LocalAction::Start);
     s.docker.local.error = None;
+    s.docker.local.epoch = s.docker.local.epoch.wrapping_add(1);
+    let epoch = s.docker.local.epoch;
     s.status = format!("{}…", LocalAction::Start.label());
     s.docker.spawn(move || Msg::Local {
         action: Some(LocalAction::Start),
+        epoch,
         result: home.start().map_err(|e| e.to_string()),
     });
     Ok(())
@@ -667,9 +677,12 @@ pub fn stop_engine(s: &mut Session) -> Result<(), String> {
     }
     s.docker.local.action = Some(LocalAction::Stop);
     s.docker.local.error = None;
+    s.docker.local.epoch = s.docker.local.epoch.wrapping_add(1);
+    let epoch = s.docker.local.epoch;
     s.status = format!("{}…", LocalAction::Stop.label());
     s.docker.spawn(move || Msg::Local {
         action: Some(LocalAction::Stop),
+        epoch,
         result: home.shutdown().map_err(|e| e.to_string()),
     });
     Ok(())
@@ -686,10 +699,14 @@ pub fn showing_engine(d: &DockerState) -> bool {
     d.connection.is_some() && engine_connection(d) == d.connection
 }
 
-fn local_done(s: &mut Session, action: Option<LocalAction>, result: Result<EngineStatus, String>) {
+fn local_done(s: &mut Session, action: Option<LocalAction>, epoch: u64, result: Result<EngineStatus, String>) {
     let d = &mut s.docker;
     if action.is_none() {
         d.local.polling = false;
+        if epoch != d.local.epoch || d.local.action.is_some() {
+            // Read before a start or stop: the start/stop result is newer.
+            return;
+        }
     } else {
         d.local.action = None;
     }
@@ -1364,7 +1381,7 @@ fn handle(s: &mut Session, m: Msg) {
                 refresh(s);
             }
         }
-        Msg::Local { action, result } => local_done(s, action, result),
+        Msg::Local { action, epoch, result } => local_done(s, action, epoch, result),
         Msg::Info { connection, result } => {
             if connection == s.docker.connection_gen {
                 match result {
@@ -1525,5 +1542,21 @@ not json
             assert!(k.args().iter().any(|a| a == "-f"));
         }
         assert_eq!(PruneKind::parse("everything"), None);
+    }
+
+    #[test]
+    fn an_engine_status_read_before_a_start_does_not_override_it() {
+        let mut s = Session::new();
+        s.docker.api = api::ApiMode::Off;
+        let running = EngineStatus { state: "running".into(), ..EngineStatus::default() };
+        // A poll began (epoch 0), then the engine was started (epoch 1) and came up.
+        s.docker.local.epoch = 1;
+        local_done(&mut s, Some(LocalAction::Start), 1, Ok(running));
+        assert!(s.docker.local.running());
+        local_done(&mut s, None, 0, Ok(EngineStatus::down()));
+        assert!(s.docker.local.running(), "the stale poll was dropped");
+        // A poll from after the start is taken.
+        local_done(&mut s, None, 1, Ok(EngineStatus::down()));
+        assert!(!s.docker.local.running());
     }
 }

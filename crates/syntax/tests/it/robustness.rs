@@ -314,7 +314,7 @@ fn random_input_never_panics_and_is_well_formed() {
 #[test]
 fn mutated_samples_never_panic() {
     let samples = [
-        include_str!("../src/rust.rs"),
+        include_str!("../../src/rust.rs"),
         "[package]\nname = \"x\"\n[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\ns = \"\"\"\nm\n\"\"\"\n",
         "# T\n\nSome *em* and `code` [l](u).\n\n```rust\nfn x() {}\n```\n- a\n> q\n<!-- c -->\n",
         "{\"a\": [1, 2.5, true, null], \"b\": {\"c\": \"d\"}} // c\n",

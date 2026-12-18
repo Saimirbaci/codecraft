@@ -1,7 +1,7 @@
 //! Incremental document sync: the sync kind a server announces and ranged `didChange`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod common;
+use crate::common;
 
 use codecraft_lsp::lsp_types::{
     Position, Range, ServerCapabilities, TextDocumentContentChangeEvent, TextDocumentSyncCapability,

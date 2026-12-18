@@ -56,7 +56,7 @@ fn open(h: &mut Harness<'_, App>, path: &Path) {
 fn dragging_across_the_timeline_selects_a_time_range() {
     let (dir, root) = project();
     let trace = root.join("trace.xml");
-    std::fs::write(&trace, include_str!("../../profile/tests/fixtures/xctrace-time-profile.xml")).unwrap();
+    std::fs::write(&trace, include_str!("../../../profile/tests/fixtures/xctrace-time-profile.xml")).unwrap();
     let mut h = harness(&root, &dir.path().join("home"));
     open(&mut h, &trace);
     h.state_mut().session.execute("profiler.selectTab", &json!({ "tab": "timeline" })).unwrap();

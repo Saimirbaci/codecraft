@@ -192,8 +192,7 @@ int main(void) {
 }
 "#;
 
-/// One Instruments recording at a time.
-static XCTRACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use crate::XCTRACE;
 
 fn macos_tools(tools: &[&str]) -> bool {
     cfg!(target_os = "macos") && tools.iter().all(|t| which(t))
