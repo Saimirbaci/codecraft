@@ -752,6 +752,8 @@ esac
         s.docker.program = fake_docker(dir.path()).display().to_string();
         s.docker.devcontainer_program = dir.path().join("no-devcontainer-cli").display().to_string();
         s.docker.config_dir = Some(dir.path().join("docker-config"));
+        // Never the user's real CodeCraft engine (docker.engine.start would launch it).
+        s.docker.local.home = Some(codecraft_containers::engine::Home::new(dir.path().join("engine")));
         (dir, root, s)
     }
 
@@ -1058,6 +1060,7 @@ mod hostile {
             })
             .collect();
         assert!(ids.len() > 30, "{ids:?}");
+        assert!(!s.docker.local.installed(), "the fuzz session must not reach a real engine");
         for id in ids {
             for p in &params {
                 if let Err(CommandError::Failed(msg)) = s.execute(id, p) {
