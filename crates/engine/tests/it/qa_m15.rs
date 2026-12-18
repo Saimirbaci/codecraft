@@ -461,6 +461,7 @@ fn profile_a_googletest_test_at_the_caret_and_a_time_range() {
         eprintln!("skipping: cmake, GoogleTest or xctrace is missing");
         return;
     };
+    let _one = crate::XCTRACE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let root = base.join("perf");

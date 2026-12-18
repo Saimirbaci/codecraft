@@ -5,8 +5,7 @@
 //! absolute paths), and Connect an External Agent doing nothing from Find Action.
 #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "support/glyphs.rs"]
-mod glyphs;
+use crate::glyphs;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

@@ -16,8 +16,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use egui::{Key, Modifiers};
-#[path = "support/glyphs.rs"]
-mod glyphs;
+use crate::glyphs;
 
 use egui_kittest::Harness;
 use serde_json::{Value, json};
@@ -488,7 +487,7 @@ fn gallery_m15() {
         ],
     );
     let trace = root.join("trace.xml");
-    std::fs::write(&trace, include_str!("../../profile/tests/fixtures/xctrace-time-profile.xml")).unwrap();
+    std::fs::write(&trace, include_str!("../../../profile/tests/fixtures/xctrace-time-profile.xml")).unwrap();
     let mut h = harness(&root, &base.join("home"), |app| {
         app.session.analysis.editor.on_save.debounce = Duration::ZERO;
     });

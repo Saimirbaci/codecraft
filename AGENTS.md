@@ -84,7 +84,9 @@ on, never a panic.
    worker threads and report through channels the engine drains in `Session::pump()`.
 5. **Tests are the gate.** Every change comes with tests. L0 crates use synthetic inputs and
    fixtures; never depend on the network. Tests that need `cargo`/`rust-analyzer` binaries skip
-   cleanly when they are missing.
+   cleanly when they are missing. Integration tests go in `tests/it/<name>.rs` plus a `mod`
+   line in `tests/it/main.rs` (one test program per crate), never a new `tests/*.rs`: each of
+   those links the whole crate again. Run one file with `cargo test -p <crate> --test it <name>::`.
 6. **The UI is thin and data-driven.** State the control channel may need lives in serde types in
    `workspace`/`engine`; colours come from `ui-egui/src/theme.rs` tokens, never hard-coded.
 

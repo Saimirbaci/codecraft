@@ -2,7 +2,7 @@
 //! notifications, server requests, document sync, cancel, shutdown and stream loss.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::thread;

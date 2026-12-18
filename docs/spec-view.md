@@ -369,11 +369,11 @@ What the plan still leaves open:
 resolution, status, code fingerprints, unspecified-code detection, edits, the agent briefs,
 baseline round-trip and corruption, scaffold, symlinks);
 `cargo test -p codecraft-engine --lib spec_view` (15: scan, resolution, sync, edits, live and
-unsaved code, unspecified items, scaffold, open); `--test spec_agents` (6: capabilities, `waitMs`,
+unsaved code, unspecified items, scaffold, open); `--test it spec_agents::` (6: capabilities, `waitMs`,
 agent edits showing as spec or code changes, agents refused the two agent-starting commands) and
-`--test spec_implement` (4: fake agent CLIs in a real git repository: Implement end to end through
+`--test it spec_implement::` (4: fake agent CLIs in a real git repository: Implement end to end through
 review and accept, Reconcile with an accepted spec edit and the sync that follows, a task-led
-brief, refused requests); `cargo test -p codecraft-ui-egui --test spec_ui` (12: layout under
+brief, refused requests); `cargo test -p codecraft-ui-egui --test it spec_ui::` (12: layout under
 Project, statuses, clicks, editing, unspecified list, the agent menu items, chips and inline
 refusals); `cargo test -p codecraft-workspace` (the lower-left slot). Strict clippy for the touched
 crates, `cargo xtask layers` and `cargo xtask parity` (unchanged: 192/192 core, 407/407 in scope)

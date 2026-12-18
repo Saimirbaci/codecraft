@@ -77,9 +77,9 @@ TEST_P(ParamTest, Even) {\n  EXPECT_EQ(GetParam() % 2, 0);\n}\n\n\n\nTEST(SkipTe
 /// A fake GoogleTest binary: the console and JSON fixtures with paths into `root`.
 fn fake_gtest(dir: &Path, root: &Path, log: &Path) -> PathBuf {
     let fix = |text: &str| text.replace("/proj", &root.display().to_string());
-    let console = write(dir, "fixtures/gtest_console.txt", &fix(include_str!("../src/testing/fixtures/cpp/gtest_console.txt")));
-    let report = write(dir, "fixtures/gtest.json", &fix(include_str!("../src/testing/fixtures/cpp/gtest.json")));
-    let list = write(dir, "fixtures/gtest_list.txt", include_str!("../src/testing/fixtures/cpp/gtest_list.txt"));
+    let console = write(dir, "fixtures/gtest_console.txt", &fix(include_str!("../../src/testing/fixtures/cpp/gtest_console.txt")));
+    let report = write(dir, "fixtures/gtest.json", &fix(include_str!("../../src/testing/fixtures/cpp/gtest.json")));
+    let list = write(dir, "fixtures/gtest_list.txt", include_str!("../../src/testing/fixtures/cpp/gtest_list.txt"));
     script(
         &dir.join("bin/math_tests"),
         &format!(
@@ -162,14 +162,14 @@ fn catch2_doctest_and_boost_reports() {
         &format!(
             "out=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = --out ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n\
              echo 'test cases: 5 | 1 passed | 3 failed | 1 skipped'\ncp '{}' \"$out\"\nexit 1\n",
-            write(&tools, "catch2.xml", include_str!("../src/testing/fixtures/cpp/catch2.xml")).display()
+            write(&tools, "catch2.xml", include_str!("../../src/testing/fixtures/cpp/catch2.xml")).display()
         ),
     );
     let doctest = script(
         &tools.join("doc_tests"),
         &format!(
             "for a in \"$@\"; do case \"$a\" in --out=*) out=\"${{a#--out=}}\";; esac; done\ncp '{}' \"$out\"\nexit 1\n",
-            write(&tools, "doctest.xml", include_str!("../src/testing/fixtures/cpp/doctest.xml")).display()
+            write(&tools, "doctest.xml", include_str!("../../src/testing/fixtures/cpp/doctest.xml")).display()
         ),
     );
     let boost = script(
@@ -177,7 +177,7 @@ fn catch2_doctest_and_boost_reports() {
         &format!(
             "for a in \"$@\"; do case \"$a\" in --log_sink=*) out=\"${{a#--log_sink=}}\";; esac; done\n\
              cp '{}' \"$out\"\necho '*** 2 failures are detected in the test module \"boost_tests\"'\nexit 201\n",
-            write(&tools, "boost.xml", include_str!("../src/testing/fixtures/cpp/boost.xml")).display()
+            write(&tools, "boost.xml", include_str!("../../src/testing/fixtures/cpp/boost.xml")).display()
         ),
     );
     let mut s = open_project(root, &tmp.path().join("home"));
@@ -363,7 +363,7 @@ fn valgrind_memcheck_and_import() {
     let fixture = write(
         tmp.path(),
         "memcheck.xml",
-        &include_str!("../src/cpp/fixtures/memcheck.xml").replace("/proj", &root.display().to_string()),
+        &include_str!("../../src/cpp/fixtures/memcheck.xml").replace("/proj", &root.display().to_string()),
     );
     let mut s = open_project(root, &tmp.path().join("home"));
     // Without Valgrind (and always on macOS) the command explains.
@@ -414,7 +414,7 @@ fn sanitizer_reports_from_run_output() {
     let out = write(
         tmp.path(),
         "asan.txt",
-        &include_str!("../src/cpp/fixtures/asan.txt").replace("main.cpp:", &format!("{}/main.cpp:", root.display())),
+        &include_str!("../../src/cpp/fixtures/asan.txt").replace("main.cpp:", &format!("{}/main.cpp:", root.display())),
     );
     let mut s = open_project(root, &tmp.path().join("home"));
     s.execute("runConfig.create", &json!({ "name": "asan", "kind": "command", "command": format!("cat {}", out.display()) }))

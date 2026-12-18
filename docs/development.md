@@ -17,12 +17,17 @@ The app stores settings and recent projects in `~/Library/Application Support/Co
 
 ```sh
 cargo test --workspace
-cargo test -p codecraft-engine --test panic_hunt      # every command × hostile params
-cargo test -p codecraft-ui-egui --test ui_smoke       # real key events through the app shell
+cargo test -p codecraft-engine --test it panic_hunt::  # every command × hostile params
+cargo test -p codecraft-ui-egui --test it ui_smoke::   # real key events through the app shell
 cargo clippy --workspace --all-targets -- -D warnings
 cargo xtask layers
 cargo xtask parity                                    # regenerate docs/parity-checklist.md
 ```
+
+Integration tests live in `tests/it/` and build as one test program per crate (`it`): add a
+file there and a `mod` line in `tests/it/main.rs`, not a new `tests/*.rs` (each of those links the
+whole crate again: gigabytes of build output and minutes of linking). Dependencies build without
+debug info and incremental compilation is off (`CARGO_INCREMENTAL=1` turns it on for one build).
 
 Tests that need `rust-analyzer` skip themselves when it is not installed. Cargo integration tests
 build tiny offline projects in temp dirs.

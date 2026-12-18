@@ -2,7 +2,7 @@
 //! items and code actions round-trip untouched (including the server's `data`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-mod common;
+use crate::common;
 
 use codecraft_lsp::ServerEvent;
 use codecraft_lsp::lsp_types::{Position, Range};

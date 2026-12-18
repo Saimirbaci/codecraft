@@ -68,8 +68,7 @@ fn names(list: &Value) -> Vec<String> {
     list.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap_or("").to_string()).collect()
 }
 
-/// One Instruments recording at a time.
-static XCTRACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use crate::XCTRACE;
 
 /// A library whose test burns ~2 s in `spin` early and in `churn` late.
 const HOT_LIB: &str = "#[inline(never)]\npub fn spin(n: u64) -> u64 {\n    let mut x = 1u64;\n    for i in 0..n {\n        x = x.wrapping_mul(6364136223846793005).wrapping_add(i);\n    }\n    x\n}\n\n#[inline(never)]\npub fn churn(n: u64) -> u64 {\n    let mut x = 7u64;\n    for i in 0..n {\n        x ^= x.rotate_left(5).wrapping_add(i);\n    }\n    x\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn hot_test() {\n        let a = super::spin(std::hint::black_box(400_000_000));\n        let b = super::churn(std::hint::black_box(400_000_000));\n        assert_ne!(a ^ b, 1);\n    }\n\n    #[test]\n    fn other_test() {}\n}\n";
