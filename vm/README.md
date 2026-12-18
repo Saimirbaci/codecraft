@@ -82,8 +82,11 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
 }
 ```
 
-- Memory is only used as the guest touches it and is given back when freed.
-- Published ports bind to `127.0.0.1` (and `::1`) unless `publish_on_all_interfaces` is true.
+- Memory is only used as the guest touches it and is given back when freed; when the VM has been
+  quiet for ~15 s the guest drops its file caches so that memory goes back to macOS too.
+- Published ports bind to `127.0.0.1` (and `::1`) unless `publish_on_all_interfaces` is true. A
+  host port already used by another program (OrbStack, Docker Desktop, a dev server) fails the
+  start like Docker: `Bind for 127.0.0.1:8080 failed: port is already allocated`.
 - Bind mounts work for paths under the shares, at the same paths as on the host.
 - `host.docker.internal` reaches services on the host's loopback.
 - Sandboxing agents: `"network_egress": false` makes the VM offline (pre-pull images first);
@@ -131,5 +134,8 @@ tests that need a VM skip cleanly when it is unavailable.
   `ccengine logs daemon` the host side, `ccengine logs provision` the first-start image build.
 - A pull hangs with the engine's `docker-credential-osxkeychain` on `PATH`: macOS is asking for
   keychain access for that new binary; answer the dialog.
+- `docker run -p …` fails with `port is already allocated`: something on the host (another
+  container engine, a dev server) holds that port; `lsof -nP -iTCP:<port> -sTCP:LISTEN` shows what.
+  A container stopped for this reason after a restart is named in `ccengine status` (last error).
 - Start fails right after an upgrade: `ccengine shutdown && ccengine start` (the agent is
   reloaded on every boot; the system image is rebuilt automatically when its version changes).
