@@ -32,5 +32,10 @@ fn missing_library_is_an_error_not_a_crash() {
         Ok(_) => panic!("loading from a missing directory must fail"),
         Err(e) => e,
     };
-    assert!(matches!(err, VmmError::Library(_)), "{err}");
+    if cfg!(all(target_env = "musl", target_feature = "crt-static")) {
+        // A static binary cannot load any library and says so before trying.
+        assert!(matches!(err, VmmError::Unsupported(_)), "{err}");
+    } else {
+        assert!(matches!(err, VmmError::Library(_)), "{err}");
+    }
 }

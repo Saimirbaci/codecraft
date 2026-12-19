@@ -1,6 +1,4 @@
-//! `ccengine`: command-line front end of the CodeCraft container engine.
-
-mod tools;
+//! `ccengine` on macOS and Linux hosts (see `main.rs`).
 
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -19,6 +17,8 @@ use codecraft_engine_proto::control::{ControlRequest, Status};
 use codecraft_engine_proto::paths::EnginePaths;
 use codecraft_engine_proto::splice;
 use codecraft_engine_proto::wire::{self, FrameKind, Request, Response};
+
+use crate::tools;
 
 const USAGE: &str = "\
 ccengine: the CodeCraft container engine (a Docker-compatible engine in a lightweight VM)
@@ -44,7 +44,7 @@ USAGE: ccengine <command> [options]
   version
 ";
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(paths) = EnginePaths::from_env() else {
         eprintln!("ccengine: no home directory (set HOME or CODECRAFT_ENGINE_HOME)");
@@ -430,9 +430,8 @@ fn cmd_doctor(paths: &EnginePaths) -> Result<(), String> {
     check("codecraft-vmm", vmm.exists(), "run vm/scripts/install.sh");
     check("codecraft-engined", daemon_binary(paths).exists(), "run vm/scripts/install.sh");
     check("guest agent", paths.guest_agent().exists(), "run vm/scripts/install.sh");
-    if cfg!(target_os = "linux") {
-        check("/dev/kvm", std::path::Path::new("/dev/kvm").exists(), "enable KVM; add yourself to the kvm group");
-    }
+    let host = codecraft_engine_proto::host::check();
+    check("host supports the VM", host.is_ok(), host.as_ref().err().map_or("", String::as_str));
     if vmm.exists() {
         match Command::new(&vmm).arg("--check").arg("--lib-dir").arg(paths.lib_dir()).output() {
             Ok(out) if out.status.success() => {

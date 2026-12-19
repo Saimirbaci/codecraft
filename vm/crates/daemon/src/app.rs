@@ -1,20 +1,4 @@
-//! `codecraft-engined`: the CodeCraft container engine daemon.
-//!
-//! Owns `~/.codecraft/engine/docker.sock` (Docker Engine API) and `engine.sock` (control),
-//! starts the VM on the first Docker API connection, forwards published ports, serves egress and
-//! DNS to the guest, and stops the VM after `idle_timeout_secs` with nothing running.
-//!
-//! Usually started by `ccengine start` (detached, logging to `logs/daemon.log`); run it in a
-//! terminal with `codecraft-engined` to watch it. SIGTERM/SIGINT stop the VM cleanly and exit.
-
-mod api;
-mod engine;
-mod hostsvc;
-mod log;
-mod ports;
-mod provision;
-mod server;
-mod sys;
+//! The daemon on macOS and Linux hosts (see `main.rs`).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -28,6 +12,7 @@ use codecraft_engine_proto::config::EngineConfig;
 use codecraft_engine_proto::paths::EnginePaths;
 
 use crate::engine::Engine;
+use crate::{hostsvc, log, server, sys};
 
 /// Stops the VM, removes the sockets and exits the process.
 pub fn shutdown(engine: &Arc<Engine>) -> ! {
@@ -38,7 +23,7 @@ pub fn shutdown(engine: &Arc<Engine>) -> ! {
     std::process::exit(0)
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     if std::env::args().any(|a| a == "--version") {
         println!("codecraft-engined {ENGINE_VERSION}");
         return ExitCode::SUCCESS;

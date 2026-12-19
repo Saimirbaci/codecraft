@@ -82,10 +82,12 @@ impl Default for EngineConfig {
 }
 
 /// Shares that make bind mounts work like Docker Desktop / OrbStack: the home directory and the
-/// temp directories tools put test fixtures in.
+/// temp directories tools put test fixtures in. A home the guest needs for itself (`/root` when
+/// the engine runs as root on a Linux server) is not shared: it would make the default config
+/// invalid; share another directory in `shares` instead.
 pub fn default_shares(home: Option<&str>) -> Vec<Share> {
     let mut shares = Vec::new();
-    if let Some(home) = home.filter(|h| h.starts_with('/') && *h != "/") {
+    if let Some(home) = home.filter(|h| h.starts_with('/') && *h != "/" && !is_reserved_guest_path(h)) {
         shares.push(Share::new(home));
     }
     if cfg!(target_os = "macos") {
@@ -238,6 +240,13 @@ mod tests {
         assert_eq!(shares.first().map(|s| s.guest_path()), Some("/Users/me"));
         assert!(default_shares(Some("/")).iter().all(|s| s.host_path != "/"));
         assert!(default_shares(None).iter().all(|s| s.host_path != "/Users/me"));
+        // Running as root on Linux: /root is the guest's own; the defaults stay valid.
+        for home in ["/root", "/root/", "/etc"] {
+            let shares = default_shares(Some(home));
+            assert!(shares.iter().all(|s| !s.host_path.starts_with(home.trim_end_matches('/'))), "{home}");
+            let c = EngineConfig { shares, ..EngineConfig::default() };
+            assert_eq!(c.validate(), Ok(()), "{home}");
+        }
     }
 
     #[test]

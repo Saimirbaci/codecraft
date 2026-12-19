@@ -12,9 +12,12 @@ path = "src/main.rs"
 
 [dependencies]
 codecraft-engine-proto.workspace = true
-codecraft-vmm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# The engine runs on Unix hosts only; elsewhere the binary just says so.
+[target.'cfg(unix)'.dependencies]
+codecraft-vmm.workspace = true
 libc.workspace = true
 sha2 = "0.10"
 

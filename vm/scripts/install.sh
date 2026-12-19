@@ -15,7 +15,13 @@ case "$(uname -m)" in
   *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
 
-cargo build --release --manifest-path "$here/Cargo.toml" -p codecraft-vmm -p codecraft-engined -p ccengine
+# codecraft-vmm dlopens libkrun: on a musl host (Alpine) link the host binaries dynamically.
+host_rustflags=${RUSTFLAGS:-}
+case "$(rustc -vV | sed -n 's/host: //p')" in
+  *-musl) host_rustflags="$host_rustflags -C target-feature=-crt-static" ;;
+esac
+RUSTFLAGS="$host_rustflags" cargo build --release --manifest-path "$here/Cargo.toml" \
+  -p codecraft-vmm -p codecraft-engined -p ccengine
 
 if ! rustup target list --installed 2>/dev/null | grep -qx "$guest_target"; then
   rustup target add "$guest_target"

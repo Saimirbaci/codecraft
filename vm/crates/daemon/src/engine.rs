@@ -228,6 +228,9 @@ impl Engine {
         if !paths.guest_agent().exists() {
             return Err(format!("guest agent missing: {} (run vm/scripts/install.sh)", paths.guest_agent().display()));
         }
+        // A host that cannot run the VM (no usable /dev/kvm, an Intel Mac) fails here with a
+        // message, not later with a hypervisor error from inside codecraft-vmm.
+        codecraft_engine_proto::host::check()?;
         if provision::needs_provisioning(paths) {
             self.set_state(VmState::Provisioning);
             log!("building the system image (first start)");
