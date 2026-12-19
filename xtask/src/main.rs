@@ -15,7 +15,11 @@
 //!   (`version.rs`, docs/release.md).
 //! - `update-keygen`, `update-pack` create the release signing key and pack a payload with its
 //!   signed manifest for self-update (`update.rs`, docs/release.md › Updates).
+//! - `clean-target [<dir>] [--dry-run] [--keep-hours N] [--max-age-days N] [--lockfile <path>]`
+//!   prunes stale units, old incremental caches and interrupted builds from a target dir while
+//!   keeping what the current build uses (`clean.rs`).
 
+mod clean;
 mod icon;
 mod package;
 mod sign;
@@ -52,8 +56,9 @@ fn main() -> ExitCode {
         "version" => version::run(&root, &rest),
         "update-keygen" => update::keygen(&root, &rest),
         "update-pack" => update::pack(&rest),
+        "clean-target" => clean::run(&root, &rest),
         _ => Err("usage: cargo xtask <layers|catalog|parity|bundle|dmg|notarize|package-linux|package-deb|package-windows|\
-                  package-windows-installer|version|update-keygen|update-pack> \
+                  package-windows-installer|version|update-keygen|update-pack|clean-target> \
                   [--release] [--dry-run] [--sign <identity>] [--profile <notarytool profile>]"
             .to_string()),
     };

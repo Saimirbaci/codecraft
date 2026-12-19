@@ -29,6 +29,13 @@ file there and a `mod` line in `tests/it/main.rs`, not a new `tests/*.rs` (each 
 whole crate again: gigabytes of build output and minutes of linking). Dependencies build without
 debug info and incremental compilation is off (`CARGO_INCREMENTAL=1` turns it on for one build).
 
+Target dirs grow with every dependency or feature change (cargo never removes a superseded unit).
+`cargo xtask clean-target [<dir>] --dry-run` lists what is stale (units replaced by a newer build
+of the same thing, older package versions and packages gone from `Cargo.lock` after
+`--max-age-days` (14), interrupted builds, older incremental caches) and its size; without
+`--dry-run` it removes them. Nothing built in the last `--keep-hours` (24) is touched, and what
+the current build uses stays, so the next build does not start from scratch as after `cargo clean`.
+
 Tests that need `rust-analyzer` skip themselves when it is not installed. Cargo integration tests
 build tiny offline projects in temp dirs.
 
