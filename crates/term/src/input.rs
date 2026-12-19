@@ -104,6 +104,12 @@ pub fn parse_key(s: &str) -> Option<(Key, Mods)> {
 }
 
 /// The bytes for a key press. `app_cursor` is DECCKM (application cursor keys).
+///
+/// Alt alone on the line-editing keys sends what shells bind by default, as iTerm2, VS Code and
+/// macOS Terminal (Option as Meta) do: Alt+Left `ESC b` (backward-word), Alt+Right `ESC f`
+/// (forward-word), Alt+Backspace `ESC DEL` (backward-kill-word), Alt+Delete `ESC d` (kill-word).
+/// readline and zle leave xterm's `CSI 1;3D` unbound. Alt with other modifiers keeps the xterm
+/// form (`Shift+Alt+Left` is `CSI 1;4D`).
 pub fn encode_key(key: Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
     const ESC: u8 = 0x1b;
     let with_meta = |mut bytes: Vec<u8>| {
@@ -126,7 +132,11 @@ pub fn encode_key(key: Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
             format!("\x1b[{n};{}~", mods.param()).into_bytes()
         }
     };
+    let alt_only = mods.alt && !mods.ctrl && !mods.shift;
     Some(match key {
+        Key::Left if alt_only => vec![ESC, b'b'],
+        Key::Right if alt_only => vec![ESC, b'f'],
+        Key::Delete if alt_only => vec![ESC, b'd'],
         Key::Char(c) => {
             if mods.ctrl {
                 with_meta(vec![ctrl_byte(c)?])
@@ -176,6 +186,18 @@ pub fn encode_key(key: Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
             };
             csi_tilde(code)
         }
+    })
+}
+
+/// The bytes for Cmd (alone) + `key` on macOS, where Cmd edits the shell's line as in iTerm2,
+/// VS Code and JetBrains terminals: Cmd+Left `Ctrl+A` (line start), Cmd+Right `Ctrl+E` (line
+/// end), Cmd+Backspace `Ctrl+U` (delete to line start). `None`: the key is an IDE shortcut.
+pub fn encode_cmd_key(key: Key) -> Option<Vec<u8>> {
+    Some(match key {
+        Key::Left => vec![0x01],
+        Key::Right => vec![0x05],
+        Key::Backspace => vec![0x15],
+        _ => return None,
     })
 }
 
@@ -290,6 +312,33 @@ mod tests {
         let (k, m) = parse_key("Ctrl++").unwrap();
         assert_eq!((k, m.ctrl), (Key::Char('+'), true));
         assert!(encode_key(k, m, false).is_none(), "Ctrl++ has no control character");
+    }
+
+    #[test]
+    fn alt_and_cmd_line_editing_keys() {
+        // Alt alone: the word motions shells bind by default, in either cursor-key mode.
+        assert_eq!(key("Alt+Left"), b"\x1bb");
+        assert_eq!(key("Alt+Right"), b"\x1bf");
+        assert_eq!(key("Alt+Backspace"), b"\x1b\x7f");
+        assert_eq!(key("Alt+Delete"), b"\x1bd");
+        let alt = Mods { alt: true, ..Mods::NONE };
+        assert_eq!(encode_key(Key::Left, alt, true).unwrap(), b"\x1bb");
+        assert_eq!(encode_key(Key::Right, alt, true).unwrap(), b"\x1bf");
+        // With other modifiers the xterm forms stay.
+        assert_eq!(key("Shift+Alt+Left"), b"\x1b[1;4D");
+        assert_eq!(key("Ctrl+Alt+Right"), b"\x1b[1;7C");
+        assert_eq!(key("Ctrl+Alt+Delete"), b"\x1b[3;7~");
+        assert_eq!(key("Alt+Up"), b"\x1b[1;3A");
+        // Plain arrows still follow DECCKM.
+        assert_eq!(key("Left"), b"\x1b[D");
+        assert_eq!(encode_key(Key::Left, Mods::NONE, true).unwrap(), b"\x1bOD");
+        assert_eq!(encode_key(Key::Right, Mods::NONE, true).unwrap(), b"\x1bOC");
+        // Cmd (macOS): line start, line end, delete to line start; other keys stay IDE shortcuts.
+        assert_eq!(encode_cmd_key(Key::Left).unwrap(), vec![0x01]);
+        assert_eq!(encode_cmd_key(Key::Right).unwrap(), vec![0x05]);
+        assert_eq!(encode_cmd_key(Key::Backspace).unwrap(), vec![0x15]);
+        assert!(encode_cmd_key(Key::Up).is_none());
+        assert!(encode_cmd_key(Key::Char('c')).is_none());
     }
 
     #[test]

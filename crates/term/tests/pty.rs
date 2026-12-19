@@ -250,3 +250,70 @@ fn a_missing_program_is_an_error() {
     assert!(err.is_err());
     assert!(!Path::new("/no/such/program").exists());
 }
+
+/// Alt/Option and Cmd line-editing keys, as encoded for the PTY, edit a real shell's command line.
+fn line_editing_in(program: &str, args: &[&str]) {
+    if !Path::new(program).exists() {
+        eprintln!("skipping: {program} not installed");
+        return;
+    }
+    let t = spawn(program, args, 80, 24);
+    let alt = Mods { alt: true, ..Mods::NONE };
+    let cmd = |k: Key| String::from_utf8(codecraft_term::encode_cmd_key(k).unwrap()).unwrap();
+    let has_line = |s: &Screen, want: &str| s.text().lines().any(|l| l.trim_end() == want);
+    // Emacs keymap regardless of $EDITOR (zsh picks vi mode when it mentions vi).
+    if program.ends_with("zsh") {
+        t.send_text("bindkey -e\r");
+    } else {
+        t.send_text("set -o emacs\r");
+    }
+    t.send_text("echo READY\r");
+    wait_screen(&t, "the shell", |s| has_line(s, "READY"));
+
+    // Alt+Left: back one word, then insert.
+    t.send_text("echo one two");
+    assert!(t.send_key(Key::Left, alt));
+    t.send_text("X\r");
+    wait_screen(&t, "Alt+Left", |s| has_line(s, "one Xtwo"));
+
+    // Cmd+Left (line start), then Alt+Right twice (forward two words), then insert.
+    t.send_text("echo one two");
+    t.send_text(&cmd(Key::Left));
+    assert!(t.send_key(Key::Right, alt));
+    assert!(t.send_key(Key::Right, alt));
+    t.send_text("Z\r");
+    // bash stops at the end of a word, zsh at the start of the next one.
+    wait_screen(&t, "Alt+Right", |s| has_line(s, "oneZ two") || has_line(s, "one Ztwo"));
+
+    // Alt+Backspace deletes the word before the cursor; Cmd+Right goes back to the end.
+    t.send_text("echo aaa bbb");
+    t.send_text(&cmd(Key::Left));
+    t.send_text(&cmd(Key::Right));
+    assert!(t.send_key(Key::Backspace, alt));
+    t.send_text("ccc\r");
+    wait_screen(&t, "Alt+Backspace", |s| has_line(s, "aaa ccc"));
+
+    // Alt+Delete deletes the word after the cursor (` ddd` from after `echo`).
+    t.send_text("echo ddd eee");
+    t.send_text(&cmd(Key::Left));
+    assert!(t.send_key(Key::Right, alt));
+    assert!(t.send_key(Key::Delete, alt));
+    t.send_text(" fff\r");
+    wait_screen(&t, "Alt+Delete", |s| has_line(s, "fff eee"));
+
+    // Cmd+Backspace deletes to the line start.
+    t.send_text("garbage words");
+    t.send_text(&cmd(Key::Backspace));
+    t.send_text("echo CLEARED\r");
+    wait_screen(&t, "Cmd+Backspace", |s| has_line(s, "CLEARED"));
+}
+
+#[test]
+fn option_and_cmd_keys_edit_the_zsh_line() {
+    line_editing_in("/bin/zsh", &["-f"]);
+}
+
+#[test]
+fn option_and_cmd_keys_edit_the_bash_line() {
+    line_editing_in("/bin/bash", &["--norc", "--noprofile", "-i"]);
+}
