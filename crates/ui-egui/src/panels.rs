@@ -47,6 +47,7 @@ fn icon(tw: ToolWindowId) -> &'static str {
         ToolWindowId::Zig => "Ƶ",
         ToolWindowId::TypeScript => "TS",
         ToolWindowId::Spec => "📋",
+        ToolWindowId::PiCore => "π",
     }
 }
 
@@ -395,6 +396,7 @@ fn tool_window(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, tw: ToolWin
         ToolWindowId::Git => crate::vcs_panels::show_git(ui, s, st),
         ToolWindowId::Bookmarks => crate::bookmarks_panel::show_bookmarks(ui, s, st),
         ToolWindowId::Spec => crate::spec_panel::show(ui, s, st),
+        ToolWindowId::PiCore => crate::picore_panel::show(ui, s, st),
         ToolWindowId::Todo => crate::bookmarks_panel::show_todo(ui, s, st),
         ToolWindowId::Coverage => crate::testing_panel::show_coverage(ui, s, st),
         ToolWindowId::Hierarchy => crate::refactor_ui::show_hierarchy(ui, s, st),

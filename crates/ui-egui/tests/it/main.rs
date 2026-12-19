@@ -35,6 +35,7 @@ mod inspections_ui;
 mod misc_ui;
 mod notebook_ui;
 mod pane_grid_ui;
+mod picore_ui;
 mod profiler_pp_ui;
 mod profiler_ui;
 mod project_windows_ui;

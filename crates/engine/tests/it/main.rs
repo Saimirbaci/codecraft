@@ -39,6 +39,7 @@ mod debugger_values;
 mod debugger_views;
 mod docker_api;
 mod docker_engine;
+mod picore;
 mod hot_exit;
 mod ide_server;
 mod inspections;
