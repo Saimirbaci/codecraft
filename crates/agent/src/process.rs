@@ -190,6 +190,7 @@ pub(crate) fn read_lines(r: impl Read, mut f: impl FnMut(String) -> bool) {
 
 /// Run an agent CLI headless: stdout lines go through the backend's parser.
 pub fn spawn_cli(req: &CliRequest, events: Sender<AgentEvent>) -> Result<AgentProcess> {
+    crate::cli::prepare(req)?;
     let cmd = build_command(req);
     let sp = spawn(cmd, false, events.clone())?;
     let mut parser = StreamParser::new(req.backend, &req.cwd);

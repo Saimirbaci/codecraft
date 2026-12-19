@@ -42,7 +42,7 @@ fn print_config_for_every_client() {
     let (_t, root) = tmpdir();
     let dir = project(&root);
     let exe = PathBuf::from(CLI).canonicalize().unwrap().display().to_string();
-    for client in ["claude", "codex", "gemini", "cursor", "grok", "json"] {
+    for client in ["claude", "codex", "gemini", "cursor", "grok", "prime", "deepseek", "json"] {
         let out = cli(&root).args(["mcp", "--print-config", client, dir.to_str().unwrap()]).output().unwrap();
         assert!(out.status.success(), "{client}: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -55,6 +55,10 @@ fn print_config_for_every_client() {
                 assert!(text.contains("[mcp_servers.codecraft]") && text.contains("codex mcp add codecraft"), "{text}")
             }
             "grok" => assert!(text.starts_with("grok mcp add --scope project codecraft -- "), "{text}"),
+            "prime" => assert!(text.starts_with("prime-agent mcp add codecraft -- "), "{text}"),
+            "deepseek" => {
+                assert!(text.contains("@deepseek-ai/dsh-mcp-client") && text.contains("cordis.patch.yml"), "{text}")
+            }
             _ => {
                 let body: String = text.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
                 let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{client}: {e}: {text}"));
@@ -73,7 +77,7 @@ fn print_config_for_every_client() {
     assert!(text.trim_end().ends_with(&format!("mcp {} --allow run", dir.display())), "{text}");
     let bad = cli(&root).args(["mcp", "--print-config", "vim"]).output().unwrap();
     assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("claude, codex, gemini, cursor, grok, json"));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("claude, codex, gemini, cursor, grok, prime, deepseek, json"));
     let bad = cli(&root).args(["mcp", "--print-config", "claude", "/definitely/not/here"]).output().unwrap();
     assert!(!bad.status.success());
     let bad = cli(&root)

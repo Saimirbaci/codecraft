@@ -696,7 +696,7 @@ fn connect_snippets_cover_every_client() {
     assert_eq!(v["running"], true);
     assert_eq!(v["port"], port);
     let ids: Vec<&str> = v["clients"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["claude", "codex", "gemini", "cursor", "grok", "json"]);
+    assert_eq!(ids, ["claude", "codex", "gemini", "cursor", "grok", "prime", "deepseek", "json"]);
     for c in v["clients"].as_array().unwrap() {
         let ide = c["ide"].as_str().unwrap();
         assert!(ide.contains("--ide"), "{ide}");

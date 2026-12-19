@@ -242,7 +242,8 @@ with Agent*. The row then carries a chip such as `Implement · reviewing` that o
 | The agent is told | The requirement, the design outline, its tasks, the code already linked, and to: make the smallest change, put `// spec: REQ-n` above every function and test it adds or changes, add tests, tick finished tasks, touch nothing else under `specs/`, run the tests, and say what is left open | The requirement, which items changed (modified, removed, newly linked), the linked code, and to: read the change (`git log` and `git diff` are available), start its answer with `Classification: refactor\|violation\|evolution\|addition`, edit only files under `specs/` (evolution: reword the requirement, keeping its id and EARS form; addition: append a requirement with the next free number), and never edit code |
 | Comes back as | A diff of code, tests and `tasks.md` | Nothing for a refactor or a violation (the answer says what to do); a diff of `specs/…` for an evolution or an addition |
 
-- **Defaults.** The first installed agent (Claude Code, Codex, Grok, Antigravity, in that order) and
+- **Defaults.** The first installed agent (Claude Code, Codex, Grok, Antigravity, Prime Agent, DeepSeek Harness, in that
+  order) and
   **review mode**: the agent works in a git worktree that carries your uncommitted changes, and
   nothing reaches the project until you accept a file in the diff. That needs a git repository with
   a commit; without one the view says so (`mode: "auto"` or `"ask"` on the command skips the

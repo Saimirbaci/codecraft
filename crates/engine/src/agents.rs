@@ -1,4 +1,5 @@
-//! Coding-agent jobs (Claude Code, Codex, Grok, Antigravity): launching, the activity feed, Ask-mode
+//! Coding-agent jobs (Claude Code, Codex, Grok, Antigravity, Prime Agent, DeepSeek Harness):
+//! launching, the activity feed, Ask-mode
 //! approvals over ACP, and review of worktree changes. OWNED BY the agents track.
 //!
 //! - **Auto**: the CLI runs headless in the project with its permission bypass; files it changes
@@ -784,10 +785,18 @@ fn sandbox_wrapper(job: &mut Job) -> Result<(PathBuf, Vec<String>), CommandError
     Ok(light.wrap(&policy))
 }
 
-/// Shown when a headless agent can't be given CodeCraft's tools on its command line (Grok).
+/// Shown when a headless agent can't be given CodeCraft's tools on its command line (Grok,
+/// Antigravity, Prime Agent).
 fn user_config_mcp_hint(backend: Backend) -> String {
     let (name, add) = match backend {
         Backend::Antigravity => ("Antigravity (agy)", "agy mcp add codecraft-ide -- codecraft-cli mcp --ide"),
+        // Prime Agent hands a stdio server only the variables named with `--env CHILD=SOURCE`.
+        Backend::Prime => (
+            "Prime Agent",
+            "prime-agent mcp add codecraft-ide --env CODECRAFT_IDE_PORT=CODECRAFT_IDE_PORT \
+             --env CODECRAFT_IDE_LOCK_DIR=CODECRAFT_IDE_LOCK_DIR --env CODECRAFT_JOB=CODECRAFT_JOB \
+             --env CODECRAFT_JOB_KEY=CODECRAFT_JOB_KEY -- codecraft-cli mcp --ide",
+        ),
         _ => ("Grok", "grok mcp add codecraft-ide -- codecraft-cli mcp --ide"),
     };
     format!(

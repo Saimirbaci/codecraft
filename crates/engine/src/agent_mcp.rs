@@ -174,11 +174,13 @@ pub fn resolve_bridge(
             args.job = from_env(ENV_JOB).and_then(|j| j.trim().parse::<u64>().ok());
         }
         if args.port == 0 {
-            let dir = args.lock_dir.clone().or_else(codecraft_mcp::lockfile::default_lock_dir).ok_or(
-                "no CodeCraft IDE found: no lock directory (~/.claude/ide); pass --port",
-            )?;
-            let (port, _) = codecraft_mcp::lockfile::find_for_dir(&dir, crate::ide_server::IDE_NAME, cwd)
-                .ok_or_else(|| {
+            let dir = args
+                .lock_dir
+                .clone()
+                .or_else(codecraft_mcp::lockfile::default_lock_dir)
+                .ok_or("no CodeCraft IDE found: no lock directory (~/.claude/ide); pass --port")?;
+            let (port, _) =
+                codecraft_mcp::lockfile::find_for_dir(&dir, crate::ide_server::IDE_NAME, cwd).ok_or_else(|| {
                     format!(
                         "no running CodeCraft has a project that contains {}; open it in CodeCraft, or pass --port",
                         cwd.display()
@@ -301,11 +303,23 @@ pub enum ClientKind {
     Grok,
     /// The `mcpServers` JSON most clients read.
     Json,
+    /// Prime Agent (`prime-agent mcp add`).
+    Prime,
+    /// DeepSeek Harness (a `dsh-mcp-client` row in a profile's `cordis.patch.yml`).
+    DeepSeek,
 }
 
 impl ClientKind {
-    pub const ALL: [ClientKind; 6] =
-        [ClientKind::Claude, ClientKind::Codex, ClientKind::Gemini, ClientKind::Cursor, ClientKind::Grok, ClientKind::Json];
+    pub const ALL: [ClientKind; 8] = [
+        ClientKind::Claude,
+        ClientKind::Codex,
+        ClientKind::Gemini,
+        ClientKind::Cursor,
+        ClientKind::Grok,
+        ClientKind::Prime,
+        ClientKind::DeepSeek,
+        ClientKind::Json,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -315,6 +329,8 @@ impl ClientKind {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
             Self::Json => "json",
+            Self::Prime => "prime",
+            Self::DeepSeek => "deepseek",
         }
     }
 
@@ -326,6 +342,8 @@ impl ClientKind {
             Self::Cursor => "Cursor",
             Self::Grok => "Grok",
             Self::Json => "Any MCP client (JSON)",
+            Self::Prime => "Prime Agent",
+            Self::DeepSeek => "DeepSeek Harness",
         }
     }
 
@@ -334,6 +352,8 @@ impl ClientKind {
         let s = match s.as_str() {
             "claude-code" | "claudecode" => "claude",
             "gemini-cli" => "gemini",
+            "prime-agent" => "prime",
+            "dsh" => "deepseek",
             other => other,
         };
         Self::ALL.into_iter().find(|k| k.id() == s)
@@ -408,7 +428,8 @@ pub fn client_config(client: ClientKind, server: &ServerCommand) -> String {
             )
         }
         ClientKind::Gemini => {
-            let file = if server.user_scope { "~/.gemini/settings.json" } else { ".gemini/settings.json in the project" };
+            let file =
+                if server.user_scope { "~/.gemini/settings.json" } else { ".gemini/settings.json in the project" };
             format!("# {file} (merge into \"mcpServers\"):\n{}", servers(false))
         }
         ClientKind::Cursor => {
@@ -420,6 +441,32 @@ pub fn client_config(client: ClientKind, server: &ServerCommand) -> String {
             format!("grok mcp add{scope} {name} -- {cmd}")
         }
         ClientKind::Json => servers(true),
+        ClientKind::Prime => {
+            // Prime keeps MCP servers per user only. The IDE entry passes the environment of the
+            // jobs CodeCraft starts through (a stdio server gets only the variables named here).
+            let env = if server.user_scope {
+                [ENV_IDE_PORT, ENV_IDE_LOCK_DIR, ENV_JOB, ENV_JOB_KEY]
+                    .iter()
+                    .map(|k| format!(" --env {k}={k}"))
+                    .collect()
+            } else {
+                String::new()
+            };
+            format!("prime-agent mcp add {name}{env} -- {cmd}")
+        }
+        ClientKind::DeepSeek => {
+            let mut config = serde_json::Map::new();
+            config.insert("serverName".into(), json!(name));
+            config.insert("transport".into(), json!("stdio"));
+            config.insert("command".into(), json!(server.command));
+            config.insert("args".into(), json!(server.args));
+            format!(
+                "# $DSH_HOME/profiles/<profile>/cordis.patch.yml (DSH_HOME defaults to ~/.dsh; append to the list):\n\
+                 - insert:\n    - id: {id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config: {config}",
+                id = json!(format!("{name}-mcp")),
+                config = Value::Object(config),
+            )
+        }
     }
 }
 
@@ -446,7 +493,9 @@ pub fn connect_snippets(s: &Session) -> Value {
         None => ide_bridge_server(&exe.display().to_string(), false),
     };
     let headless = match (&cli, &project) {
-        (Some(c), Some(p)) => Some(headless_server(&c.display().to_string(), &p.display().to_string(), "run,debug,profile")),
+        (Some(c), Some(p)) => {
+            Some(headless_server(&c.display().to_string(), &p.display().to_string(), "run,debug,profile"))
+        }
         _ => None,
     };
     let clients: Vec<Value> = ClientKind::ALL
@@ -464,9 +513,9 @@ pub fn connect_snippets(s: &Session) -> Value {
         "The IDE entry reaches the CodeCraft window whose project holds the agent's working directory; this IDE's \
          Agent Access policy and approval prompts apply."
             .to_string(),
-        "Built-in Claude Code and Codex jobs get CodeCraft's tools without this. Grok's and Antigravity's headless \
-         modes read MCP servers only from their own config (`grok mcp add`, `agy mcp add`): add the entry once and \
-         their jobs use it (tagged with the job)."
+        "Built-in Claude Code, Codex and DeepSeek Harness jobs get CodeCraft's tools without this. Grok's, \
+         Antigravity's and Prime Agent's headless modes read MCP servers only from their own config (`grok mcp add`, \
+         `agy mcp add`, `prime-agent mcp add`): add the entry once and their jobs use it (tagged with the job)."
             .to_string(),
     ];
     if headless.is_none() {
@@ -596,7 +645,8 @@ mod tests {
             ENV_IDE_LOCK_DIR => Some("/locks".to_string()),
             _ => None,
         };
-        let t = resolve_bridge(BridgeArgs { discover: true, ..BridgeArgs::default() }, &env, Path::new("/wt/3")).unwrap();
+        let t =
+            resolve_bridge(BridgeArgs { discover: true, ..BridgeArgs::default() }, &env, Path::new("/wt/3")).unwrap();
         assert_eq!((t.args.port, t.args.job), (4555, Some(3)));
         assert_eq!(t.args.lock_dir.as_deref(), Some(Path::new("/locks")));
         let tag = client_tag(&t);
@@ -620,9 +670,16 @@ mod tests {
             client_config(ClientKind::Claude, &h),
             "claude mcp add codecraft -- '/opt/Code Craft/codecraft-cli' mcp /w/app --allow run,debug"
         );
-        assert_eq!(client_config(ClientKind::Claude, &ide), "claude mcp add --scope user codecraft-ide -- /usr/bin/codecraft-cli mcp --ide");
+        assert_eq!(
+            client_config(ClientKind::Claude, &ide),
+            "claude mcp add --scope user codecraft-ide -- /usr/bin/codecraft-cli mcp --ide"
+        );
         let codex = client_config(ClientKind::Codex, &h);
-        assert!(codex.contains("[mcp_servers.codecraft]") && codex.contains(r#"args = ["mcp", "/w/app", "--allow", "run,debug"]"#), "{codex}");
+        assert!(
+            codex.contains("[mcp_servers.codecraft]")
+                && codex.contains(r#"args = ["mcp", "/w/app", "--allow", "run,debug"]"#),
+            "{codex}"
+        );
         assert!(codex.starts_with("codex mcp add codecraft -- "));
         for k in [ClientKind::Gemini, ClientKind::Cursor, ClientKind::Json] {
             let text = client_config(k, &h);
@@ -632,8 +689,30 @@ mod tests {
             assert_eq!(v["mcpServers"]["codecraft"]["args"][1], "/w/app");
         }
         assert!(client_config(ClientKind::Gemini, &ide).contains("~/.gemini/settings.json"));
-        assert_eq!(client_config(ClientKind::Grok, &ide), "grok mcp add codecraft-ide -- /usr/bin/codecraft-cli mcp --ide");
+        assert_eq!(
+            client_config(ClientKind::Grok, &ide),
+            "grok mcp add codecraft-ide -- /usr/bin/codecraft-cli mcp --ide"
+        );
         assert!(client_config(ClientKind::Grok, &h).starts_with("grok mcp add --scope project codecraft -- "));
+        assert_eq!(
+            client_config(ClientKind::Prime, &ide),
+            "prime-agent mcp add codecraft-ide --env CODECRAFT_IDE_PORT=CODECRAFT_IDE_PORT \
+             --env CODECRAFT_IDE_LOCK_DIR=CODECRAFT_IDE_LOCK_DIR --env CODECRAFT_JOB=CODECRAFT_JOB \
+             --env CODECRAFT_JOB_KEY=CODECRAFT_JOB_KEY -- /usr/bin/codecraft-cli mcp --ide"
+        );
+        assert_eq!(
+            client_config(ClientKind::Prime, &h),
+            "prime-agent mcp add codecraft -- '/opt/Code Craft/codecraft-cli' mcp /w/app --allow run,debug"
+        );
+        let dsh = client_config(ClientKind::DeepSeek, &h);
+        assert!(dsh.contains("cordis.patch.yml") && dsh.contains("@deepseek-ai/dsh-mcp-client"), "{dsh}");
+        let row: Value =
+            serde_json::from_str(dsh.lines().last().unwrap().trim().strip_prefix("config: ").unwrap()).unwrap();
+        assert_eq!(row["serverName"], "codecraft");
+        assert_eq!(row["command"], "/opt/Code Craft/codecraft-cli");
+        assert_eq!(row["args"][1], "/w/app");
+        assert_eq!(ClientKind::parse("prime-agent"), Some(ClientKind::Prime));
+        assert_eq!(ClientKind::parse("dsh"), Some(ClientKind::DeepSeek));
         assert_eq!(ide_bridge_server("/A/codecraft", false).args, ["--mcp-bridge", "--ide"]);
         assert_eq!(shell_word("it's"), "'it'\\''s'");
         for k in ClientKind::ALL {

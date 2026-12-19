@@ -1,7 +1,7 @@
 //! CodeCraft coding-agent backends (L0, no workspace deps).
 //!
-//! - [`backend`]: which agent CLIs exist (Claude Code, Codex, Grok, Antigravity), found on an enriched
-//!   `PATH` because GUI apps start with a minimal one.
+//! - [`backend`]: which agent CLIs exist (Claude Code, Codex, Grok, Antigravity, Prime Agent,
+//!   DeepSeek Harness), found on an enriched `PATH` because GUI apps start with a minimal one.
 //! - [`cli`] + [`parse`] + [`process`]: run a CLI headless and turn its JSON stream into the
 //!   common [`AgentEvent`] model.
 //! - [`acp`]: a client for the Agent Client Protocol (JSON-RPC 2.0 over the agent's stdio), used

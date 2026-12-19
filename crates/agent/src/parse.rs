@@ -10,6 +10,17 @@
 //!   `turn.failed`, `error`.
 //! - Antigravity (`agy -p … --output-format stream-json`): `init` (conversation id), `step_update`
 //!   (`agent_response` text deltas; `tool` steps going ACTIVE then DONE), `result`.
+//! - Prime Agent (`prime-agent -p --mode json`): `session` (id, cwd), `agent_start`,
+//!   `turn_start`, `message_start|update|end` (assistant `text_delta`s in `assistantMessageEvent`;
+//!   finished messages with `text`, `thinking` and `toolCall` blocks, `stopReason`,
+//!   `errorMessage`, `usage.cost.total`; `toolResult` messages), `tool_execution_start|end`,
+//!   `turn_end`, `auto_retry_start|end` around a provider retry, and `agent_end` (more than once
+//!   when a retry runs). There is no final event: the process exit ends the run.
+//! - DeepSeek Harness (`dsh --profile headless --json`): `session` (sessionId), `status`
+//!   (turn/step start and end; `turn_end` carries the turn's `reason`), `text` and `thinking`
+//!   (committed per step, not per token), `tool_call` (callId, tool, input), `tool_result`
+//!   (callId, status `completed`|`error`, result), `final` (reason, answer) and `error` (a failure
+//!   outside a turn, with no `final`).
 //!
 //! Every parser tolerates unknown lines: non-JSON becomes [`AgentEvent::Log`], unknown JSON is
 //! ignored.
@@ -36,11 +47,37 @@ pub struct StreamParser {
     session_seen: bool,
     /// Antigravity tool steps already reported as started (a step is updated more than once).
     open_steps: HashSet<u64>,
+    /// Tool call id → the files a multi-file patch (`apply_patch`) changes.
+    pending_patches: HashMap<String, Vec<(PathBuf, ChangeKind)>>,
+    /// Prime Agent reports a tool call twice (its execution and the message that holds it).
+    tools_started: HashSet<String>,
+    tools_finished: HashSet<String>,
+    /// Prime Agent: the current assistant message's text already arrived as deltas.
+    streamed: bool,
+    /// Prime Agent: a provider retry is running (its `agent_end` is not the run's end).
+    retrying: bool,
+    /// Prime Agent: the cost of the run's assistant messages so far.
+    cost: f64,
+    /// DeepSeek Harness: the failure was already reported (as an `Error`).
+    error_reported: bool,
 }
 
 impl StreamParser {
     pub fn new(backend: Backend, cwd: &Path) -> Self {
-        Self { backend, cwd: cwd.to_path_buf(), pending_edits: HashMap::new(), session_seen: false, open_steps: HashSet::new() }
+        Self {
+            backend,
+            cwd: cwd.to_path_buf(),
+            pending_edits: HashMap::new(),
+            session_seen: false,
+            open_steps: HashSet::new(),
+            pending_patches: HashMap::new(),
+            tools_started: HashSet::new(),
+            tools_finished: HashSet::new(),
+            streamed: false,
+            retrying: false,
+            cost: 0.0,
+            error_reported: false,
+        }
     }
 
     /// Parse one line of output.
@@ -60,6 +97,8 @@ impl StreamParser {
             Backend::Claude | Backend::Grok => self.anthropic(&v, &mut out),
             Backend::Codex => self.codex(&v, &mut out),
             Backend::Antigravity => self.antigravity(&v, &mut out),
+            Backend::Prime => self.prime(&v, &mut out),
+            Backend::DeepSeek => self.deepseek(&v, &mut out),
         }
         out
     }
@@ -89,9 +128,15 @@ impl StreamParser {
 
     fn tool_result(&mut self, id: &str, ok: bool, output: String, out: &mut Vec<AgentEvent>) {
         let edit = self.pending_edits.remove(id);
+        let patch = self.pending_patches.remove(id);
         out.push(AgentEvent::ToolResult { id: id.to_string(), ok, output });
         if ok && let Some(path) = edit {
             out.push(AgentEvent::FileChanged { path, kind: ChangeKind::Modified });
+        }
+        if ok {
+            for (path, kind) in patch.unwrap_or_default() {
+                out.push(AgentEvent::FileChanged { path, kind });
+            }
         }
     }
 
@@ -371,6 +416,202 @@ impl StreamParser {
         }
     }
 
+    // ------------------------------------------------------------------ Prime Agent
+
+    fn prime(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
+        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+            "session" => self.session(v.get("id").and_then(Value::as_str), out),
+            "message_start" => self.streamed = false,
+            "message_update" => {
+                let Some(ev) = v.get("assistantMessageEvent") else { return };
+                if ev.get("type").and_then(Value::as_str) == Some("text_delta") {
+                    let text = ev.get("delta").and_then(Value::as_str).unwrap_or("");
+                    if !text.is_empty() {
+                        self.streamed = true;
+                        out.push(AgentEvent::TextDelta { text: text.to_string() });
+                    }
+                }
+            }
+            "message_end" => {
+                if let Some(m) = v.get("message") {
+                    self.prime_message(m, out);
+                }
+            }
+            "tool_execution_start" => {
+                let id = v.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                let name = v.get("toolName").and_then(Value::as_str).unwrap_or("tool");
+                let args = v.get("args").cloned().unwrap_or(Value::Null);
+                self.prime_tool_start(id, name, &args, out);
+            }
+            "tool_execution_end" => {
+                let id = v.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                let ok = !v.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                let result = v.get("result");
+                let output = output_text(result.and_then(|r| r.get("content")).or(result));
+                self.prime_tool_end(id, ok, output, out);
+            }
+            "auto_retry_start" => {
+                self.retrying = true;
+                let attempt = v.get("attempt").and_then(Value::as_u64).unwrap_or(1);
+                let max = v.get("maxAttempts").and_then(Value::as_u64).unwrap_or(attempt);
+                let why = v.get("errorMessage").and_then(Value::as_str).unwrap_or("an error");
+                out.push(AgentEvent::Log {
+                    line: format!("Retrying after {} (attempt {attempt} of {max})", truncate(why, 300)),
+                });
+            }
+            "auto_retry_end" => self.retrying = false,
+            "agent_end" => {
+                if self.retrying {
+                    return;
+                }
+                // The last assistant message says how the run ended.
+                let last = v
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.iter().rev().find(|m| m.get("role").and_then(Value::as_str) == Some("assistant")));
+                let stop = last.and_then(|m| m.get("stopReason")).and_then(Value::as_str).unwrap_or("");
+                let is_error = matches!(stop, "error" | "aborted");
+                if is_error {
+                    let msg = last
+                        .and_then(|m| m.get("errorMessage"))
+                        .and_then(Value::as_str)
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or(if stop == "aborted" { "the run was aborted" } else { "the run failed" });
+                    out.push(AgentEvent::Error { message: msg.to_string() });
+                }
+                let cost = std::mem::take(&mut self.cost);
+                out.push(AgentEvent::Result {
+                    is_error,
+                    cost_usd: (cost > 0.0).then_some(cost),
+                    duration_ms: None,
+                    text: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn prime_message(&mut self, m: &Value, out: &mut Vec<AgentEvent>) {
+        match m.get("role").and_then(Value::as_str).unwrap_or("") {
+            "assistant" => {
+                if let Some(c) = m.pointer("/usage/cost/total").and_then(Value::as_f64)
+                    && c.is_finite()
+                    && c > 0.0
+                {
+                    self.cost += c;
+                }
+                let streamed = std::mem::take(&mut self.streamed);
+                for item in m.get("content").and_then(Value::as_array).into_iter().flatten() {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") if !streamed => {
+                            let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                            if !text.trim().is_empty() {
+                                out.push(AgentEvent::Text { text: text.to_string() });
+                            }
+                        }
+                        Some("toolCall") => {
+                            let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                            let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let args = item.get("arguments").cloned().unwrap_or(Value::Null);
+                            self.prime_tool_start(id, name, &args, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "toolResult" => {
+                let id = m.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                let ok = !m.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                self.prime_tool_end(id, ok, output_text(m.get("content")), out);
+            }
+            _ => {}
+        }
+    }
+
+    fn prime_tool_start(&mut self, id: &str, name: &str, args: &Value, out: &mut Vec<AgentEvent>) {
+        if id.is_empty() || self.tools_started.insert(id.to_string()) {
+            self.tool_use(id, name, args, out);
+        }
+    }
+
+    fn prime_tool_end(&mut self, id: &str, ok: bool, output: String, out: &mut Vec<AgentEvent>) {
+        if id.is_empty() || self.tools_finished.insert(id.to_string()) {
+            self.tool_result(id, ok, output, out);
+        }
+    }
+
+    // ------------------------------------------------------------------ DeepSeek Harness
+
+    fn deepseek(&mut self, v: &Value, out: &mut Vec<AgentEvent>) {
+        match v.get("type").and_then(Value::as_str).unwrap_or("") {
+            "session" => self.session(v.get("sessionId").and_then(Value::as_str), out),
+            "text" => {
+                let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+                if !text.trim().is_empty() {
+                    out.push(AgentEvent::Text { text: text.to_string() });
+                }
+            }
+            "tool_call" => {
+                let id = v.get("callId").and_then(Value::as_str).unwrap_or("");
+                let tool = v.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                let input = v.get("input").cloned().unwrap_or(Value::Null);
+                if tool == "apply_patch" {
+                    let text = input.get("input").and_then(Value::as_str).or_else(|| input.as_str()).unwrap_or("");
+                    let files = patch_files(text, &self.cwd);
+                    let names: Vec<String> = files
+                        .iter()
+                        .map(|(p, _)| crate::event::display_path(&p.to_string_lossy(), &self.cwd))
+                        .collect();
+                    self.pending_patches.insert(id.to_string(), files);
+                    out.push(AgentEvent::ToolUse {
+                        id: id.to_string(),
+                        tool: tool.to_string(),
+                        summary: format!("Editing {}", truncate(&names.join(", "), 140)),
+                        input,
+                    });
+                } else {
+                    self.tool_use(id, tool, &input, out);
+                }
+            }
+            "tool_result" => {
+                let id = v.get("callId").and_then(Value::as_str).unwrap_or("");
+                let ok = v.get("status").and_then(Value::as_str) == Some("completed");
+                let mut output = output_text(v.get("result"));
+                if output.is_empty()
+                    && let Some(e) = v.pointer("/error/message").and_then(Value::as_str)
+                {
+                    output = truncate(e, MAX_LOG_CHARS);
+                }
+                self.tool_result(id, ok, output, out);
+            }
+            "status" => {
+                if v.get("phase").and_then(Value::as_str) == Some("turn_end")
+                    && let Some(msg) = deepseek_failure(v.get("reason"))
+                {
+                    self.error_reported = true;
+                    out.push(AgentEvent::Error { message: msg });
+                }
+            }
+            "final" => {
+                let reason = v.get("reason");
+                let completed = reason.and_then(|r| r.get("kind")).and_then(Value::as_str) == Some("completed");
+                // The answer was already streamed as `text`; a failure not yet reported says why.
+                let text = if completed || self.error_reported {
+                    None
+                } else {
+                    Some(deepseek_failure(reason).unwrap_or_else(|| "the run ended without finishing its turn".into()))
+                };
+                out.push(AgentEvent::Result { is_error: !completed, cost_usd: None, duration_ms: None, text });
+            }
+            "error" => {
+                let msg = v.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+                self.error_reported = true;
+                out.push(AgentEvent::Error { message: msg.to_string() });
+            }
+            _ => {}
+        }
+    }
+
     fn antigravity_tool(&mut self, step: &Value, out: &mut Vec<AgentEvent>) {
         let Some(index) = step.get("step_index").and_then(Value::as_u64) else { return };
         let id = format!("step-{index}");
@@ -397,6 +638,54 @@ impl StreamParser {
         let output = if ok { String::new() } else { format!("tool {state}") };
         self.tool_result(&id, ok, output, out);
     }
+}
+
+/// Why a DeepSeek Harness turn failed (`None` when it completed): its `reason` is
+/// `{kind: completed|aborted|error, error?: {message, code}}`.
+fn deepseek_failure(reason: Option<&Value>) -> Option<String> {
+    let reason = reason?;
+    let kind = reason.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "completed" => None,
+        "aborted" => Some("the run was aborted".into()),
+        _ => {
+            let msg = reason.pointer("/error/message").and_then(Value::as_str).unwrap_or("the run failed");
+            Some(match reason.pointer("/error/code").and_then(Value::as_str) {
+                Some(code) if !code.is_empty() => format!("{code}: {msg}"),
+                _ => msg.to_string(),
+            })
+        }
+    }
+}
+
+/// The files a Codex-style patch (`*** Add File: p`, `*** Update File: p`, `*** Delete File: p`,
+/// `*** Move to: p`) changes, resolved against `cwd`.
+fn patch_files(patch: &str, cwd: &Path) -> Vec<(PathBuf, ChangeKind)> {
+    let mut out: Vec<(PathBuf, ChangeKind)> = Vec::new();
+    for line in patch.lines() {
+        let Some(rest) = line.trim_end().strip_prefix("*** ") else { continue };
+        let (kind, path) = if let Some(p) = rest.strip_prefix("Add File:") {
+            (ChangeKind::Added, p)
+        } else if let Some(p) = rest.strip_prefix("Update File:") {
+            (ChangeKind::Modified, p)
+        } else if let Some(p) = rest.strip_prefix("Delete File:") {
+            (ChangeKind::Deleted, p)
+        } else if let Some(p) = rest.strip_prefix("Move to:") {
+            (ChangeKind::Added, p)
+        } else {
+            continue;
+        };
+        let path = path.trim();
+        if path.is_empty() || out.len() >= 1000 {
+            continue;
+        }
+        let p = PathBuf::from(path);
+        let p = if p.is_absolute() { p } else { cwd.join(p) };
+        if !out.iter().any(|(q, _)| *q == p) {
+            out.push((p, kind));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -513,11 +802,126 @@ not json at all
             ev.last(),
             Some(&AgentEvent::Result { is_error: false, cost_usd: None, duration_ms: Some(1500), text: None })
         );
-        let failed = parse_all(
-            Backend::Antigravity,
-            r#"{"event":"result","result":{"status":"FAILED","response":"quota"}}"#,
+        let failed =
+            parse_all(Backend::Antigravity, r#"{"event":"result","result":{"status":"FAILED","response":"quota"}}"#);
+        assert!(
+            matches!(failed.last(), Some(AgentEvent::Result { is_error: true, text: Some(t), .. }) if t == "quota")
         );
-        assert!(matches!(failed.last(), Some(AgentEvent::Result { is_error: true, text: Some(t), .. }) if t == "quota"));
+    }
+
+    #[test]
+    fn prime_stream() {
+        let ev = parse_all(Backend::Prime, include_str!("../tests/fixtures/prime_tools.synthetic.jsonl"));
+        assert_eq!(ev.first(), Some(&AgentEvent::Session { id: "01a2909b-0000-7000-8000-000000000001".into() }));
+        // Deltas stream the text; the finished message does not repeat it, a non-streamed one does.
+        let deltas: String = ev
+            .iter()
+            .filter_map(|e| if let AgentEvent::TextDelta { text } = e { Some(text.as_str()) } else { None })
+            .collect();
+        assert_eq!(deltas, "Looking at it.");
+        assert!(!ev.contains(&AgentEvent::Text { text: "Looking at it.".into() }));
+        assert!(ev.contains(&AgentEvent::Text { text: "Done: x is 2.".into() }));
+        // Each tool once, although the message and the execution both report it.
+        assert_eq!(ev.iter().filter(|e| matches!(e, AgentEvent::ToolUse { id, .. } if id == "call_1")).count(), 1);
+        assert_eq!(ev.iter().filter(|e| matches!(e, AgentEvent::ToolResult { id, .. } if id == "call_1")).count(), 1);
+        assert!(ev.iter().any(
+            |e| matches!(e, AgentEvent::ToolUse { summary, .. } if summary == "Running Python: print(open('a.py').read())")
+        ));
+        assert!(ev.contains(&AgentEvent::ToolResult { id: "call_1".into(), ok: true, output: "x = 1\n".into() }));
+        assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolUse { summary, .. } if summary == "Editing a.py")));
+        assert_eq!(
+            ev.iter().filter(|e| matches!(e, AgentEvent::FileChanged { .. })).collect::<Vec<_>>(),
+            [&AgentEvent::FileChanged { path: "/proj/a.py".into(), kind: ChangeKind::Modified }]
+        );
+        assert_eq!(
+            ev.last(),
+            Some(&AgentEvent::Result { is_error: false, cost_usd: Some(0.75), duration_ms: None, text: None })
+        );
+    }
+
+    #[test]
+    fn prime_auth_failure_after_a_retry() {
+        // Recorded from prime-agent 0.10.10 with an expired key (digest trimmed).
+        let ev = parse_all(Backend::Prime, include_str!("../tests/fixtures/prime_auth_error.jsonl"));
+        assert!(matches!(ev.first(), Some(AgentEvent::Session { .. })));
+        assert!(ev.iter().any(|e| matches!(e, AgentEvent::Log { line } if line.starts_with("Retrying after 401"))));
+        // The `agent_end` before the retry is not the run's end: one result, a failure.
+        let results: Vec<&AgentEvent> = ev.iter().filter(|e| matches!(e, AgentEvent::Result { .. })).collect();
+        assert_eq!(results, [&AgentEvent::Result { is_error: true, cost_usd: None, duration_ms: None, text: None }]);
+        assert_eq!(
+            ev.iter().filter(|e| matches!(e, AgentEvent::Error { .. })).collect::<Vec<_>>(),
+            [&AgentEvent::Error { message: "401 API key expired.".into() }]
+        );
+        assert!(!ev.iter().any(|e| matches!(e, AgentEvent::Text { .. } | AgentEvent::TextDelta { .. })));
+    }
+
+    #[test]
+    fn deepseek_stream() {
+        let ev = parse_all(Backend::DeepSeek, include_str!("../tests/fixtures/dsh_tools.synthetic.jsonl"));
+        assert_eq!(
+            ev.first(),
+            Some(&AgentEvent::Session { id: "session-00000000-0000-4000-8000-000000000001".into() })
+        );
+        assert!(ev.contains(&AgentEvent::Text { text: "Reading a.py.".into() }));
+        assert!(!ev.iter().any(|e| matches!(e, AgentEvent::Text { text } if text.contains("first"))), "no thinking");
+        assert!(ev.iter().any(|e| matches!(e, AgentEvent::ToolUse { summary, .. } if summary == "Reading a.py")));
+        assert!(ev.contains(&AgentEvent::ToolResult { id: "call_0".into(), ok: true, output: "x = 1\n".into() }));
+        assert!(ev.contains(&AgentEvent::FileChanged { path: "/proj/a.py".into(), kind: ChangeKind::Modified }));
+        assert!(
+            ev.iter().any(|e| matches!(e, AgentEvent::ToolUse { summary, .. } if summary == "Editing b.py, old.py"))
+        );
+        assert!(ev.contains(&AgentEvent::FileChanged { path: "/proj/b.py".into(), kind: ChangeKind::Added }));
+        assert!(ev.contains(&AgentEvent::FileChanged { path: "/proj/old.py".into(), kind: ChangeKind::Deleted }));
+        assert!(
+            ev.iter().any(|e| matches!(e, AgentEvent::ToolUse { summary, .. } if summary == "Running `pytest -q`"))
+        );
+        assert!(ev.iter().any(
+            |e| matches!(e, AgentEvent::ToolResult { id, ok: false, output } if id == "call_3" && output.contains("sandbox"))
+        ));
+        assert_eq!(
+            ev.last(),
+            Some(&AgentEvent::Result { is_error: false, cost_usd: None, duration_ms: None, text: None })
+        );
+    }
+
+    #[test]
+    fn deepseek_auth_failure() {
+        // Recorded from dsh 0.3.0-rc.4 without an API key.
+        let ev = parse_all(Backend::DeepSeek, include_str!("../tests/fixtures/dsh_auth_error.jsonl"));
+        assert!(matches!(ev.first(), Some(AgentEvent::Session { id }) if id.starts_with("session-")));
+        let errors: Vec<&AgentEvent> = ev.iter().filter(|e| matches!(e, AgentEvent::Error { .. })).collect();
+        assert_eq!(errors.len(), 1);
+        assert!(
+            matches!(errors[0], AgentEvent::Error { message } if message.starts_with("AUTH: Authentication Fails"))
+        );
+        assert_eq!(
+            ev.last(),
+            Some(&AgentEvent::Result { is_error: true, cost_usd: None, duration_ms: None, text: None })
+        );
+        // A failure outside a turn: an `error` line and no `final`.
+        let ev = parse_all(Backend::DeepSeek, r#"{"type":"error","message":"unknown option '--bogus'"}"#);
+        assert_eq!(ev, [AgentEvent::Error { message: "unknown option '--bogus'".into() }]);
+        // A `final` without a terminal turn is a failure that says so.
+        let ev = parse_all(Backend::DeepSeek, r#"{"type":"final","sessionId":"s","reason":null,"text":""}"#);
+        assert!(matches!(ev.last(), Some(AgentEvent::Result { is_error: true, text: Some(_), .. })));
+        let ev = parse_all(Backend::DeepSeek, r#"{"type":"final","reason":{"kind":"aborted"},"text":""}"#);
+        assert!(
+            matches!(ev.last(), Some(AgentEvent::Result { is_error: true, text: Some(t), .. }) if t.contains("aborted"))
+        );
+    }
+
+    #[test]
+    fn patch_files_are_read_defensively() {
+        let cwd = Path::new("/p");
+        assert_eq!(
+            patch_files(
+                "*** Update File: src/a.rs\n*** Move to: src/b.rs\n*** Update File: src/a.rs\n*** Add File:\n",
+                cwd
+            ),
+            [(PathBuf::from("/p/src/a.rs"), ChangeKind::Modified), (PathBuf::from("/p/src/b.rs"), ChangeKind::Added)]
+        );
+        assert!(patch_files("", cwd).is_empty());
+        assert!(patch_files("***", cwd).is_empty());
     }
 
     #[test]
@@ -535,6 +939,15 @@ not json at all
             r#"{"type":"item.completed","item":null}"#,
             r#"{"type":"tool_result","tool_id":null}"#,
             r#"{"type":"result","stats":"x"}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall"},5],"usage":{"cost":{"total":"x"}}}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":7}}"#,
+            r#"{"type":"tool_execution_end","result":5,"isError":"no"}"#,
+            r#"{"type":"agent_end","messages":"x"}"#,
+            r#"{"type":"auto_retry_start","attempt":-1}"#,
+            r#"{"type":"tool_call","tool":"apply_patch","input":{"input":5}}"#,
+            r#"{"type":"tool_result","status":null,"error":7}"#,
+            r#"{"type":"status","phase":"turn_end","reason":[]}"#,
+            r#"{"type":"final","reason":{"kind":5,"error":"x"}}"#,
             "\u{0}\u{1b}[31m",
         ];
         for b in Backend::ALL {

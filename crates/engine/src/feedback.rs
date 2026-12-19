@@ -21,7 +21,7 @@ pub const TOGGLE_SHORTCUT: &str = "Alt+Shift+Cmd+F";
 pub const DEFAULT_COLOR: &str = "#ef4444";
 
 /// Backends offered when track D's `agent.backends` is not available.
-pub const FALLBACK_BACKENDS: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
+pub const FALLBACK_BACKENDS: [&str; 6] = ["claude", "codex", "grok", "antigravity", "prime", "deepseek"];
 
 pub const MODES: [&str; 3] = ["auto", "ask", "review"];
 
@@ -974,6 +974,8 @@ fn backend_label(id: &str) -> String {
         "codex" => "Codex".into(),
         "grok" => "Grok".into(),
         "antigravity" => "Antigravity".into(),
+        "prime" => "Prime Agent".into(),
+        "deepseek" => "DeepSeek Harness".into(),
         other => other.to_string(),
     }
 }

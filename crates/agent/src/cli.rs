@@ -1,13 +1,20 @@
 //! Command lines for running each agent CLI headless (flags verified against each CLI's `--help`
-//! on the development machine: claude 2.1, codex-cli 0.162, grok 1.0.41, agy 1.4.7).
+//! on the development machine: claude 2.1, codex-cli 0.162, grok 1.0.41, agy 1.4.7,
+//! prime-agent 0.10.10, dsh 0.3.0-rc.4).
 //!
 //! MCP servers (CodeCraft's tools) reach each CLI the way it documents: Claude Code
-//! `--mcp-config`, Codex `-c mcp_servers.…`. Grok's headless mode reads MCP servers only from its
-//! config files (`~/.grok/config.toml`, `.grok/config.toml`; its `GROK_CONFIG` overlay may not add
-//! servers) and Antigravity (`agy`) only from `agy mcp add` (it has no per-run flag), so they get
-//! none: the user registers CodeCraft once (`grok mcp add …` / `agy mcp add …`, printed by
+//! `--mcp-config`, Codex `-c mcp_servers.…`, DeepSeek Harness a `--patch` overlay file inserting
+//! `dsh-mcp-client` rows ([`prepare`] writes it). Grok's headless mode reads MCP servers only from
+//! its config files (`~/.grok/config.toml`, `.grok/config.toml`; its `GROK_CONFIG` overlay may not
+//! add servers), Antigravity (`agy`) only from `agy mcp add` and Prime Agent only from
+//! `prime-agent mcp add` (neither has a per-run flag), so they get none: the user registers
+//! CodeCraft once (`grok mcp add …` / `agy mcp add …` / `prime-agent mcp add …`, printed by
 //! CodeCraft) and the job's environment ([`CliRequest::env`]) tells that server which IDE and job
 //! it is for.
+//!
+//! Permissions: Prime Agent's print mode never asks (it has no approval flags), so every run is
+//! unattended; DeepSeek Harness keeps its default `workspace-write` sandbox and stops asking with
+//! `--approval-policy never`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,17 +51,35 @@ pub struct CliRequest {
 /// How a backend's headless (Auto/Review) runs get MCP servers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpSupport {
-    /// On the command line (Claude Code, Codex).
+    /// On the command line (Claude Code, Codex, DeepSeek Harness).
     Flags,
-    /// Only from the user's own configuration (Grok, Antigravity).
+    /// Only from the user's own configuration (Grok, Antigravity, Prime Agent).
     UserConfig,
 }
 
 pub fn mcp_support(backend: Backend) -> McpSupport {
     match backend {
-        Backend::Claude | Backend::Codex => McpSupport::Flags,
-        Backend::Grok | Backend::Antigravity => McpSupport::UserConfig,
+        Backend::Claude | Backend::Codex | Backend::DeepSeek => McpSupport::Flags,
+        Backend::Grok | Backend::Antigravity | Backend::Prime => McpSupport::UserConfig,
     }
+}
+
+/// The DeepSeek Harness patch file for `req`'s MCP servers (`None`: no servers or another CLI).
+/// [`prepare`] writes it.
+fn dsh_patch_path(req: &CliRequest) -> Option<PathBuf> {
+    (req.backend == Backend::DeepSeek && !req.mcp_servers.is_empty())
+        .then(|| crate::mcp::dsh_patch_path(&req.mcp_servers))
+}
+
+/// Files a request's command line names, written before it is spawned (DeepSeek Harness's MCP
+/// patch overlay).
+pub fn prepare(req: &CliRequest) -> crate::Result<()> {
+    if dsh_patch_path(req).is_some() {
+        crate::mcp::write_dsh_patch(&req.mcp_servers).map_err(|e| {
+            crate::AgentError::Protocol(format!("cannot write the DeepSeek Harness MCP configuration: {e}"))
+        })?;
+    }
+    Ok(())
 }
 
 /// A prompt that no argument parser mistakes for a flag.
@@ -137,11 +162,45 @@ pub fn args(req: &CliRequest) -> Vec<String> {
                 push(id);
             }
         }
+        Backend::Prime => {
+            // Print mode has no approval prompts, so `bypass` needs no flag.
+            push("-p");
+            push("--mode");
+            push("json");
+            push("--cwd");
+            push(&req.cwd.to_string_lossy());
+            if let Some(id) = &req.resume {
+                push("--resume");
+                push(id);
+            }
+            push("--");
+            push(&req.prompt);
+        }
+        Backend::DeepSeek => {
+            // Launcher flags first; the first one it doesn't know starts the app's arguments.
+            push("--profile");
+            push("headless");
+            if let Some(patch) = dsh_patch_path(req) {
+                push("--patch");
+                push(&patch.to_string_lossy());
+            }
+            push("--json");
+            if req.bypass {
+                push("--approval-policy");
+                push("never");
+            }
+            if let Some(id) = &req.resume {
+                push("--session-id");
+                push(id);
+            }
+            push(&prompt);
+        }
     }
     a
 }
 
-/// A ready-to-spawn command: program, args, working directory, `PATH` and environment.
+/// A ready-to-spawn command: program, args, working directory, `PATH` and environment. Call
+/// [`prepare`] first: the command may name files it writes.
 pub fn build_command(req: &CliRequest) -> Command {
     let mut cmd = match &req.wrapper {
         Some((wrapper, before)) => {
@@ -251,9 +310,58 @@ mod tests {
     }
 
     #[test]
+    fn prime_args() {
+        assert_eq!(args(&req(Backend::Prime)), ["-p", "--mode", "json", "--cwd", "/w", "--", "fix it"]);
+        let mut r = req(Backend::Prime);
+        r.resume = Some("01a2-s".into());
+        r.bypass = false;
+        r.prompt = "-rf everything".into();
+        r.mcp_servers = vec![bridge()];
+        assert_eq!(
+            args(&r),
+            ["-p", "--mode", "json", "--cwd", "/w", "--resume", "01a2-s", "--", "-rf everything"],
+            "no approval flag to drop, no MCP flag, and `--` keeps a dash prompt a message"
+        );
+        assert_eq!(mcp_support(Backend::Prime), McpSupport::UserConfig);
+    }
+
+    #[test]
+    fn deepseek_args() {
+        assert_eq!(
+            args(&req(Backend::DeepSeek)),
+            ["--profile", "headless", "--json", "--approval-policy", "never", "fix it"]
+        );
+        let mut r = req(Backend::DeepSeek);
+        r.resume = Some("session-1".into());
+        r.bypass = false;
+        r.prompt = "--help".into();
+        assert_eq!(args(&r), ["--profile", "headless", "--json", "--session-id", "session-1", " --help"]);
+    }
+
+    #[test]
+    fn deepseek_gets_mcp_servers_through_a_patch_file() {
+        assert_eq!(mcp_support(Backend::DeepSeek), McpSupport::Flags);
+        let mut r = req(Backend::DeepSeek);
+        r.mcp_servers = vec![bridge()];
+        let a = args(&r);
+        assert_eq!(&a[..3], ["--profile", "headless", "--patch"], "launcher flags before the app's");
+        assert_eq!(&a[4..], ["--json", "--approval-policy", "never", "fix it"]);
+        let path = PathBuf::from(&a[3]);
+        prepare(&r).unwrap();
+        let patch: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(patch[0]["insert"][0]["config"]["serverName"], "codecraft");
+        assert_eq!(patch[0]["insert"][0]["config"]["env"]["CODECRAFT_JOB_KEY"], "k");
+        // Other CLIs need nothing written.
+        let mut other = req(Backend::Prime);
+        other.mcp_servers = vec![bridge()];
+        assert!(prepare(&other).is_ok());
+    }
+
+    #[test]
     fn a_wrapper_runs_the_cli_inside_it() {
         let mut r = req(Backend::Claude);
-        r.wrapper = Some((PathBuf::from("/usr/bin/sandbox-exec"), vec!["-p".into(), "(version 1)".into(), "--".into()]));
+        r.wrapper =
+            Some((PathBuf::from("/usr/bin/sandbox-exec"), vec!["-p".into(), "(version 1)".into(), "--".into()]));
         let cmd = build_command(&r);
         assert_eq!(cmd.get_program(), "/usr/bin/sandbox-exec");
         let a: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();

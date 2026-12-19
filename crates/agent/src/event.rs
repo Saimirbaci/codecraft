@@ -146,8 +146,11 @@ pub fn describe_tool(tool: &str, input: &Value, cwd: &Path) -> String {
         | "replace_file_content"
         | "multi_replace_file_content" => format!("Editing {}", path()),
         "write" | "write_file" | "write_to_file" | "create" | "create_file" => format!("Writing {}", path()),
-        "bash" | "run_shell_command" | "run_command" | "shell" | "run_terminal_cmd" | "execute" | "exec" | "terminal" => {
-            let cmd = command_text(input.get("command").or_else(|| input.get("cmd")).or_else(|| input.get("commandline"))).unwrap_or_default();
+        "bash" | "run_shell_command" | "run_command" | "shell" | "run_terminal_cmd" | "execute" | "exec"
+        | "terminal" => {
+            let cmd =
+                command_text(input.get("command").or_else(|| input.get("cmd")).or_else(|| input.get("commandline")))
+                    .unwrap_or_default();
             format!("Running `{}`", clean_command(&cmd))
         }
         "grep" | "search_file_content" | "search" | "grep_search" => {
@@ -167,6 +170,12 @@ pub fn describe_tool(tool: &str, input: &Value, cwd: &Path) -> String {
         "webfetch" | "web_fetch" => format!("Fetching {}", truncate(s(input, &["url", "prompt"]), 100)),
         "task" | "agent" => format!("Starting a helper agent: {}", truncate(s(input, &["description"]), 100)),
         "todowrite" | "write_todos" | "update_plan" => "Updating the task list".into(),
+        // Prime Agent's Python REPL; DeepSeek Harness's programmatic tool calls.
+        "ipython" | "python" | "run_code" => {
+            let code = s(input, &["code"]);
+            let first = code.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
+            if first.is_empty() { "Running Python".into() } else { format!("Running Python: {}", truncate(first, 100)) }
+        }
         _ => format!("Using {tool}"),
     }
 }
@@ -234,6 +243,11 @@ mod tests {
         assert_eq!(describe_tool("Bash", &json!({"command": "cd /p && cargo test"}), cwd), "Running `cargo test`");
         assert_eq!(describe_tool("run_shell_command", &json!({"command": "ls -la"}), cwd), "Running `ls -la`");
         assert_eq!(describe_tool("Mystery", &json!(null), cwd), "Using Mystery");
+        assert_eq!(
+            describe_tool("ipython", &json!({"code": "# look\nprint(open('a').read())\nx = 1"}), cwd),
+            "Running Python: print(open('a').read())"
+        );
+        assert_eq!(describe_tool("ipython", &json!({}), cwd), "Running Python");
         assert_eq!(clean_command("/bin/zsh -lc 'cargo build'"), "cargo build");
         assert_eq!(command_text(Some(&json!(["git", "status"]))).as_deref(), Some("git status"));
     }
