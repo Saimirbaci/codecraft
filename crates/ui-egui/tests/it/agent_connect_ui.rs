@@ -42,7 +42,7 @@ fn connect_an_external_agent_window() {
     assert!(h.query_by_label("Connect an External Agent").is_some());
     assert!(h.query_by_label("This IDE").is_some());
     let clients = h.state().ui.agent.connect.as_ref().unwrap()["clients"].as_array().unwrap().len();
-    assert_eq!(clients, 6);
+    assert_eq!(clients, 8);
     h.get_by_label("Codex").click();
     h.run_steps(2);
     assert_eq!(h.state().ui.agent.connect_client, "codex");

@@ -87,7 +87,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "runConfig.generate",
             "Generate Run Configurations",
             None,
-            "{agent?: \"claude\"|\"codex\"|\"grok\"|\"antigravity\", mode?: \"ask\"|\"auto\" (default ask)} — open Edit \
+            "{agent?: \"claude\"|\"codex\"|\"grok\"|\"antigravity\"|\"prime\"|\"deepseek\", mode?: \"ask\"|\"auto\" (default ask)} — open Edit \
              Configurations and propose configurations for the project's entry points (Cargo binaries, \
              Django/FastAPI/Flask/Streamlit apps, `__main__` packages, CMake/Meson/Zig executables, sources with \
              main(), npm scripts, tests). With `agent`, that coding agent reviews the detected list and the \
@@ -197,7 +197,9 @@ fn generate(s: &mut Session, p: &Value) -> CmdResult {
         None => None,
         Some(id) => {
             let backend = codecraft_agent::Backend::from_id(id).ok_or_else(|| {
-                CommandError::BadParams(format!("unknown agent `{id}` (claude, codex, grok, antigravity)"))
+                CommandError::BadParams(format!(
+                    "unknown agent `{id}` (claude, codex, grok, antigravity, prime, deepseek)"
+                ))
             })?;
             let mode = match opt_str(p, "mode").unwrap_or("ask") {
                 "ask" => crate::approvals::AgentMode::Ask,
@@ -510,7 +512,9 @@ fn create(s: &mut Session, p: &Value) -> CmdResult {
             return Err("too many run configurations".into());
         }
         let mut c = run_config_store::from_template(&templates, kind);
-        if c.target.is_local() { c.target = default_target; }
+        if c.target.is_local() {
+            c.target = default_target;
+        }
         fill(&mut c, p)?;
         if c.command.is_empty() {
             c.command = c.kind.default_command().into();

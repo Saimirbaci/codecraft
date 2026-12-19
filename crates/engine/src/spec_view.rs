@@ -840,7 +840,9 @@ fn agent_target<'a>(
 pub(crate) fn pick_backend(s: &mut Session, p: &Value, mode: AgentMode) -> Result<Backend, CommandError> {
     if let Some(id) = opt_str(p, "backend") {
         return Backend::from_id(id).ok_or_else(|| {
-            CommandError::BadParams(format!("unknown backend `{id}` (claude, codex, grok, antigravity)"))
+            CommandError::BadParams(format!(
+                "unknown backend `{id}` (claude, codex, grok, antigravity, prime, deepseek)"
+            ))
         });
     }
     s.agents.refresh_backends();
@@ -1052,7 +1054,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "spec.implement",
             "Implement Requirement…",
             None,
-            "{feature, id? | task? (line of tasks.md; implements the requirement it names), backend?: claude|codex|grok|antigravity (default: the first installed), mode?: auto|ask|review (default review)} → {job, session, feature, id, kind, backend, mode} — hands the requirement to a coding agent (an ordinary job, see agent.*): it builds it, links the code with `// spec: REQ-n`, adds tests and ticks the task. In review mode its changes come back as a diff to accept or reject. Fails while the scan runs, and while an earlier job for the requirement is still working",
+            "{feature, id? | task? (line of tasks.md; implements the requirement it names), backend?: claude|codex|grok|antigravity|prime|deepseek (default: the first installed), mode?: auto|ask|review (default review)} → {job, session, feature, id, kind, backend, mode} — hands the requirement to a coding agent (an ordinary job, see agent.*): it builds it, links the code with `// spec: REQ-n`, adds tests and ticks the task. In review mode its changes come back as a diff to accept or reject. Fails while the scan runs, and while an earlier job for the requirement is still working",
             Context::Global,
             has_project,
             |s, p| start_agent(s, p, AgentWork::Implement),

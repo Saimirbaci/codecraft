@@ -44,7 +44,30 @@ from the IDE's event loop; tools that wait (a debugger stop, test results) never
     `CODECRAFT_JOB` and `CODECRAFT_JOB_KEY` in its environment, so that server reaches this IDE as
     the job (if Grok passes its environment to MCP servers; not verified against a real `grok`).
     The job's feed says this when it starts;
-  - Ask mode (ACP: Claude, Codex, Grok): `mcpServers` in `session/new`/`session/load`.
+  - Prime Agent (`prime-agent`; Auto/Review headless, Ask over its native ACP mode
+    `prime-agent --mode acp`): `prime-agent -p --mode json --cwd <dir> -- <prompt>`; follow-ups
+    `--resume <session id>` (the id of the stream's opening `session` event). Print mode never asks
+    for approval, so there is no bypass flag: every headless run is unattended. It has no per-run
+    MCP flag (`prime-agent mcp add` writes its own config), so, like Grok, it gets none. Add
+    CodeCraft once, passing the job's environment through (Prime hands a stdio server only the
+    variables named with `--env`):
+    ```sh
+    prime-agent mcp add codecraft-ide --env CODECRAFT_IDE_PORT=CODECRAFT_IDE_PORT \
+      --env CODECRAFT_IDE_LOCK_DIR=CODECRAFT_IDE_LOCK_DIR --env CODECRAFT_JOB=CODECRAFT_JOB \
+      --env CODECRAFT_JOB_KEY=CODECRAFT_JOB_KEY -- /path/to/codecraft-cli mcp --ide
+    ```
+    Its main tool is a Python REPL (`ipython`), so files it writes from Python are not reported
+    one by one in the feed (Review still lists every change from the worktree);
+  - DeepSeek Harness (`dsh`; Auto/Review headless, Ask over its `acp` profile
+    `dsh --profile acp`): `dsh --profile headless --patch <file> --json --approval-policy never
+    <prompt>`; follow-ups `--session-id <id>`. `--approval-policy never` stops the prompts but
+    keeps dsh's default `workspace-write` sandbox (writes only under the job's directory). The
+    `--patch` overlay is a per-run cordis patch that inserts one `@deepseek-ai/dsh-mcp-client` row
+    for the `codecraft` stdio server (written as JSON, mode 0600, in a private `codecraft-dsh`
+    directory under `$XDG_RUNTIME_DIR` or the temp directory); the user's profiles under
+    `$DSH_HOME` are never edited;
+  - Ask mode (ACP: Claude, Codex, Grok, Prime Agent, DeepSeek Harness): `mcpServers` in
+    `session/new`/`session/load`.
 
   The server is the IDE executable itself, `codecraft --mcp-bridge --port <port> --lock-dir <dir>
   --job <id>` with `CODECRAFT_JOB_KEY` in its environment: a stdio bridge to the IDE's server that
@@ -69,7 +92,8 @@ from the IDE's event loop; tools that wait (a debugger stop, test results) never
 ### Connect an external agent
 
 Agents › ⇄ (or Settings › Tools › Agent Access › Connect an External Agent…, command
-`agent.connectExternal`) shows, for Claude Code, Codex, Gemini CLI, Cursor, Grok and any MCP client,
+`agent.connectExternal`) shows, for Claude Code, Codex, Gemini CLI, Cursor, Grok, Prime Agent,
+DeepSeek Harness and any MCP client,
 the entry to paste into the client's configuration, with absolute paths; CodeCraft never edits
 those files. Two kinds:
 
@@ -87,6 +111,8 @@ codecraft-cli mcp --print-config codex                             # codex mcp a
 codecraft-cli mcp --print-config gemini                            # the mcpServers JSON for the project's .gemini/settings.json (~/.gemini/… with --ide)
 codecraft-cli mcp --print-config cursor                            # the mcpServers JSON for .cursor/mcp.json (~/.cursor/mcp.json with --ide)
 codecraft-cli mcp --print-config grok                              # grok mcp add …
+codecraft-cli mcp --print-config prime                             # prime-agent mcp add … (with --ide: passes the jobs' CODECRAFT_* environment through)
+codecraft-cli mcp --print-config deepseek                          # a dsh-mcp-client row for $DSH_HOME/profiles/<profile>/cordis.patch.yml
 codecraft-cli mcp --print-config json                              # generic {"mcpServers": {…}}
 codecraft-cli mcp --print-config claude --ide                      # claude mcp add --scope user codecraft-ide -- /abs/codecraft-cli mcp --ide
 ```
@@ -735,11 +761,15 @@ review as they are.
   `crates/engine/src/agent_tools_cmds.rs`; the policy: `crates/engine/src/agent_access.rs`; the
   stdio server, the bridge and the job's server entry: `crates/engine/src/agent_mcp.rs`.
 - Review jobs' worktree sessions: `crates/engine/src/agent_worktree.rs`; per-CLI MCP delivery
-  (Grok's and Antigravity's environment): `crates/agent/src/cli.rs`; client configuration
+  (Grok's, Antigravity's and Prime Agent's environment, DeepSeek Harness's patch overlay):
+  `crates/agent/src/cli.rs` and `crates/agent/src/mcp.rs`; client configuration
   and `--ide` discovery: `crates/engine/src/agent_mcp.rs`; cancellation:
   `agent_tools::{cancel, client_gone}` and the transports' `Inflight` (`crates/mcp/src/lib.rs`).
 - Tests: `crates/engine/tests/agent_tools.rs` (tools on temp projects, policy, IDE server and
   bridge, real debugpy/lldb-dap/rust-analyzer sessions when installed, a fake profiler),
+  `crates/engine/tests/it/agent_prime_deepseek.rs` (fake Prime Agent and DeepSeek Harness jobs,
+  their command lines, follow-ups and dsh's MCP overlay; the stream formats are pinned by
+  `crates/agent/tests/fixtures/{prime,dsh}_*.jsonl`),
   `crates/engine/tests/agent_everywhere.rs` (fake Antigravity and Grok jobs, job keys, cancellation and
   disconnects over WebSocket and stdio, a Review job's calls on its worktree),
   `crates/engine/tests/agent_results_camel_case.rs` (every tool's result keys),

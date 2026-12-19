@@ -687,6 +687,14 @@ fn print_config_matches_the_docs() {
     assert!(cursor_ide.contains("~/.cursor/mcp.json"), "{cursor_ide}");
     let grok = run(&["mcp", "--print-config", "grok", &p]);
     assert!(grok.starts_with("grok mcp add"), "{grok}");
+    // docs: `prime-agent mcp add …` (with --ide: passes the jobs' CODECRAFT_* environment through).
+    let prime = run(&["mcp", "--print-config", "prime", &p]);
+    assert_eq!(prime.trim(), format!("prime-agent mcp add codecraft -- {exe} mcp {p} --allow run,debug,profile"));
+    let prime_ide = run(&["mcp", "--print-config", "prime", "--ide"]);
+    assert!(prime_ide.contains("--env CODECRAFT_JOB_KEY=CODECRAFT_JOB_KEY"), "{prime_ide}");
+    // docs: a dsh-mcp-client row for $DSH_HOME/profiles/<profile>/cordis.patch.yml.
+    let dsh = run(&["mcp", "--print-config", "deepseek", &p]);
+    assert!(dsh.contains("$DSH_HOME/profiles/<profile>/cordis.patch.yml") && dsh.contains("dsh-mcp-client"), "{dsh}");
     let generic = run(&["mcp", "--print-config", "json", &p]);
     let body: String = generic.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
     let v: Value = serde_json::from_str(&body).unwrap();

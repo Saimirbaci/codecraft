@@ -36,7 +36,7 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "agent.start",
             "Start Agent Job",
             None,
-            "{backend: \"claude\"|\"codex\"|\"grok\"|\"antigravity\", mode: \"auto\"|\"ask\"|\"review\", prompt: string, \
+            "{backend: \"claude\"|\"codex\"|\"grok\"|\"antigravity\"|\"prime\"|\"deepseek\", mode: \"auto\"|\"ask\"|\"review\", prompt: string, \
              attachments?: [path], cwd?: path, title?: string, includeActiveFile?: bool (default true), \
              includeSelection?: bool (default true), sandbox?: bool (run Auto/Review jobs in the OS sandbox: \
              writes only to the working tree, no keys or credentials; default: the agents setting)} → {job, session} \
@@ -221,8 +221,9 @@ fn has_chat_text(s: &Session) -> Result<(), String> {
 
 fn backend(p: &Value) -> Result<Backend, CommandError> {
     let id = req_str(p, "backend")?;
-    Backend::from_id(id)
-        .ok_or_else(|| CommandError::BadParams(format!("unknown backend `{id}` (claude, codex, grok, antigravity)")))
+    Backend::from_id(id).ok_or_else(|| {
+        CommandError::BadParams(format!("unknown backend `{id}` (claude, codex, grok, antigravity, prime, deepseek)"))
+    })
 }
 
 fn start(s: &mut Session, p: &Value) -> CmdResult {

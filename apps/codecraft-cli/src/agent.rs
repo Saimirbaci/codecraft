@@ -17,7 +17,7 @@ use codecraft_engine::agent_tools::{self, Caller, result_json, result_text};
 const MCP_USAGE: &str = "usage: codecraft-cli mcp <project> [--allow run,debug,profile,write,db-write] [--no-lsp]
        codecraft-cli mcp --connect <port> [--lock-dir dir]
        codecraft-cli mcp --ide [--lock-dir dir]
-       codecraft-cli mcp --print-config <claude|codex|gemini|cursor|grok|json> [project] [--allow caps] [--ide]
+       codecraft-cli mcp --print-config <claude|codex|gemini|cursor|grok|prime|deepseek|json> [project] [--allow caps] [--ide]
 
 Serves CodeCraft's engine tools (debugging, analysis, profiling, tests, runs, databases) over MCP
 on stdin/stdout. The session stays open across calls: debug sessions, profiles and test runs live

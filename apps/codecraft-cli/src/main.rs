@@ -19,7 +19,7 @@
 //! codecraft-cli mcp --connect <port>           stdio bridge to a running CodeCraft IDE
 //! codecraft-cli mcp --ide                      the same, finding the IDE (the job's environment, else
 //!                                              the window whose project holds the working directory)
-//! codecraft-cli mcp --print-config <claude|codex|gemini|cursor|grok|json> [project] [--allow caps] [--ide]
+//! codecraft-cli mcp --print-config <claude|codex|gemini|cursor|grok|prime|deepseek|json> [project] [--allow caps] [--ide]
 //!                                              ready-to-paste client configuration (absolute paths)
 //! codecraft-cli debug <project> <config|file> --break file:line [--eval expr]… [--json] [--timeout secs]
 //!                                              run to the first stop, print it, evaluate, stop

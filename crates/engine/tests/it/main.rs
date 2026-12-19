@@ -15,6 +15,7 @@ pub static XCTRACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 mod agent_everywhere;
 mod agent_jobs;
+mod agent_prime_deepseek;
 mod agent_results_camel_case;
 mod agent_sessions;
 mod agent_sessions_sr;
