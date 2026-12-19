@@ -931,6 +931,7 @@ dependencies = [
  "codecraft-http",
  "codecraft-lsp",
  "codecraft-mcp",
+ "codecraft-picore",
  "codecraft-profile",
  "codecraft-remote",
  "codecraft-selfupdate",
@@ -1024,6 +1025,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "codecraft-picore"
+version = "0.5.18"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "codecraft-profile"
 version = "0.5.18"
 dependencies = [
@@ -1109,6 +1121,7 @@ dependencies = [
  "codecraft-fs",
  "codecraft-handoff",
  "codecraft-lsp",
+ "codecraft-picore",
  "codecraft-selfupdate",
  "codecraft-spec",
  "codecraft-syntax",

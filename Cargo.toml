@@ -24,6 +24,7 @@ codecraft-dap = { path = "crates/dap" }
 codecraft-db = { path = "crates/db" }
 codecraft-agent = { path = "crates/agent" }
 codecraft-mcp = { path = "crates/mcp" }
+codecraft-picore = { path = "crates/picore" }
 codecraft-term = { path = "crates/term" }
 codecraft-web = { path = "crates/web" }
 codecraft-containers = { path = "crates/containers" }
