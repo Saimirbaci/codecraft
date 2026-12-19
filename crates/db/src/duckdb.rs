@@ -217,7 +217,7 @@ impl DuckConn {
     }
 
     fn command(&self) -> Command {
-        let mut c = Command::new(&self.program);
+        let mut c = cli_command(&self.program);
         if self.read_only {
             c.arg("-readonly");
         }
@@ -368,6 +368,16 @@ impl DuckConn {
     }
 }
 
+/// A `duckdb` CLI process. DuckDB 2 switches to an "agent mode" (markdown tables, errors as
+/// JSON on stdout, a banner on stderr) when it sees `AI_AGENT`, `CLAUDECODE`, `CODEX_*` and the
+/// like, which CodeCraft inherits when an agent starts it; `DUCKDB_AGENT_MODE=0` keeps the plain
+/// output we parse (DuckDB 1.x ignores the variable). Our `.mode jsonlines` chooses the format.
+fn cli_command(program: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.env("DUCKDB_AGENT_MODE", "0");
+    c
+}
+
 fn is_lock_error(e: &str) -> bool {
     e.contains("Could not set lock") || e.contains("Conflicting lock")
 }
@@ -423,7 +433,7 @@ impl Connection for DuckConn {
     }
 
     fn server_version(&mut self) -> DbResult<String> {
-        let out = Command::new(&self.program)
+        let out = cli_command(&self.program)
             .arg("--version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -612,6 +622,13 @@ impl Connection for DuckConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_never_runs_in_agent_mode() {
+        let c = cli_command(Path::new("duckdb"));
+        let agent = c.get_envs().find(|(k, _)| *k == "DUCKDB_AGENT_MODE").and_then(|(_, v)| v);
+        assert_eq!(agent, Some(std::ffi::OsStr::new("0")));
+    }
 
     #[test]
     fn rows_keep_key_order_and_types() {
