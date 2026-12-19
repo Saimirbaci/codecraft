@@ -56,7 +56,7 @@ pub use kill::runs_under;
 pub fn runs_under(_root: u32, _pid: u32) -> bool {
     false
 }
-pub use input::{Key, Mods, MouseAction, MouseButton, encode_key, encode_mouse, parse_key};
+pub use input::{Key, Mods, MouseAction, MouseButton, encode_cmd_key, encode_key, encode_mouse, parse_key};
 pub use links::{Link, LinkTarget, find_links};
 pub use screen::{Cell, CellFlags, Color, CursorShape, Modes, Screen, ScreenCursor, ScreenSelection, xterm_rgb};
 

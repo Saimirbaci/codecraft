@@ -160,9 +160,11 @@ pub(crate) fn passive_pane(ui: &mut Ui, s: &mut Session, st: &mut UiState, index
         st.terminal.pending_size.remove(&id);
     }
     let colors = (theme.editor_bg, theme.text_editor, theme.selection);
-    let fresh = st.terminal.pane_cache.get(&id).is_some_and(|c| {
-        c.seq == tab.screen_seq && c.rect == rect && c.colors == colors && c.font == font_size
-    });
+    let fresh = st
+        .terminal
+        .pane_cache
+        .get(&id)
+        .is_some_and(|c| c.seq == tab.screen_seq && c.rect == rect && c.colors == colors && c.font == font_size);
     if !fresh {
         let mut shapes = Vec::new();
         paint_cells(ui, &mut shapes, &tab.screen, &m, theme);
@@ -1020,6 +1022,16 @@ fn term_key(key: Key, shift: bool) -> Option<term::Key> {
     }
 }
 
+/// The text Cmd (alone) + `key` sends to the shell on macOS (see [`term::encode_cmd_key`]), or
+/// `None` when the key is not a line-editing key there.
+fn cmd_line_edit(key: Key, m: &Modifiers, mac: bool) -> Option<String> {
+    if !mac || !m.mac_cmd || m.ctrl || m.alt || m.shift {
+        return None;
+    }
+    let bytes = term::encode_cmd_key(term_key(key, false)?)?;
+    String::from_utf8(bytes).ok()
+}
+
 /// Cmd shortcuts inside the terminal (macOS Terminal's, plus RustRover's tab keys).
 fn terminal_cmd_shortcut(key: Key, m: &Modifiers) -> Option<(&'static str, Value)> {
     if m.ctrl || m.alt {
@@ -1085,6 +1097,13 @@ pub fn handle_keys(ctx: &egui::Context, events: &[Event], s: &mut Session, st: &
         match ev {
             Event::Key { key, pressed: true, modifiers: m, .. } => {
                 st.terminal.blink_start = Some(Instant::now());
+                // Cmd+Left/Right/Backspace edit the shell's line (Ctrl+A/E/U), as in iTerm2 and
+                // VS Code, instead of running their editor/IDE bindings.
+                if let Some(bytes) = cmd_line_edit(*key, m, mac) {
+                    ctx.input_mut(|i| i.consume_key(*m, *key));
+                    send_text(s, st, "terminal.sendText", &bytes);
+                    continue;
+                }
                 let ide_key = (m.mac_cmd && mac) || (*key == Key::F12 && m.alt && !m.ctrl && !m.mac_cmd);
                 if ide_key {
                     skip_next = true;
@@ -1159,5 +1178,35 @@ pub fn handle_keys(ctx: &egui::Context, events: &[Event], s: &mut Session, st: &
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_line_editing_keys_go_to_the_shell_on_macos() {
+        let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+        assert_eq!(cmd_line_edit(Key::ArrowLeft, &cmd, true).as_deref(), Some("\u{1}"));
+        assert_eq!(cmd_line_edit(Key::ArrowRight, &cmd, true).as_deref(), Some("\u{5}"));
+        assert_eq!(cmd_line_edit(Key::Backspace, &cmd, true).as_deref(), Some("\u{15}"));
+        // Other Cmd keys stay IDE/terminal shortcuts; extra modifiers keep their bindings.
+        assert_eq!(cmd_line_edit(Key::ArrowUp, &cmd, true), None);
+        assert_eq!(cmd_line_edit(Key::C, &cmd, true), None);
+        assert_eq!(cmd_line_edit(Key::ArrowLeft, &(cmd | Modifiers::ALT), true), None);
+        assert_eq!(cmd_line_edit(Key::ArrowLeft, &(cmd | Modifiers::SHIFT), true), None);
+        assert_eq!(cmd_line_edit(Key::ArrowLeft, &Modifiers::ALT, true), None);
+        // Not on other platforms (Ctrl is the command key there).
+        assert_eq!(cmd_line_edit(Key::ArrowLeft, &cmd, false), None);
+    }
+
+    #[test]
+    fn option_arrows_reach_the_encoder_as_word_motions() {
+        let tkey = term_key(Key::ArrowLeft, false).unwrap();
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert_eq!(term::encode_key(tkey, alt, false).unwrap(), b"\x1bb");
+        let tkey = term_key(Key::ArrowRight, false).unwrap();
+        assert_eq!(term::encode_key(tkey, alt, true).unwrap(), b"\x1bf");
     }
 }
