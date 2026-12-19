@@ -44,6 +44,9 @@ pub enum ToolWindowId {
     /// Spec View: the project's specs (requirements, design, tasks) and the code linked to them.
     /// A CodeCraft extension (RustRover has none); docked under Project on the left.
     Spec,
+    /// PI Core runs: a human-controlled agent harness whose every action can wait at a gate.
+    /// A CodeCraft extension (RustRover has none); docked on the right next to Agent.
+    PiCore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -54,7 +57,7 @@ pub enum Side {
 }
 
 impl ToolWindowId {
-    pub const ALL: [ToolWindowId; 32] = [
+    pub const ALL: [ToolWindowId; 33] = [
         Self::Project,
         Self::Commit,
         Self::Structure,
@@ -87,6 +90,7 @@ impl ToolWindowId {
         Self::Zig,
         Self::TypeScript,
         Self::Spec,
+        Self::PiCore,
     ];
 
     pub fn title(self) -> &'static str {
@@ -123,6 +127,7 @@ impl ToolWindowId {
             Self::Zig => "Zig",
             Self::TypeScript => "TypeScript",
             Self::Spec => "Spec View",
+            Self::PiCore => "PI Core",
         }
     }
 
@@ -133,6 +138,7 @@ impl ToolWindowId {
             | Self::Notifications
             | Self::Database
             | Self::Agent
+            | Self::PiCore
             | Self::Coverage
             | Self::Hierarchy
             | Self::RemoteHost => Side::Right,
@@ -193,6 +199,7 @@ impl ToolWindowId {
             Self::Zig => "zig",
             Self::TypeScript => "typeScript",
             Self::Spec => "spec",
+            Self::PiCore => "piCore",
         }
     }
 

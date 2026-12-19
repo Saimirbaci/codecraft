@@ -18,6 +18,7 @@ codecraft-cargo.workspace = true
 codecraft-dap.workspace = true
 codecraft-db.workspace = true
 codecraft-agent.workspace = true
+codecraft-picore.workspace = true
 codecraft-mcp.workspace = true
 codecraft-term.workspace = true
 codecraft-web.workspace = true

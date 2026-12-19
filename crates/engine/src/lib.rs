@@ -178,6 +178,8 @@ mod vcs_ext_cmds;
 mod diff_cmds;
 mod pane_cmds;
 pub mod panes;
+pub mod picore;
+mod picore_cmds;
 pub mod web;
 mod web_cmds;
 pub mod sandbox;
@@ -347,6 +349,8 @@ pub struct Session {
     pub usages: usages::UsagesState,
     /// Docker in Services, Docker run targets, Dev Containers (M11 track D).
     pub docker: docker::DockerState,
+    /// PI Core runs and their gates (`picore.*`).
+    pub picore: picore::PiCoreState,
     /// SSH servers, deployment, Remote Host, tunnels, Remote Development (M11 track S).
     pub remote: remote::RemoteState,
     /// HTTP Client requests, environments and responses (M11 track H).
@@ -474,6 +478,7 @@ impl Session {
             clip_history: paste::ClipHistory::default(),
             usages: usages::UsagesState::default(),
             docker: docker::DockerState::default(),
+            picore: picore::PiCoreState::default(),
             remote: remote::RemoteState::default(),
             http: http_client::HttpState::default(),
             python: python::PythonState::default(),
@@ -627,6 +632,9 @@ impl Session {
         self.file_templates.set_home(dir.to_path_buf());
         self.copyright.set_home(dir.to_path_buf());
         self.agent_access.path_override = Some(dir.join("agent-access.json"));
+        // PI Core: settings and run data under `dir`, and never the user's pi-daemon.
+        self.picore.home_override = Some(dir.to_path_buf());
+        self.picore.isolated = true;
         // IDE inspection profiles and managed analyzers (M14 CA).
         self.analysis.set_home(dir.to_path_buf());
         // C/C++ tools (cmake, valgrind, conan, …) only from explicit overrides.
@@ -689,6 +697,7 @@ impl Session {
         changed |= debug::pump(self);
         changed |= database::pump(self);
         changed |= agents::pump(self);
+        changed |= picore::pump(self);
         changed |= ide_server::pump(self);
         changed |= agent_tools::pump(self);
         let section_started = std::time::Instant::now();
