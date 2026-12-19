@@ -18,7 +18,7 @@ use codecraft_engine::{Popup, Session};
 
 fn pump_until(s: &mut Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(40) {
+    while start.elapsed() < crate::patience(Duration::from_secs(40)) {
         s.pump();
         if done(s) {
             return;

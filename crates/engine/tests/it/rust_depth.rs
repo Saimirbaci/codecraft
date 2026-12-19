@@ -385,7 +385,7 @@ fn macro_expansion_and_postfix_completion_with_rust_analyzer() {
     // Wait until the server has analysed the file (hover answers on `Point`).
     let at = offset_of(&s, "double!(21)") + 2;
     caret(&mut s, at);
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(180));
     loop {
         s.execute("rust.showRecursiveMacroExpansion", &Value::Null).unwrap();
         wait(&mut s, "expansion answer", 60, |s| s.rust.macros.pending.is_none());
@@ -402,7 +402,7 @@ fn macro_expansion_and_postfix_completion_with_rust_analyzer() {
     // A std macro (needs the sysroot loaded: retry until the server knows it).
     let at = offset_of(&s, "println!") + 2;
     caret(&mut s, at);
-    let deadline = Instant::now() + Duration::from_secs(240);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(240));
     loop {
         s.execute("rust.showRecursiveMacroExpansion", &Value::Null).unwrap();
         wait(&mut s, "println expansion answer", 60, |s| s.rust.macros.pending.is_none());

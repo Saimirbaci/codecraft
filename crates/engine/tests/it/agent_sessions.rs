@@ -15,6 +15,14 @@ use codecraft_engine::Session;
 use codecraft_engine::agent_sessions::{self, SavedSession};
 use codecraft_engine::agents::{Activity, JobId, JobStatus, ReviewDecision};
 
+/// Saved files in `dir`, without the dot-prefixed temporary file of an atomic write in progress
+/// (`.name.codecraft-tmp-…`), which a background save may have open at any moment.
+fn saved_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|d| d.filter_map(Result::ok).filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count())
+        .unwrap_or(0)
+}
+
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let p = dir.join(name);
@@ -48,7 +56,7 @@ fn session(home: &Path, project: &Path) -> Session {
 }
 
 fn wait(s: &mut Session, what: &str, mut cond: impl FnMut(&mut Session) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(60));
     while !cond(s) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         s.pump();
@@ -194,7 +202,7 @@ fn sessions_are_saved_listed_after_a_restart_reopened_and_resumed() {
     let saved = read(&file1).unwrap();
     assert!((saved.cost_usd.unwrap() - 0.2).abs() < 1e-9, "costs add up: {:?}", saved.cost_usd);
     let dir = s.agents.sessions.project_dir(&proj).unwrap();
-    let files = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).count();
+    let files = saved_files(&dir);
     assert_eq!(files, 2, "the resumed turn went into the same file");
 
     // The interrupted one shows as such and resumes too.
@@ -428,7 +436,7 @@ fn managing_sessions_rename_delete_clear_reveal() {
         start(&mut s, json!({ "backend": "claude", "mode": "auto", "prompt": "four @@slow@@" }));
     wait(&mut s, "all saved", |s| {
         s.pump();
-        s.agents.sessions.flush(Duration::from_secs(5));
+        s.agents.sessions.flush(crate::patience(Duration::from_secs(5)));
         keys.iter().all(|(_, k)| file_of(s, &proj, k).is_file()) && file_of(s, &proj, &running_key).is_file()
     });
 
@@ -438,7 +446,7 @@ fn managing_sessions_rename_delete_clear_reveal() {
     s.execute("agent.sessions.rename", &json!({ "session": keys[1].1, "title": "Renamed saved" })).unwrap();
     wait(&mut s, "the renames on disk", |s| {
         s.pump();
-        s.agents.sessions.flush(Duration::from_secs(5));
+        s.agents.sessions.flush(crate::patience(Duration::from_secs(5)));
         read(&file_of(s, &proj, &keys[0].1)).is_some_and(|x| x.title == "Renamed live")
             && read(&file_of(s, &proj, &keys[1].1)).is_some_and(|x| x.title == "Renamed saved")
     });
@@ -455,18 +463,19 @@ fn managing_sessions_rename_delete_clear_reveal() {
     s.execute("agent.sessions.delete", &json!({ "session": keys[0].1 })).unwrap();
     assert!(s.agents.job(JobId(keys[0].0)).is_none());
     assert!(s.execute("agent.sessions.delete", &json!({ "session": running_key })).is_err());
-    assert!(s.agents.sessions.flush(Duration::from_secs(5)));
+    assert!(s.agents.sessions.flush(crate::patience(Duration::from_secs(5))));
     assert!(!file_of(&s, &proj, &keys[0].1).exists());
 
     // Clear keeps the running one.
     let r = s.execute("agent.sessions.clear", &Value::Null).unwrap();
     assert_eq!(r["kept"], 1, "{r}");
     assert_eq!(r["deleted"], 2, "{r}");
-    assert!(s.agents.sessions.flush(Duration::from_secs(5)));
+    assert!(s.agents.sessions.flush(crate::patience(Duration::from_secs(5))));
     let left: Vec<String> = std::fs::read_dir(s.agents.sessions.project_dir(&proj).unwrap())
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.'))
         .collect();
     assert_eq!(left, [format!("{running_key}.json")]);
     assert_eq!(status(&s, running), JobStatus::Running);
@@ -501,9 +510,9 @@ fn pruning_keeps_the_newest_and_never_open_jobs() {
     let (_, last) = start(&mut s, json!({ "backend": "claude", "mode": "auto", "prompt": "four @@slow@@" }));
     wait(&mut s, "pruning", |s| {
         s.pump();
-        s.agents.sessions.flush(Duration::from_secs(5));
+        s.agents.sessions.flush(crate::patience(Duration::from_secs(5)));
         let dir = s.agents.sessions.project_dir(&proj).unwrap();
-        std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0) == 2
+        saved_files(&dir) == 2
     });
     assert!(file_of(&s, &proj, &last).is_file());
     assert!(file_of(&s, &proj, &keys[2]).is_file());
@@ -617,7 +626,7 @@ fn feedback_follow_ups_continue_the_same_agent_session() {
     let job = first["job"].as_u64().unwrap();
     let first_id = first["id"].as_str().unwrap().to_string();
     let records = tmp.path().join("records");
-    let count = || std::fs::read_dir(&records).unwrap().count();
+    let count = || saved_files(&records);
 
     // While the agent still works, a follow-up is refused and nothing is saved.
     wait(&mut s, "the feedback job to run", |s| status(s, job) == JobStatus::Running);
@@ -651,7 +660,7 @@ fn feedback_follow_ups_continue_the_same_agent_session() {
     assert_eq!(threads.len(), 1, "{h}");
     assert_eq!(threads[0]["entries"].as_array().unwrap().len(), 2);
     assert_eq!(threads[0]["session"], key.as_str());
-    let files = std::fs::read_dir(s.agents.sessions.project_dir(&proj).unwrap()).unwrap().count();
+    let files = saved_files(&s.agents.sessions.project_dir(&proj).unwrap());
     assert_eq!(files, 1, "the follow-up went into the same saved session");
     s.shutdown();
 }

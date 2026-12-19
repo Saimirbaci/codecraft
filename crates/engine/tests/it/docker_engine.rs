@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 fn pump_until(s: &mut Session, what: &str, mut cond: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
     while !cond(s) {
-        assert!(start.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(60)), "timed out waiting for {what}");
         s.pump();
         std::thread::sleep(Duration::from_millis(5));
     }

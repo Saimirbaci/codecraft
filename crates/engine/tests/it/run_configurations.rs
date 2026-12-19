@@ -11,7 +11,7 @@ use codecraft_engine::{CommandError, Session};
 
 fn wait_idle(s: &mut Session) {
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(60) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(60)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -206,7 +206,7 @@ fn run_to_end(s: &mut Session, name: &str) -> Vec<String> {
     let config = config_index(s, name);
     s.execute("run.run", &json!({ "config": config })).unwrap();
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(60) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(60)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -460,7 +460,7 @@ fn an_agent_refines_the_generated_configurations() {
         if v.busy.is_none() && v.agent_job.is_some() {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(60), "timed out: {v:?}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(60)), "timed out: {v:?}");
         std::thread::sleep(Duration::from_millis(10));
     }
     let view = s.execute("runConfig.generate.list", &Value::Null).unwrap();

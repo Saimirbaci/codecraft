@@ -19,7 +19,7 @@ use codecraft_engine::db::{Cell, DbKind, MemoryStore};
 
 fn pump_until(s: &mut Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
+    while start.elapsed() < crate::patience(Duration::from_secs(60)) {
         s.pump();
         if done(s) {
             return;
@@ -85,7 +85,7 @@ fn redis_server() -> Option<RedisServer> {
         .spawn()
         .ok()?;
     let srv = RedisServer { child, _dir: dir, port };
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(30));
     while Instant::now() < deadline {
         if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = c.set_read_timeout(Some(Duration::from_secs(2)));

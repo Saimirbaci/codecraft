@@ -13,7 +13,7 @@ use codecraft_engine::{CommandError, Popup, Session};
 
 fn wait_idle(s: &mut Session) {
     let start = Instant::now();
-    while (s.jobs_running() || s.busy_without_servers()) && start.elapsed() < Duration::from_secs(60) {
+    while (s.jobs_running() || s.busy_without_servers()) && start.elapsed() < crate::patience(Duration::from_secs(60)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -534,7 +534,7 @@ fn modify_selected_code_shows_a_diff_to_accept() {
     s.execute("editor.modifyCode.setInstruction", &json!({ "text": "use i64" })).unwrap();
     s.execute("editor.modifyCode.submit", &Value::Null).unwrap();
     let start = Instant::now();
-    while s.modify.busy() && start.elapsed() < Duration::from_secs(30) {
+    while s.modify.busy() && start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -45,7 +45,7 @@ fn settle(s: &mut Session) {
     let start = Instant::now();
     s.pump();
     while s.web.loading() {
-        assert!(start.elapsed() < Duration::from_secs(20), "page did not load");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "page did not load");
         std::thread::sleep(Duration::from_millis(10));
         s.pump();
     }

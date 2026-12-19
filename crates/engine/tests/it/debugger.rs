@@ -324,7 +324,7 @@ fn stopping_a_session_leaves_no_processes() {
     assert!(matches!(status(&s), Some(DebugStatus::Exited { .. })));
     pump_until(&mut s, "the adapter to go away", |s| !s.debug.busy());
     let start = Instant::now();
-    while alive(pid) && start.elapsed() < Duration::from_secs(10) {
+    while alive(pid) && start.elapsed() < crate::patience(Duration::from_secs(10)) {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!alive(pid), "the debuggee survived the stop");

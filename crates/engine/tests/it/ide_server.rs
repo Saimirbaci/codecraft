@@ -90,7 +90,7 @@ impl Claude {
                     self.responses.push(msg);
                 }
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "no response to request {id}");
+            assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "no response to request {id}");
         }
     }
 
@@ -127,7 +127,7 @@ fn pump_until(s: &mut Session, what: &str, mut f: impl FnMut(&mut Session) -> bo
     while !f(s) {
         s.pump();
         std::thread::sleep(Duration::from_millis(5));
-        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(30)), "timed out waiting for {what}");
     }
 }
 
@@ -276,7 +276,7 @@ fn claude_code_session_end_to_end() {
         {
             break m;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "no selection_changed");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(10)), "no selection_changed");
     };
     assert_eq!(note["params"]["selection"]["end"], json!({ "line": 0, "character": 2 }));
     assert!(note.get("id").is_none());

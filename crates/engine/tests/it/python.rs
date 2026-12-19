@@ -51,7 +51,7 @@ fn venv(dir: &Path, log: &Path) -> PathBuf {
 
 fn wait<F: Fn(&Session) -> bool>(s: &mut Session, done: F) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(30) {
+    while start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         if done(s) {
             return;

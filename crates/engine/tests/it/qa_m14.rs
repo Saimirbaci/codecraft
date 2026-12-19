@@ -19,7 +19,7 @@ fn session(home: &Path) -> Session {
 
 fn wait_loaded(s: &mut Session) {
     let start = Instant::now();
-    while (s.project_loading() || s.jobs_running()) && start.elapsed() < Duration::from_secs(60) {
+    while (s.project_loading() || s.jobs_running()) && start.elapsed() < crate::patience(Duration::from_secs(60)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -97,7 +97,7 @@ fn test_in_lib_rs_runs_from_the_library_target() {
     assert!(tab.command_line.contains("--lib"), "{}", tab.command_line);
     assert!(!tab.command_line.contains("--bin"), "{}", tab.command_line);
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(120) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(120)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }

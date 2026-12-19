@@ -285,7 +285,7 @@ fn codecraft_state_stays_out_of_the_commit() {
 fn resolve(s: &mut Session, mut v: Value) -> Value {
     let start = Instant::now();
     while v["pending"] == json!(true) {
-        assert!(start.elapsed() < Duration::from_secs(180), "timed out resolving {v}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(180)), "timed out resolving {v}");
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
         let token = v["token"].as_u64().unwrap();

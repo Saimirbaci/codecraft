@@ -30,7 +30,7 @@ fn session(dir: &Path) -> (Session, PathBuf) {
 }
 
 fn wait(s: &mut Session, what: &str, cond: impl Fn(&Session) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(60));
     while !cond(s) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         s.pump();

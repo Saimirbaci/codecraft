@@ -67,7 +67,7 @@ fn complete(s: &mut Session, label: &str) {
             return;
         }
         // Still indexing: ask again.
-        assert!(start.elapsed() < Duration::from_secs(90), "no `{label}` completion: {:?}", s.popup);
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(90)), "no `{label}` completion: {:?}", s.popup);
         std::thread::sleep(Duration::from_millis(500));
     }
 }

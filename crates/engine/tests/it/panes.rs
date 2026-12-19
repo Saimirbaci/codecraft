@@ -16,7 +16,7 @@ fn session(root: &std::path::Path) -> Session {
     s.terminal.shell = Some("/bin/sh".into());
     s.execute("file.open", &json!({ "path": root })).unwrap();
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(30) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }

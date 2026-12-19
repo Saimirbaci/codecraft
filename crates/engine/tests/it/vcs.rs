@@ -81,7 +81,7 @@ impl Env {
 
 fn settle(s: &mut Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(30) {
+    while start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         if done(s) {
             return;
@@ -390,7 +390,7 @@ fn no_git_command_panics_in_a_repository() {
                 panic!("{} panicked with {params}: {msg}", spec.id);
             }
             let start = Instant::now();
-            while s.vcs.op.is_some() && start.elapsed() < Duration::from_secs(20) {
+            while s.vcs.op.is_some() && start.elapsed() < crate::patience(Duration::from_secs(20)) {
                 s.pump();
                 std::thread::sleep(Duration::from_millis(10));
             }

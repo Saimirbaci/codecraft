@@ -60,7 +60,7 @@ const NOTEBOOK: &str = r##"{
 
 fn wait<F: Fn(&mut Session) -> bool>(s: &mut Session, what: &str, done: F) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(40) {
+    while start.elapsed() < crate::patience(Duration::from_secs(40)) {
         s.pump();
         if done(s) {
             return;
