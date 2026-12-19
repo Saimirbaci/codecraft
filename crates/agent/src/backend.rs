@@ -17,10 +17,15 @@ pub enum Backend {
     Codex,
     Grok,
     Antigravity,
+    /// Prime Intellect's Prime Agent (`prime-agent`).
+    Prime,
+    /// DeepSeek Harness (`dsh`).
+    DeepSeek,
 }
 
 impl Backend {
-    pub const ALL: [Backend; 4] = [Backend::Claude, Backend::Codex, Backend::Grok, Backend::Antigravity];
+    pub const ALL: [Backend; 6] =
+        [Backend::Claude, Backend::Codex, Backend::Grok, Backend::Antigravity, Backend::Prime, Backend::DeepSeek];
 
     /// Machine id used in commands (`"claude"`, `"codex"`, …).
     pub fn id(self) -> &'static str {
@@ -29,6 +34,8 @@ impl Backend {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::Antigravity => "antigravity",
+            Self::Prime => "prime",
+            Self::DeepSeek => "deepseek",
         }
     }
 
@@ -42,6 +49,8 @@ impl Backend {
             Self::Codex => "Codex",
             Self::Grok => "Grok",
             Self::Antigravity => "Antigravity",
+            Self::Prime => "Prime Agent",
+            Self::DeepSeek => "DeepSeek Harness",
         }
     }
 
@@ -49,6 +58,8 @@ impl Backend {
     pub fn binary(self) -> &'static str {
         match self {
             Self::Antigravity => "agy",
+            Self::Prime => "prime-agent",
+            Self::DeepSeek => "dsh",
             _ => self.id(),
         }
     }
@@ -59,6 +70,8 @@ impl Backend {
             Self::Codex => "Install Codex: npm install -g @openai/codex",
             Self::Grok => "Install Grok Build: see https://x.ai/cli",
             Self::Antigravity => "Install the Antigravity CLI (agy) from Google, then run `agy install`",
+            Self::Prime => "Install Prime Agent: curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh",
+            Self::DeepSeek => "Install DeepSeek Harness: npm install -g @deepseek-ai/dsh",
         }
     }
 
@@ -67,15 +80,18 @@ impl Backend {
         match self {
             Self::Claude => &["claude-code-acp", "claude-agent-acp"],
             Self::Codex => &["codex-acp"],
-            Self::Grok | Self::Antigravity => &[],
+            Self::Grok | Self::Antigravity | Self::Prime | Self::DeepSeek => &[],
         }
     }
 
-    /// Arguments that make the CLI itself speak ACP on stdio (verified against `--help`:
-    /// `grok agent stdio`, whose initialize answers with ACP protocol version 1).
+    /// Arguments that make the CLI itself speak ACP on stdio (verified against `--help` and an
+    /// `initialize` handshake answering ACP protocol version 1: `grok agent stdio`,
+    /// `prime-agent --mode acp` 0.10, `dsh --profile acp` 0.3).
     pub fn native_acp_args(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Grok => Some(&["agent", "--no-leader", "stdio"]),
+            Self::Prime => Some(&["--mode", "acp"]),
+            Self::DeepSeek => Some(&["--profile", "acp"]),
             Self::Claude | Self::Codex | Self::Antigravity => None,
         }
     }
@@ -90,6 +106,8 @@ impl Backend {
             Self::Codex => "Ask mode needs the ACP adapter: npm install -g @zed-industries/codex-acp (codex-acp)",
             Self::Grok => "Ask mode needs a Grok Build version with `grok agent stdio`",
             Self::Antigravity => "Antigravity (agy) has no ACP mode yet, so it runs in Auto and Review only",
+            Self::Prime => "Ask mode needs a Prime Agent version with `prime-agent --mode acp`",
+            Self::DeepSeek => "Ask mode needs a DeepSeek Harness version with the `acp` profile (`dsh --profile acp`)",
         }
     }
 }
@@ -310,5 +328,33 @@ mod tests {
         let agy = BackendInfo { backend: Backend::Antigravity, path: None, acp: None };
         assert!(agy.ask_unavailable().is_some_and(|h| h.contains("no ACP mode")));
         assert_eq!(Backend::Antigravity.binary(), "agy");
+    }
+
+    #[test]
+    fn prime_and_deepseek_speak_acp_natively() {
+        assert_eq!(Backend::from_id("prime"), Some(Backend::Prime));
+        assert_eq!(Backend::from_id("deepseek"), Some(Backend::DeepSeek));
+        assert_eq!(Backend::Prime.binary(), "prime-agent");
+        assert_eq!(Backend::DeepSeek.binary(), "dsh");
+        assert_eq!(Backend::Prime.label(), "Prime Agent");
+        assert_eq!(Backend::DeepSeek.label(), "DeepSeek Harness");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut o = Overrides::default();
+        for (b, name, args) in [
+            (Backend::Prime, "prime-agent", vec!["--mode", "acp"]),
+            (Backend::DeepSeek, "dsh", vec!["--profile", "acp"]),
+        ] {
+            let bin = tmp.path().join(name);
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            o.binaries.insert(b, bin.clone());
+            let info = detect(b, &o);
+            assert_eq!(info.path, Some(bin.clone()));
+            let launch = info.acp.unwrap();
+            assert_eq!(launch.program, bin);
+            assert_eq!(launch.args, args);
+            // Not installed: Ask mode points at the CLI's installer.
+            let missing = BackendInfo { backend: b, path: None, acp: None };
+            assert_eq!(missing.ask_unavailable().as_deref(), Some(b.install_hint()));
+        }
     }
 }

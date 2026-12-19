@@ -1,0 +1,24 @@
+{"type":"session","version":3,"id":"01a2909b-0000-7000-8000-000000000001","timestamp":"2026-12-19T23:20:15.104Z","cwd":"/proj","rlmDepth":0}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"user","content":[{"text":"fix a.py","type":"text"}],"timestamp":1}}
+{"type":"message_end","message":{"role":"user","content":[{"text":"fix a.py","type":"text"}],"timestamp":1}}
+{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"stop","timestamp":2},"assistantMessageEvent":{"type":"start"}}
+{"type":"message_update","message":{"role":"assistant","content":[]},"assistantMessageEvent":{"type":"thinking_delta","contentIndex":0,"delta":"hmm"}}
+{"type":"message_update","message":{"role":"assistant","content":[]},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Looking "}}
+{"type":"message_update","message":{"role":"assistant","content":[]},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"at it."}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","thinkingSignature":""},{"type":"text","text":"Looking at it."},{"type":"toolCall","id":"call_1","name":"ipython","arguments":{"code":"print(open('a.py').read())"}},{"type":"toolCall","id":"call_2","name":"edit","arguments":{"path":"a.py","old_str":"x = 1","new_str":"x = 2"}}],"usage":{"input":10,"output":5,"cost":{"total":0.5}},"stopReason":"toolUse","timestamp":3}}
+{"type":"tool_execution_start","toolCallId":"call_1","toolName":"ipython","args":{"code":"print(open('a.py').read())"}}
+{"type":"tool_execution_update","toolCallId":"call_1","toolName":"ipython","partialResult":{"content":[{"type":"text","text":"x = 1"}]}}
+{"type":"tool_execution_end","toolCallId":"call_1","toolName":"ipython","result":{"content":[{"type":"text","text":"x = 1\n"}],"details":{"status":"ok","stdout":"x = 1\n","stderr":"","durationMs":3,"kernelRestarted":false}},"isError":false}
+{"type":"message_start","message":{"role":"toolResult","toolCallId":"call_1","toolName":"ipython","content":[{"type":"text","text":"x = 1\n"}],"isError":false,"timestamp":4}}
+{"type":"message_end","message":{"role":"toolResult","toolCallId":"call_1","toolName":"ipython","content":[{"type":"text","text":"x = 1\n"}],"isError":false,"timestamp":4}}
+{"type":"tool_execution_start","toolCallId":"call_2","toolName":"edit","args":{"path":"a.py","old_str":"x = 1","new_str":"x = 2"}}
+{"type":"tool_execution_end","toolCallId":"call_2","toolName":"edit","result":{"content":[{"type":"text","text":"Edited a.py"}],"details":{}},"isError":false}
+{"type":"message_end","message":{"role":"toolResult","toolCallId":"call_2","toolName":"edit","content":[{"type":"text","text":"Edited a.py"}],"isError":false,"timestamp":5}}
+{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"toolUse"},"toolResults":[]}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"timestamp":6}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done: x is 2."}],"usage":{"cost":{"total":0.25}},"stopReason":"stop","timestamp":6}}
+{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"Done: x is 2."}],"stopReason":"stop"},"toolResults":[]}
+{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"Done: x is 2."}],"stopReason":"stop"}]}
