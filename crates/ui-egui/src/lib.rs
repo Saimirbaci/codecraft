@@ -70,6 +70,7 @@ mod selfupdate_ui;
 mod services_panel;
 mod spec_draft_ui;
 mod spec_panel;
+mod picore_panel;
 mod settings_pages;
 mod settings_ui;
 mod state;
@@ -142,6 +143,8 @@ pub struct UiState {
     pub refactor: refactor_ui::RefactorUi,
     /// Settings dialog, keymap editor, Quick Switch and Edit Configurations view state.
     pub prefs: settings_ui::PrefsUi,
+    /// PI Core tool window drafts (prompt, edited payload, annotation).
+    pub picore: picore_panel::PiCoreUi,
     /// Last size of each floating window, by key (see `windows`); persisted.
     pub window_sizes: std::collections::BTreeMap<String, [f32; 2]>,
     /// Project window requests from this window's effects, handled by the app after the frame.
@@ -187,6 +190,7 @@ impl UiState {
             vcs: vcs_panels::VcsUi::default(),
             refactor: refactor_ui::RefactorUi::default(),
             prefs: settings_ui::PrefsUi::default(),
+            picore: picore_panel::PiCoreUi::default(),
             window_sizes: Default::default(),
             window_requests: Vec::new(),
             open_choice: None,
