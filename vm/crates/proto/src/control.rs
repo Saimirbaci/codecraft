@@ -56,7 +56,7 @@ pub struct PortForward {
     /// Host address the daemon listens on.
     pub host_ip: String,
     pub host_port: u16,
-    /// `tcp` (UDP is not forwarded yet).
+    /// `tcp` or `udp`.
     pub protocol: String,
     /// Container name (first name, without the leading slash).
     pub container: String,

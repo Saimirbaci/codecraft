@@ -6,8 +6,9 @@ pull, run, stop, logs, exec, published ports, volumes, bind mounts, build, compo
 Code: `vm/` (its own cargo workspace). User docs: `vm/README.md`. Feature survey of what we
 match: `docs/observation/orbstack-2.1.1-features.md`.
 
-Status (2026-12-17): first working version on macOS 14 / Apple silicon. Linux builds and is
-designed for, but has not been run on a Linux host yet. Windows is not started.
+Status (2026-12-19): first working version on macOS 14 / Apple silicon. Linux builds and its unit
+tests pass on Linux, but the VM has not been booted on a KVM host yet. Windows builds and reports
+"not supported yet"; the plan is in "Linux and Windows".
 
 ## 1. Architecture
 
@@ -131,7 +132,16 @@ and every 30 s; each published TCP port gets a host listener that splices connec
 port on the guest's loopback, where dockerd's userland proxy forwards to the container. Default
 bind is **127.0.0.1** (and `::1` for browsers' `localhost`) even when the container asks for all
 interfaces; `publish_on_all_interfaces: true` restores Docker's `0.0.0.0`. An explicit host IP in
-`-p 127.0.0.1:…` is kept. UDP ports are not forwarded yet.
+`-p 127.0.0.1:…` is kept.
+
+UDP ports (`-p 5353:53/udp`) are forwarded the same way, without a network device: the daemon
+binds the host port and gives each host peer (client address) its own vsock connection to the
+agent (`Target::Udp`), on which every `Data` frame is exactly one datagram in each direction. The
+agent sends the datagrams from a socket connected to the port on the guest's loopback (dockerd's
+userland proxy takes it from there) and returns the replies; the daemon sends them to the peer
+from the published port. An association ends after 90 s without traffic (like Docker's proxy),
+when the port is unpublished, or when either side closes; at most 1024 peers per socket
+(`proto/src/udp.rs`, tested end to end over socket pairs with a UDP echo server).
 
 A taken host port fails like Docker. dockerd only sees the guest's ports, so on its own it would
 start a container whose host port another program (OrbStack, Docker Desktop, a dev server) holds,
@@ -148,7 +158,7 @@ engine already forwards are left to dockerd (which refuses duplicates itself). S
 pass the check (restart policies, `docker restart`, a port taken between check and listen) are
 caught by the port watcher: when it cannot listen on a new forward it stops the container and sets
 `status.last_error`. With `publish_on_all_interfaces` the check binds `0.0.0.0` and probes
-loopback. UDP is not forwarded and not checked. The proxy costs nothing measurable on `docker
+loopback. A UDP port is checked with a bind only (there is nothing to connect to). The proxy costs nothing measurable on `docker
 cp` (300 MB in 1.2 s either way) and ~10 % on a legacy-builder context upload (300 MB: 6.8 s vs
 6.2 s); request bytes are coalesced into 64 KiB frames (writing each chunk-size line as its own
 vsock frame made it 4× slower).
@@ -316,23 +326,47 @@ e2e` (3.2 s).
 
 ## 6. Linux and Windows
 
-**Linux** (same design, KVM instead of HVF): the daemon, CLI and vmm compile for Linux
-(`cargo clippy --target aarch64-unknown-linux-musl` is clean); `paths`, shares (`$HOME`, `/tmp`)
-and library names (`libkrun.so.1`, `libkrunfw.so.5`) are handled. Not yet run on a Linux host.
-Missing: an install path for libkrun/libkrunfw (`build-libkrun.sh` only automates macOS; on Fedora
-`dnf install libkrun libkrunfw` then symlink into `lib/`; elsewhere build libkrunfw's kernel), a
-`/dev/kvm` permission check in `start` (only `doctor` checks), x86_64 testing (minirootfs checksum
-is pinned, the guest builds for `x86_64-unknown-linux-musl`). A "native" mode (dockerd directly on
-the host, no VM) would be cheaper on Linux but loses the isolation the sandbox use-case wants.
+Which hosts can run the VM is one function, `proto::host::check()`: macOS needs Apple silicon;
+Linux needs `/dev/kvm` to open read-write (a missing device or a missing `kvm` group membership
+gets a message saying what to do); anything else gets "not supported yet". The daemon calls it
+before every VM start, `ccengine doctor` shows it.
 
-**Windows**: needs a `Hypervisor` backend over WHPX (Windows Hypervisor Platform) or Hyper-V
-(HCS), a vsock equivalent (Hyper-V sockets, `AF_HYPERV`), virtio-fs or 9p/SMB shares, and named
-pipes (`//./pipe/docker_engine`) instead of unix sockets in the daemon and CLI. The guest side
-(agent, system image, protocol) is reusable as is. Alternatively WSL2 could host dockerd directly.
+**Linux** (same design, KVM instead of HVF): the whole workspace builds and its unit tests pass on
+Linux (run in an aarch64 Alpine container, 2026-12-19; `cargo clippy --target
+aarch64-unknown-linux-musl --all-targets` is clean on macOS too). Paths, shares (`$HOME`, `/tmp`)
+and library names (`libkrun.so.1`, `libkrunfw.so.5`) are handled. That container run found two
+Linux-only problems, both fixed: as root the default config was invalid (`$HOME` = `/root`, which
+the guest needs; a reserved home is no longer shared by default), and a statically linked
+`codecraft-vmm` (musl's default) cannot `dlopen` libkrun (it now says so, and `install.sh` links
+the host binaries dynamically on musl hosts). `build-libkrun.sh` links the distribution's
+`libkrun.so.1`/`libkrunfw.so.5` into `lib/` (or from `LIBKRUN_LIB_DIR`) and warns when
+`/dev/kvm` is not usable. Still not booted on a real KVM host (no Linux machine with KVM here:
+Apple silicon has no nested virtualization for OrbStack's VM): first boot, virtio-fs ownership
+with a non-root host user, and x86_64 (the minirootfs checksum is pinned, the guest builds for
+`x86_64-unknown-linux-musl`) need that test. A "native" mode (dockerd directly on the host, no
+VM) would be cheaper on Linux but loses the isolation the sandbox use-case wants.
+
+**Windows**: all binaries build for `x86_64-pc-windows-msvc` (`cargo clippy --target
+x86_64-pc-windows-msvc --all-targets` is clean): the unix-socket daemon and CLI are compiled only
+on Unix (`app.rs`), and on Windows `ccengine` and `codecraft-engined` print that the host is not
+supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in order of cost:
+1. **WSL2 host** (most practical): run the Linux build of `codecraft-engined` inside a small WSL2
+   distribution (WSL2 is itself a Hyper-V VM with a real Linux kernel, so dockerd can run there
+   directly, no libkrun), and have the Windows `ccengine` start it (`wsl.exe -d codecraft --exec
+   …`) and expose the Docker API as the named pipe `//./pipe/codecraft_engine` (Docker CLI and
+   the IDE accept `npipe://`), relaying to the daemon's unix socket over `wsl.exe`/AF_UNIX
+   (Windows supports AF_UNIX sockets since 1803, so the relay is a small splice). Shares: WSL2
+   mounts `C:\` at `/mnt/c` (9p; slow for small files, the same trade-off Docker Desktop's WSL2
+   backend makes).
+2. **Hyper-V/WHPX backend** for the same `VmSpec`: the Host Compute Service (HCS) creates a
+   utility VM with Hyper-V sockets (`AF_HYPERV`, the vsock equivalent: the guest agent needs only
+   a different address family) and Plan 9 or virtio-fs shares; libkrun has no Windows port, so this
+   is a new `Hypervisor` implementation plus named-pipe servers in the daemon. The guest side
+   (agent, system image, wire protocol) is reused unchanged.
 
 ## 7. Known gaps
 
-- UDP port publishing; IPv6 egress; UDP egress other than DNS (QUIC falls back to TCP).
+- IPv6 egress; UDP egress other than DNS (QUIC falls back to TCP). (UDP *publishing* works.)
 - Small-file I/O on bind mounts is 3–4× slower than OrbStack (see File sharing): libkrun's
   virtio-fs answers every request synchronously on one thread per share, and waking an idle vCPU
   costs a host thread wakeup. Needs libkrun changes (async RELEASE, no FLUSH round trip, more

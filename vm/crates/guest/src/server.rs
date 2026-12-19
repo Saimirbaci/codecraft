@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use codecraft_engine_proto::splice;
 use codecraft_engine_proto::wire::{self, AGENT_PORT, FrameKind, GUEST_DOCKER_SOCK, Request, Response, Target};
+use codecraft_engine_proto::{splice, udp};
 
 use crate::sys;
 
@@ -101,6 +101,9 @@ fn handle(mut conn: UnixStream, agent: &Arc<Agent>) {
 }
 
 fn connect(mut conn: UnixStream, target: Target) {
+    if let Target::Udp(addr) = &target {
+        return connect_udp(conn, addr);
+    }
     let result = match &target {
         Target::Unix(path) => UnixStream::connect(path).map(Upstream::Unix),
         Target::Tcp(addr) => match addr.parse::<SocketAddr>() {
@@ -110,6 +113,7 @@ fn connect(mut conn: UnixStream, target: Target) {
             }),
             Err(_) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad address {addr}"))),
         },
+        Target::Udp(_) => return,
     };
     match result {
         Ok(up) => {
@@ -123,6 +127,31 @@ fn connect(mut conn: UnixStream, target: Target) {
         }
         Err(e) => {
             let _ = wire::write_json(&mut conn, &Response::err(format!("connect {target:?}: {e}")));
+        }
+    }
+}
+
+/// A published UDP port: datagrams from the host peer go out of a socket connected to `addr`
+/// (dockerd's userland proxy on the guest's loopback), replies come back as frames.
+fn connect_udp(mut conn: UnixStream, addr: &str) {
+    let socket = addr.parse::<SocketAddr>().map_err(|_| format!("bad address {addr}")).and_then(|sa| {
+        let local = if sa.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+        } else {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0))
+        };
+        let s = UdpSocket::bind(local).map_err(|e| e.to_string())?;
+        s.connect(sa).map_err(|e| e.to_string())?;
+        Ok(s)
+    });
+    match socket {
+        Ok(socket) => {
+            if wire::write_json(&mut conn, &Response::ok()).is_ok() {
+                let _ = udp::relay_guest(conn, socket);
+            }
+        }
+        Err(e) => {
+            let _ = wire::write_json(&mut conn, &Response::err(format!("udp {addr}: {e}")));
         }
     }
 }

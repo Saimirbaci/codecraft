@@ -39,9 +39,17 @@ ccengine install-cli --register-plugins  # adds ~/.codecraft/engine/cli-plugins 
 ## Linux
 
 Same engine on KVM. Install libkrun and libkrunfw from your distribution (Fedora:
-`dnf install libkrun libkrunfw`) and link `libkrun.so.1` and `libkrunfw.so.5` into
-`~/.codecraft/engine/lib/`, make sure you can open `/dev/kvm`, then run `install.sh`. Not yet
-tested on a Linux host (see the design doc).
+`dnf install libkrun libkrunfw`), make sure you can open `/dev/kvm` read-write (`sudo usermod
+-aG kvm $USER`, then log in again), then run `vm/scripts/build-libkrun.sh` (it links the
+distribution's `libkrun.so.1` and `libkrunfw.so.5` into `~/.codecraft/engine/lib/`; set
+`LIBKRUN_LIB_DIR` if they live elsewhere) and `install.sh`. `ccengine doctor` checks `/dev/kvm`.
+Builds and unit tests pass on Linux; the VM has not been booted on a KVM host yet (see the design
+doc).
+
+## Windows
+
+Not supported yet: the binaries build and say so. The plan (a WSL2-hosted daemon behind a named
+pipe, or a Hyper-V backend) is in the design doc, "Linux and Windows".
 
 ## Use
 
@@ -84,7 +92,8 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
 
 - Memory is only used as the guest touches it and is given back when freed; when the VM has been
   quiet for ~15 s the guest drops its file caches so that memory goes back to macOS too.
-- Published ports bind to `127.0.0.1` (and `::1`) unless `publish_on_all_interfaces` is true. A
+- Published TCP and UDP ports bind to `127.0.0.1` (and `::1`) unless `publish_on_all_interfaces`
+  is true. A
   host port already used by another program (OrbStack, Docker Desktop, a dev server) fails the
   start like Docker: `Bind for 127.0.0.1:8080 failed: port is already allocated`.
 - Bind mounts work for paths under the shares, at the same paths as on the host.

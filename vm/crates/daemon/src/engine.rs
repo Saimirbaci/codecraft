@@ -49,7 +49,8 @@ pub struct Engine {
     changed: Condvar,
     active: AtomicUsize,
     last_activity: Mutex<Instant>,
-    pub forwards: Mutex<BTreeMap<(String, u16), Forwarder>>,
+    /// Keyed by (host ip, host port, protocol).
+    pub forwards: Mutex<BTreeMap<(String, u16, String), Forwarder>>,
     /// Containers being stopped because a published port is taken on the host.
     pub clash_stops: Mutex<BTreeSet<String>>,
 }
