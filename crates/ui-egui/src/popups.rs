@@ -7,7 +7,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontId, Frame, Key, Margin, Modifiers, RichText, ScrollArea, Sense, TextEdit, vec2};
 use serde_json::{Value, json};
 
-use codecraft_engine::about;
+use codecraft_engine::{about, app_update};
 use codecraft_engine::popup::NewItemKind;
 use codecraft_engine::{Popup, Session, registry};
 
@@ -850,9 +850,18 @@ fn find_in_files(ctx: &egui::Context, s: &mut Session, st: &mut UiState, width: 
     }
 }
 
-fn about(ctx: &egui::Context, s: &mut Session, st: &UiState) {
+fn about(ctx: &egui::Context, s: &mut Session, st: &mut UiState) {
     let mut open = true;
     let info = about::BuildInfo::current();
+    // An installed app checks once a session when About opens, so the line below is current.
+    if s.app_update.last_check.is_none()
+        && !s.app_update.busy
+        && s.app_update.available.is_none()
+        && app_update::may_check_on_its_own(s)
+    {
+        let _ = s.execute("update.check", &json!({"quiet": true}));
+    }
+    let mut action: Option<(&str, Value)> = None;
     crate::windows::resizable(egui::Window::new(format!("About {}", about::DISPLAY_NAME)), st, "about")
         .id(egui::Id::new("about-window"))
         .open(&mut open)
@@ -861,6 +870,8 @@ fn about(ctx: &egui::Context, s: &mut Session, st: &UiState) {
             ui.label(RichText::new(about::DISPLAY_NAME).size(22.0).strong());
             ui.label(format!("Version {}", info.version_line()));
             ui.label(RichText::new(info.platform()).color(st.theme.text_muted));
+            ui.add_space(4.0);
+            update_line(ui, s, st, &mut action);
             ui.add_space(6.0);
             ui.label("A native IDE written in Rust for Rust, Python, C/C++, SQL and more, built for people and coding agents alike.");
             ui.label("Debugging, code analysis, profiling and databases in one fast native app.");
@@ -885,9 +896,84 @@ fn about(ctx: &egui::Context, s: &mut Session, st: &UiState) {
                 }
             });
         });
+    if let Some((id, params)) = action {
+        run_command(s, st, id, &params);
+    }
     if !open {
         s.popup = None;
     }
+}
+
+/// About's update line: checking, ready to restart, available, up to date or why the check failed.
+fn update_line(ui: &mut egui::Ui, s: &Session, st: &UiState, action: &mut Option<(&'static str, Value)>) {
+    let check_button = |ui: &mut egui::Ui, label: &str, action: &mut Option<(&'static str, Value)>| {
+        if ui.small_button(label).clicked() {
+            *action = Some(("app.checkForUpdates", Value::Null));
+        }
+    };
+    ui.horizontal_wrapped(|ui| {
+        if s.app_update.busy {
+            ui.spinner();
+            ui.label(RichText::new("Checking for updates…").color(st.theme.text_muted));
+        } else if let Some(id) = s.selfupdate.ready.clone() {
+            ui.label(RichText::new("An update is installed.").color(st.theme.success));
+            if ui.small_button("Restart now").clicked() {
+                *action = Some(("selfupdate.restartInto", json!({"id": id})));
+            }
+        } else if let Some(version) = s.app_update.available.as_ref().map(|m| m.version.clone()) {
+            ui.label(
+                RichText::new(format!("{} {version} is available (you have {}).", about::DISPLAY_NAME, about::VERSION))
+                    .color(st.theme.accent)
+                    .strong(),
+            );
+            if app_update::can_install(s) {
+                if ui.small_button("Install Update").clicked() {
+                    *action = Some(("update.install", Value::Null));
+                }
+            } else {
+                ui.hyperlink_to("Download", app_update::release_page(&version));
+            }
+            ui.hyperlink_to("What's new", app_update::release_page(&version));
+        } else if let Some(last) = &s.app_update.last_check {
+            match &last.error {
+                None => {
+                    ui.label(
+                        RichText::new(format!("Up to date (checked {}).", ago(last.at))).color(st.theme.success),
+                    );
+                    check_button(ui, "Check Again", action);
+                }
+                Some(e) => {
+                    ui.label(RichText::new("Couldn't check for updates.").color(st.theme.warning))
+                        .on_hover_text(e.as_str());
+                    check_button(ui, "Try Again", action);
+                }
+            }
+        } else {
+            check_button(ui, "Check for Updates", action);
+        }
+    });
+    if let Some(e) = s.app_update.last_check.as_ref().and_then(|c| c.error.as_deref())
+        && !s.app_update.busy
+        && s.app_update.available.is_none()
+    {
+        ui.label(RichText::new(first_line(e)).small().color(st.theme.text_muted));
+    }
+}
+
+/// `just now`, `5 min ago`, `3 h ago`, `2 days ago`.
+fn ago(at: u64) -> String {
+    let secs = codecraft_selfupdate::now().saturating_sub(at);
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86_400 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() > 200 { format!("{}…", line.chars().take(200).collect::<String>()) } else { line.to_string() }
 }
 
 #[cfg(test)]

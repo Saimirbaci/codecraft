@@ -23,6 +23,8 @@ pub struct State {
     /// A newer release found by the last check (or install attempt).
     pub available: Option<upd::Manifest>,
     pub startup_checked: bool,
+    /// The outcome of the last check this session (manual or automatic).
+    pub last_check: Option<LastCheck>,
     /// Where to look and whom to trust; tests replace it.
     pub config: upd::Config,
     /// Plain `http://` (a local test server).
@@ -33,8 +35,16 @@ pub struct State {
 }
 impl Default for State {
     fn default() -> Self {
-        Self { busy: false, available: None, startup_checked: false, config: upd::Config::release(), allow_http: false, rx: None, polled: None }
+        Self { busy: false, available: None, startup_checked: false, last_check: None, config: upd::Config::release(), allow_http: false, rx: None, polled: None }
     }
+}
+
+/// When the last check finished and why it failed (`None`: it reached the release).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastCheck {
+    /// Unix seconds.
+    pub at: u64,
+    pub error: Option<String>,
 }
 
 enum Reply {
@@ -44,7 +54,12 @@ enum Reply {
 
 pub(crate) fn specs() -> Vec<CommandSpec> {
     [
-        ("update.check", "Check for Updates", "{} — look for a newer signed release on GitHub; result in the status and notifications"),
+        (
+            "update.check",
+            "Check for Updates",
+            "{quiet?: bool} — look for a newer signed release on GitHub; result in the status and notifications \
+             (quiet: only a found update is announced)",
+        ),
         // The app menu's item (Code Craft › Check for Updates…): the same check.
         ("app.checkForUpdates", "Check for Updates…", "{} — look for a newer signed release on GitHub (same as update.check)"),
         (
@@ -56,10 +71,52 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
     .into_iter()
     .map(|(id, label, params)| {
         let mut s = spec(id, label, None, params, Context::Global, always, dispatch);
-        s.run = if id == "update.install" { |s, _| start_install(s) } else { |s, _| start_check(s, true) };
+        s.run = match id {
+            "update.install" => |s, _| start_install(s),
+            "update.check" => |s, p| start_check(s, !p.get("quiet").and_then(Value::as_bool).unwrap_or(false)),
+            _ => |s, _| start_check(s, true),
+        };
         s
     })
+    .chain(std::iter::once(spec(
+        "update.status",
+        "Update Status",
+        None,
+        "{} → {current, busy, available?: {version, url}, ready?, canInstall, lastCheck?: {at, error?}}",
+        Context::Global,
+        always,
+        |s, _| Ok(status(s)),
+    )))
     .collect()
+}
+
+fn status(s: &Session) -> Value {
+    json!({
+        "current": current(),
+        "busy": s.app_update.busy,
+        "available": s.app_update.available.as_ref().map(|m| json!({"version": m.version, "url": release_page(&m.version)})),
+        "ready": s.selfupdate.ready,
+        "canInstall": can_install(s),
+        "lastCheck": s.app_update.last_check.as_ref().map(|c| json!({"at": c.at, "error": c.error})),
+    })
+}
+
+/// The release's page on GitHub (notes and the full installers).
+pub fn release_page(version: &str) -> String {
+    format!("{}/releases/tag/v{version}", crate::about::REPOSITORY)
+}
+
+/// True when Install Update can work here (a launcher-managed install, not a developer build).
+pub fn can_install(s: &Session) -> bool {
+    managed(s)
+}
+
+/// True when opening About may check on its own: an installed app, not a developer build or a
+/// test session, with automatic checks not turned off.
+pub fn may_check_on_its_own(s: &Session) -> bool {
+    std::env::var_os("CODECRAFT_LAUNCHER").is_some()
+        && std::env::var_os("CODECRAFT_NO_UPDATE_CHECK").is_none()
+        && !s.selfupdate.isolated
 }
 fn dispatch(_: &mut Session, _: &Value) -> CmdResult {
     Err(CommandError::Failed("missing update operation".into()))
@@ -197,11 +254,7 @@ pub(crate) fn pump(s: &mut Session) {
     if poll && !s.app_update.busy {
         s.app_update.startup_checked = true;
         s.app_update.polled = Some(std::time::Instant::now());
-        if std::env::var_os("CODECRAFT_LAUNCHER").is_some()
-            && std::env::var_os("CODECRAFT_NO_UPDATE_CHECK").is_none()
-            && !s.selfupdate.isolated
-            && due(s)
-        {
+        if may_check_on_its_own(s) && due(s) {
             let _ = start_check(s, false);
         }
     }
@@ -222,25 +275,11 @@ fn due(s: &Session) -> bool {
 
 fn finish(s: &mut Session, reply: Reply) {
     match reply {
-        Reply::Checked { manual, result } => match result {
-            Ok(upd::Check::Available(m)) => {
-                s.notify(
-                    NotificationLevel::Info,
-                    "Update available",
-                    format!("Code Craft {} is available (this is {}). Run Install Update.", m.version, current()),
-                );
-                s.app_update.available = Some(m);
-            }
-            Ok(upd::Check::UpToDate) => {
-                s.app_update.available = None;
-                if manual {
-                    s.notify(NotificationLevel::Info, "Code Craft is up to date", format!("Version {}", current()));
-                }
-            }
-            // A background check that cannot reach GitHub is not worth an alert.
-            Err(e) if manual => s.notify(NotificationLevel::Error, "Update check failed", e),
-            Err(_) => (),
-        },
+        Reply::Checked { manual, result } => {
+            s.app_update.last_check =
+                Some(LastCheck { at: codecraft_selfupdate::now(), error: result.as_ref().err().cloned() });
+            checked(s, manual, result);
+        }
         Reply::Installed(Ok(Some((id, version)))) => {
             s.app_update.available = None;
             s.selfupdate.ready = Some(id.clone());
@@ -255,6 +294,28 @@ fn finish(s: &mut Session, reply: Reply) {
             s.notify(NotificationLevel::Info, "Code Craft is up to date", format!("Version {}", current()));
         }
         Reply::Installed(Err(e)) => s.notify(NotificationLevel::Error, "Update failed", e),
+    }
+}
+
+fn checked(s: &mut Session, manual: bool, result: Result<upd::Check, String>) {
+    match result {
+        Ok(upd::Check::Available(m)) => {
+            s.notify(
+                NotificationLevel::Info,
+                "Update available",
+                format!("Code Craft {} is available (this is {}). Run Install Update.", m.version, current()),
+            );
+            s.app_update.available = Some(m);
+        }
+        Ok(upd::Check::UpToDate) => {
+            s.app_update.available = None;
+            if manual {
+                s.notify(NotificationLevel::Info, "Code Craft is up to date", format!("Version {}", current()));
+            }
+        }
+        // A background check that cannot reach GitHub is not worth an alert (About shows it).
+        Err(e) if manual => s.notify(NotificationLevel::Error, "Update check failed", e),
+        Err(_) => (),
     }
 }
 

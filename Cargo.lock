@@ -1126,6 +1126,7 @@ dependencies = [
  "codecraft-spec",
  "codecraft-syntax",
  "codecraft-text",
+ "codecraft-update",
  "codecraft-workspace",
  "eframe",
  "egui",

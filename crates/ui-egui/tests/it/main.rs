@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+mod about_ui;
 mod agent_composer_ui;
 mod agent_connect_ui;
 mod agent_history_sr_ui;

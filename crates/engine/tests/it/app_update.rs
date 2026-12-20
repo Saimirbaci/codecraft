@@ -176,3 +176,29 @@ fn install_needs_a_launcher_managed_app() {
         assert!(err.to_string().contains("launcher"), "{err}");
     }
 }
+
+#[test]
+fn update_status_reports_the_last_check_and_what_is_available() {
+    let mut f = fixture();
+    let st = f.session.execute("update.status", &serde_json::Value::Null).unwrap();
+    assert_eq!(st["current"], env!("CARGO_PKG_VERSION"));
+    assert!(st["lastCheck"].is_null() && st["available"].is_null(), "{st}");
+
+    // Nothing published: the check fails; a quiet check records it without a notification.
+    let before = f.session.ws.notifications.len();
+    f.session.execute("update.check", &serde_json::json!({"quiet": true})).unwrap();
+    settle(&mut f.session);
+    let st = f.session.execute("update.status", &serde_json::Value::Null).unwrap();
+    assert!(st["lastCheck"]["error"].as_str().is_some_and(|e| !e.is_empty()), "{st}");
+    assert_eq!(f.session.ws.notifications.len(), before, "a quiet failed check does not notify");
+
+    publish(&f, "0.99.0", &f.secret.clone());
+    f.session.execute("update.check", &serde_json::json!({"quiet": true})).unwrap();
+    settle(&mut f.session);
+    let st = f.session.execute("update.status", &serde_json::Value::Null).unwrap();
+    assert_eq!(st["available"]["version"], "0.99.0", "{st}");
+    assert!(st["available"]["url"].as_str().is_some_and(|u| u.ends_with("/releases/tag/v0.99.0")), "{st}");
+    assert!(st["lastCheck"]["error"].is_null(), "{st}");
+    assert!(st["lastCheck"]["at"].as_u64().is_some_and(|t| t > 0), "{st}");
+    assert!(last_notification(&f.session).contains("Update available"), "a found update is announced even when quiet");
+}
