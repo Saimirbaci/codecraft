@@ -38,23 +38,73 @@ pub fn address(input: &str) -> Result<Url, Error> {
         return Url::from_file_path(input).map_err(|_| Error::BadUrl(input.into()));
     }
     let has_scheme = ["http://", "https://", "file://"].iter().any(|s| input.to_ascii_lowercase().starts_with(s));
-    let looks_like_host = !input.contains(char::is_whitespace)
-        && (input.contains('.') || input.starts_with("localhost"))
-        && !input.starts_with('.')
-        && !input.ends_with('.');
     if has_scheme {
         return Url::parse(input).map_err(|_| Error::BadUrl(input.into()));
     }
-    if looks_like_host && let Ok(url) = Url::parse(&format!("https://{input}")) {
-        return Ok(url);
+    let host = host_part(input);
+    let with_port = host_and_port(input).1.is_some();
+    let looks_like_host = !input.contains(char::is_whitespace)
+        && !host.is_empty()
+        && (host.contains('.') || host.contains(':') || is_local_name(host) || with_port)
+        && !input.starts_with('.')
+        && !input.ends_with('.');
+    if looks_like_host {
+        // Local servers and bare IP addresses rarely have a certificate: plain http for those.
+        let scheme = if is_local_host(host) || with_port && !host.contains('.') { "http" } else { "https" };
+        if let Ok(url) = Url::parse(&format!("{scheme}://{input}")) {
+            return Ok(url);
+        }
     }
     search(input)
+}
+
+/// `host[:port]` of a scheme-less address, before any path, query or fragment.
+fn authority(input: &str) -> &str {
+    input.split(['/', '?', '#']).next().unwrap_or("")
+}
+
+/// The host and port of a scheme-less address (`[::1]:8080` → (`::1`, Some("8080"))).
+fn host_and_port(input: &str) -> (&str, Option<&str>) {
+    let auth = authority(input);
+    let auth = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
+    if let Some(rest) = auth.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').unwrap_or((rest, ""));
+        let port = after.strip_prefix(':').filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        return (host, port);
+    }
+    match auth.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => (host, Some(port)),
+        _ => (auth, None),
+    }
+}
+
+fn host_part(input: &str) -> &str {
+    host_and_port(input).0
+}
+
+fn is_local_name(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || h.ends_with(".lan")
+}
+
+/// Loopback, private-network and link-local hosts, and any IP literal.
+fn is_local_host(host: &str) -> bool {
+    is_local_name(host) || host.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// A web search (DuckDuckGo's script-free HTML results).
 pub fn search(query: &str) -> Result<Url, Error> {
     let q: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     Url::parse(&format!("https://html.duckduckgo.com/html/?q={q}")).map_err(|_| Error::BadUrl(query.into()))
+}
+
+/// The `native-tls` feature only makes a connector available: without one passed in, ureq refuses
+/// every `https://` URL ("no TLS backend is configured"). Uses the system's certificate store.
+fn with_system_tls(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
+    match ureq::native_tls::TlsConnector::new() {
+        Ok(tls) => builder.tls_connector(std::sync::Arc::new(tls)),
+        Err(_) => builder,
+    }
 }
 
 /// Fetch and read a page. Blocking: call it on a worker.
@@ -76,7 +126,7 @@ pub fn load(url: &Url, blocker: &Blocker) -> Result<Page, Error> {
     if blocker.blocks_url(url) {
         return Err(Error::Fetch(format!("{} is on the ad and tracker block list", url.host_str().unwrap_or(""))));
     }
-    let agent = ureq::AgentBuilder::new().timeout(TIMEOUT).redirects(8).user_agent(USER_AGENT).build();
+    let agent = with_system_tls(ureq::AgentBuilder::new()).timeout(TIMEOUT).redirects(8).user_agent(USER_AGENT).build();
     let resp = agent
         .request_url("GET", url)
         .set("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5")
@@ -108,7 +158,16 @@ mod tests {
     fn the_address_bar_takes_urls_hosts_paths_and_searches() {
         assert_eq!(address("https://docs.rs/serde").unwrap().as_str(), "https://docs.rs/serde");
         assert_eq!(address("docs.rs/serde").unwrap().as_str(), "https://docs.rs/serde");
-        assert_eq!(address("localhost:8080/x").unwrap().as_str(), "https://localhost:8080/x");
+        assert_eq!(address("localhost:8080/x").unwrap().as_str(), "http://localhost:8080/x");
+        assert_eq!(address("localhost").unwrap().as_str(), "http://localhost/");
+        assert_eq!(address("127.0.0.1:3000").unwrap().as_str(), "http://127.0.0.1:3000/");
+        assert_eq!(address("192.168.1.5/admin").unwrap().as_str(), "http://192.168.1.5/admin");
+        assert_eq!(address("[::1]:8080").unwrap().as_str(), "http://[::1]:8080/");
+        assert_eq!(address("app.localhost:5173").unwrap().as_str(), "http://app.localhost:5173/");
+        assert_eq!(address("printer.local").unwrap().as_str(), "http://printer.local/");
+        assert_eq!(address("spark:8080/v1").unwrap().as_str(), "http://spark:8080/v1", "a bare host with a port");
+        assert_eq!(address("example.com:8443").unwrap().as_str(), "https://example.com:8443/");
+        assert_eq!(address("http://docs.rs/serde").unwrap().as_str(), "http://docs.rs/serde", "an explicit http stays");
         assert_eq!(address("/tmp/a b.html").unwrap().scheme(), "file");
         let s = address("rust borrow checker").unwrap();
         assert_eq!(s.host_str(), Some("html.duckduckgo.com"));
@@ -134,6 +193,20 @@ mod tests {
     }
 
     #[test]
+    fn https_pages_have_a_tls_backend() {
+        // A port that accepts and hangs up: the load must get as far as the TLS handshake.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in listener.incoming().take(1) {
+                drop(s);
+            }
+        });
+        let err = load(&Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap(), &Blocker::new()).unwrap_err();
+        assert!(!err.to_string().contains("no TLS backend"), "https must reach the handshake: {err}");
+    }
+
+    #[test]
     fn a_local_server_page_is_fetched_and_read() {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -153,7 +226,8 @@ mod tests {
             }
         });
         let b = Blocker::new();
-        let page = load(&Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(), &b).unwrap();
+        // Typed without a scheme, as in the address bar: a local server is reached over plain http.
+        let page = load(&address(&format!("127.0.0.1:{port}")).unwrap(), &b).unwrap();
         assert_eq!(page.title, "Served");
         assert_eq!(page.links, [format!("http://127.0.0.1:{port}/next")]);
         let err = load(&Url::parse(&format!("http://127.0.0.1:{port}/img")).unwrap(), &b).unwrap_err();
