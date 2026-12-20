@@ -212,3 +212,30 @@ fn connection_errors_are_errors_not_panics() {
         }
     }
 }
+
+/// A local port that accepts and hangs up: an `https://` URL to it reaches the TLS handshake.
+fn hang_up_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in listener.incoming().take(1) {
+            drop(s);
+        }
+    });
+    port
+}
+
+#[test]
+fn https_requests_have_a_tls_backend() {
+    let req = codecraft_http::ResolvedRequest {
+        name: None,
+        method: "GET".into(),
+        url: format!("https://127.0.0.1:{}/", hang_up_port()),
+        headers: Vec::new(),
+        body: Vec::new(),
+        follow_redirects: true,
+        unresolved: Vec::new(),
+    };
+    let err = execute(&req, &opts()).unwrap_err().to_string();
+    assert!(!err.contains("no TLS backend"), "https must reach the handshake: {err}");
+}

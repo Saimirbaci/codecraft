@@ -68,9 +68,18 @@ impl Response {
     }
 }
 
+/// The `native-tls` feature only makes a connector available: without one passed in, ureq refuses
+/// every `https://` URL ("no TLS backend is configured"). Uses the system's certificate store.
+fn with_system_tls(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
+    match ureq::native_tls::TlsConnector::new() {
+        Ok(tls) => builder.tls_connector(std::sync::Arc::new(tls)),
+        Err(_) => builder,
+    }
+}
+
 /// Send `req` and read the response. HTTP error statuses (4xx/5xx) are responses, not errors.
 pub fn execute(req: &ResolvedRequest, opts: &ExecOptions) -> Result<Response, HttpError> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = with_system_tls(ureq::AgentBuilder::new())
         .timeout_connect(opts.connect_timeout)
         .timeout_read(opts.read_timeout)
         .timeout_write(opts.read_timeout)

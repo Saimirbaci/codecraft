@@ -284,3 +284,20 @@ fn the_committed_public_key_is_a_valid_key() {
     let cfg = upd::Config::release();
     assert_ne!(cfg.public_key, [0; 32], "run `cargo xtask update-keygen` and commit crates/update/update.pub");
 }
+
+#[test]
+fn https_fetches_have_a_tls_backend() {
+    // A port that accepts and hangs up: the fetch must get as far as the TLS handshake.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in listener.incoming().take(1) {
+            drop(s);
+        }
+    });
+    let mut sink = Vec::new();
+    let err = upd::Fetch::get(&upd::Http::new(), &format!("https://127.0.0.1:{port}/update.json"), 1024, &mut sink)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("no TLS backend"), "https must reach the handshake: {err}");
+}
