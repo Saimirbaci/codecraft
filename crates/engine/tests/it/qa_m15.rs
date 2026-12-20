@@ -39,9 +39,9 @@ fn write(root: &Path, files: &[(&str, &str)]) {
 }
 
 fn pump_until(s: &mut Session, what: &str, secs: u64, mut done: impl FnMut(&mut Session) -> bool) {
-    let start = Instant::now();
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(secs));
     while !done(s) {
-        assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}: {}", s.status);
+        assert!(Instant::now() < deadline, "timed out waiting for {what}: {}", s.status);
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -415,7 +415,7 @@ fn wait_job(s: &mut Session, job: u64, secs: u64) -> Value {
             }
             _ => {}
         }
-        assert!(start.elapsed() < Duration::from_secs(secs), "timed out: {j}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(secs)), "timed out: {j}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }

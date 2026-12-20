@@ -69,7 +69,7 @@ fn wait_job(s: &mut Session, job: u64, secs: u64) -> Result<(), String> {
             Some("failed") => return Err(j["error"].as_str().unwrap_or("failed").to_string()),
             _ => {}
         }
-        if start.elapsed() > Duration::from_secs(secs) {
+        if start.elapsed() > crate::patience(Duration::from_secs(secs)) {
             return Err(format!("timed out: {j}"));
         }
         std::thread::sleep(Duration::from_millis(20));

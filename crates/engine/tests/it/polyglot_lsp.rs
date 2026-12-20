@@ -11,7 +11,7 @@ use codecraft_engine::{LspStatus, ServerKind, Session};
 
 fn wait(s: &mut Session, what: &str, secs: u64, mut done: impl FnMut(&Session) -> bool) -> bool {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(secs) {
+    while start.elapsed() < crate::patience(Duration::from_secs(secs)) {
         s.pump();
         if done(s) {
             return true;
