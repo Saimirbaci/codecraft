@@ -73,7 +73,7 @@ fn session(e: &Env, shell: &str) -> Session {
     ];
     s.execute("file.open", &json!({ "path": e.root })).unwrap();
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(30) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -93,7 +93,7 @@ fn wait_text(s: &mut Session, tab: u64, needle: &str) -> String {
         if t.contains(needle) {
             return t;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "no `{needle}` in:\n{t}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "no `{needle}` in:\n{t}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -101,7 +101,7 @@ fn wait_text(s: &mut Session, tab: u64, needle: &str) -> String {
 fn wait_file(path: &Path, needle: &str) {
     let start = Instant::now();
     while !std::fs::read_to_string(path).is_ok_and(|t| t.contains(needle)) {
-        assert!(start.elapsed() < Duration::from_secs(20), "no `{needle}` in {}", path.display());
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "no `{needle}` in {}", path.display());
         std::thread::sleep(Duration::from_millis(20));
     }
 }

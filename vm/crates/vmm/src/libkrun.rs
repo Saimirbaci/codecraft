@@ -45,6 +45,14 @@ impl Libkrun {
 
     /// Loads libkrun from `lib_dir`, or from the system search path.
     pub fn load(lib_dir: Option<&Path>) -> Result<Self, VmmError> {
+        // A fully static binary (musl's default, e.g. built on Alpine) cannot dlopen anything.
+        if cfg!(all(target_env = "musl", target_feature = "crt-static")) {
+            return Err(VmmError::Unsupported(
+                "codecraft-vmm was linked statically (musl) and cannot load libkrun; rebuild it with \
+                 RUSTFLAGS=\"-C target-feature=-crt-static\" (vm/scripts/install.sh does this on musl hosts)"
+                    .into(),
+            ));
+        }
         let (library, krunfw) = match lib_dir {
             Some(dir) => (dir.join(LIBKRUN), Some(dir.join(LIBKRUNFW))),
             None => (PathBuf::from(LIBKRUN), None),

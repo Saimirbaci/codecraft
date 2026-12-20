@@ -23,7 +23,7 @@ use codecraft_workspace::ProblemSource;
 
 fn pump_until(s: &mut Session, what: &str, secs: u64, mut done: impl FnMut(&mut Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(secs) {
+    while start.elapsed() < crate::patience(Duration::from_secs(secs)) {
         s.pump();
         if done(s) {
             return;
@@ -287,13 +287,13 @@ fn a_result_for_an_older_revision_is_mapped_forward() {
     assert!(s.analysis.editor.live.running(&app));
     let t0 = Instant::now();
     while !std::fs::read_to_string(&log).unwrap_or_default().contains("done") {
-        assert!(t0.elapsed() < Duration::from_secs(20));
+        assert!(t0.elapsed() < crate::patience(Duration::from_secs(20)));
         std::thread::sleep(Duration::from_millis(10));
     }
     // The process log precedes delivery of the worker result. Await actual readiness
     // without pumping, so slow scheduling cannot turn this into a cancellation test.
     while !s.analysis.editor.live.result_ready(&app) {
-        assert!(t0.elapsed() < Duration::from_secs(20));
+        assert!(t0.elapsed() < crate::patience(Duration::from_secs(20)));
         std::thread::sleep(Duration::from_millis(10));
     }
     // Insert a line above before the result is read: it is mapped to the newer text.

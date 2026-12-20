@@ -91,7 +91,7 @@ fn fixture() -> Fixture {
 }
 
 fn settle(s: &mut Session) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(20));
     s.pump();
     while s.app_update.busy && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));

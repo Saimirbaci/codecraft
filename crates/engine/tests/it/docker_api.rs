@@ -176,7 +176,7 @@ fn engine(dir: &std::path::Path) -> (PathBuf, Arc<Mutex<Fake>>) {
 fn pump_until(s: &mut Session, what: impl Fn(&Session) -> bool) {
     let start = Instant::now();
     while !what(s) {
-        assert!(start.elapsed() < Duration::from_secs(15), "timed out");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(15)), "timed out");
         docker::auto_refresh(s);
         s.pump();
         std::thread::sleep(Duration::from_millis(10));

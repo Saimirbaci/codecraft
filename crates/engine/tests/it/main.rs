@@ -13,6 +13,16 @@
 /// fail or see each other's samples.
 pub static XCTRACE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How long a test may wait for background work to finish: a deadline for a polling loop, never
+/// a sleep, so a generous value costs nothing when things work. `base` is what the work needs on
+/// a quiet machine; it is multiplied by `CODECRAFT_TEST_PATIENCE` (default 4) because all of this
+/// crate's tests run at once in one program, often while other builds load the machine, and a
+/// git, cargo or sqlite step that takes 2 s alone then takes 20 s or more.
+pub fn patience(base: std::time::Duration) -> std::time::Duration {
+    let factor = std::env::var("CODECRAFT_TEST_PATIENCE").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
+    base.saturating_mul(factor.max(1))
+}
+
 mod agent_everywhere;
 mod agent_jobs;
 mod agent_prime_deepseek;

@@ -1,7 +1,7 @@
 //! Application-level commands: Help and project windows. Each project window has its own
 //! `Session`; the shell owns the windows, so these commands ask it through effects.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use crate::commands::{CommandSpec, Context, always, ok, simple, spec};
 use crate::params::req_path;
@@ -10,16 +10,20 @@ use crate::{Effect, Popup, Session};
 /// The user guide shown by Help › Help.
 pub const HELP: &str = include_str!("help.md");
 
-/// Open project windows, as the shell last reported them (app-wide, not per session).
-static PROJECT_WINDOWS: AtomicUsize = AtomicUsize::new(1);
+thread_local! {
+    /// Open project windows, as the shell last reported them (app-wide, not per session). Per
+    /// thread: the shell and every session it drives live on the UI thread, and independent
+    /// shells (tests running in parallel) do not see each other's windows.
+    static PROJECT_WINDOWS: Cell<usize> = const { Cell::new(1) };
+}
 
 /// The shell reports how many project windows are open (Next/Previous need two).
 pub fn set_project_window_count(n: usize) {
-    PROJECT_WINDOWS.store(n, Ordering::Relaxed);
+    PROJECT_WINDOWS.with(|w| w.set(n));
 }
 
 pub fn project_window_count() -> usize {
-    PROJECT_WINDOWS.load(Ordering::Relaxed)
+    PROJECT_WINDOWS.with(Cell::get)
 }
 
 fn several_windows(_: &Session) -> Result<(), String> {
@@ -77,7 +81,6 @@ mod tests {
         s.execute("file.openInNewWindow", &json!({ "path": "/tmp/x" })).unwrap();
         assert_eq!(s.effects, vec![Effect::OpenProjectWindow("/tmp/x".into())]);
         assert!(s.execute("file.openInNewWindow", &Value::Null).is_err());
-        // The window count is process-wide; this is the only test that changes it.
         set_project_window_count(1);
         assert!(s.execute("window.nextProjectWindow", &Value::Null).is_err());
         set_project_window_count(2);
@@ -85,6 +88,15 @@ mod tests {
         s.execute("window.nextProjectWindow", &Value::Null).unwrap();
         s.execute("window.previousProjectWindow", &Value::Null).unwrap();
         assert_eq!(s.effects, vec![Effect::SwitchProjectWindow(1), Effect::SwitchProjectWindow(-1)]);
+        // Another UI thread (a parallel test's App) has its own count and cannot change ours.
+        set_project_window_count(2);
+        let other = std::thread::spawn(|| {
+            let seen = project_window_count();
+            set_project_window_count(1);
+            seen
+        });
+        assert_eq!(other.join().unwrap(), 1);
+        assert_eq!(project_window_count(), 2);
         set_project_window_count(1);
     }
 }

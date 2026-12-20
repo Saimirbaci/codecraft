@@ -49,7 +49,7 @@ fn session(home: &Path, project: &Path) -> Session {
 }
 
 fn wait(s: &mut Session, what: &str, mut cond: impl FnMut(&mut Session) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(60));
     while !cond(s) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         s.pump();
@@ -114,7 +114,7 @@ fn a_job_running_in_another_window_is_listed_as_running_not_interrupted() {
     let file = a.agents.sessions.project_dir(&proj).unwrap().join(format!("{key}.json"));
     let lock = agent_sessions::lock_file(&file);
     wait(&mut a, "the session and its lock on disk", |a| {
-        a.agents.sessions.flush(Duration::from_secs(5));
+        a.agents.sessions.flush(crate::patience(Duration::from_secs(5)));
         file.is_file() && lock.is_file()
     });
 
@@ -139,7 +139,7 @@ fn a_job_running_in_another_window_is_listed_as_running_not_interrupted() {
     wait(&mut a, "the job to stop", |a| status(a, id) == JobStatus::Stopped);
     wait(&mut a, "the lock to go", |a| {
         a.pump();
-        a.agents.sessions.flush(Duration::from_secs(5));
+        a.agents.sessions.flush(crate::patience(Duration::from_secs(5)));
         !lock.exists()
     });
     wait(&mut b, "window B to see it stop", |b| {
@@ -407,7 +407,7 @@ fn clean_up_removes_interrupted_sessions_with_their_own_worktrees_only() {
     // Then the sessions themselves.
     let r = s.execute("agent.sessions.cleanup", &json!({ "days": 0, "confirm": true })).unwrap();
     assert_eq!(r["removed"], 3, "{r}");
-    assert!(s.agents.sessions.flush(Duration::from_secs(5)));
+    assert!(s.agents.sessions.flush(crate::patience(Duration::from_secs(5))));
     let left = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)

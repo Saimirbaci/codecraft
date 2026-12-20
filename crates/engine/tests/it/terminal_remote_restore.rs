@@ -83,7 +83,7 @@ fn session(e: &Env) -> Session {
     s.terminal.env = vec![("BASH_SILENCE_DEPRECATION_WARNING".into(), "1".into())];
     s.execute("file.open", &json!({ "path": e.project })).unwrap();
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(30) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -112,7 +112,7 @@ fn wait_text(s: &mut Session, tab: u64, needle: &str) -> String {
         if t.contains(needle) {
             return t;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "no `{needle}` in:\n{t}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "no `{needle}` in:\n{t}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -120,7 +120,7 @@ fn wait_text(s: &mut Session, tab: u64, needle: &str) -> String {
 fn wait_until(s: &mut Session, what: &str, cond: impl Fn(&mut Session) -> bool) {
     let start = Instant::now();
     while !cond(s) {
-        assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "timed out waiting for {what}");
         s.pump();
         std::thread::sleep(Duration::from_millis(20));
     }

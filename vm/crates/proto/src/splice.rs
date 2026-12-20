@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::thread;
 
@@ -23,6 +24,7 @@ impl Stream for TcpStream {
     }
 }
 
+#[cfg(unix)]
 impl Stream for UnixStream {
     fn try_clone_stream(&self) -> io::Result<Self> {
         self.try_clone()
@@ -227,7 +229,9 @@ pub fn copy_bidirectional<A: Stream, B: Stream>(a: A, b: B) -> io::Result<(u64, 
     Ok((up, down))
 }
 
+// The tests join real socket pairs (unix sockets).
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::io::Cursor;

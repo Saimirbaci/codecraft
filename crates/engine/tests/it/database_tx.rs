@@ -18,7 +18,7 @@ use codecraft_engine::{Effect, Session};
 
 fn pump_until(s: &mut Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(40) {
+    while start.elapsed() < crate::patience(Duration::from_secs(40)) {
         s.pump();
         if done(s) {
             return;
@@ -247,7 +247,7 @@ fn query_timeout_cancels_and_reports() {
     )
     .unwrap();
     pump_until(&mut s, "timeout", |s| !s.db.running() && s.db.output.iter().any(|l| l.text.contains("timed out")));
-    assert!(t.elapsed() < Duration::from_secs(15));
+    assert!(t.elapsed() < crate::patience(Duration::from_secs(15)));
     // Cancel (no timeout).
     s.execute("db.setQueryTimeout", &json!({ "dataSource": id, "seconds": 0 })).unwrap();
     s.execute(

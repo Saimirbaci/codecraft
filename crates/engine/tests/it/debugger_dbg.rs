@@ -779,7 +779,7 @@ fn python_attach_to_a_running_process() {
         if s.debug.is_stopped() && !s.debug.settling() {
             break s.execute("debug.stopSummary", &Value::Null).unwrap();
         }
-        if start.elapsed() > Duration::from_secs(60) {
+        if start.elapsed() > crate::patience(Duration::from_secs(60)) {
             // Injection hangs without the rights: nothing to test here.
             eprintln!("skipping: attach did not stop in time\n{}", console(&s));
             s.execute("debug.stop", &Value::Null).ok();
@@ -904,7 +904,7 @@ fn remote_debug_through_a_gdb_remote_stub() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(20));
     while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
         if Instant::now() > deadline || server.try_wait().ok().flatten().is_some() {
             eprintln!("skipping: the stub did not start (debugging rights?)");
@@ -1097,7 +1097,7 @@ fn fastapi_configuration_debugs_without_the_reloader() {
     // A client request once the server listens (it blocks while the debugger is paused).
     let client = std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + crate::patience(Duration::from_secs(90));
         loop {
             if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(90)));

@@ -17,7 +17,7 @@ use codecraft_engine::{Popup, Session};
 
 fn pump_until(s: &mut Session, what: &str, mut done: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(30) {
+    while start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         if done(s) {
             return;
@@ -179,7 +179,7 @@ fn inspections_and_quick_fixes() {
     // Columns are loaded on demand; check until the ambiguous column is found.
     let mut codes = Vec::new();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(20) {
+    while start.elapsed() < crate::patience(Duration::from_secs(20)) {
         let r = s.execute("sql.problems", &Value::Null).unwrap();
         codes =
             r["problems"].as_array().unwrap().iter().map(|p| p["code"].as_str().unwrap_or("").to_string()).collect();

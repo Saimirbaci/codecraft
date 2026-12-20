@@ -18,7 +18,7 @@ fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
     p
 }
 fn wait(s: &mut Session, done: impl Fn(&Session) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(20));
     while !done(s) {
         assert!(Instant::now() < deadline, "timeout: {} {:?}", s.status, s.selfupdate.error);
         s.pump();
@@ -121,7 +121,7 @@ sleep 0.2
     s.execute("selfupdate.restartInto", &json!({"id":id,"confirm":true})).unwrap();
     assert!(s.effects.iter().any(|e| matches!(e, Effect::Quit)));
     let expected_args = format!("--wait-pid\n{}\n--version-id\n{id}\n--wait-lock\n", std::process::id());
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(3));
     // Creating the log precedes writing its contents; wait for the complete launcher output.
     while std::fs::read_to_string(&launch_log).ok().as_deref() != Some(expected_args.as_str()) {
         assert!(Instant::now() < deadline, "launcher output: {:?}", std::fs::read_to_string(&launch_log));

@@ -33,7 +33,7 @@ fn open_project(s: &mut Session, root: &Path, cargo: bool) {
         if ready {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(120), "the project did not load");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(120)), "the project did not load");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -48,7 +48,7 @@ fn wait_job(s: &mut Session, job: u64, secs: u64) -> Result<(), String> {
             Some("failed") => return Err(j["error"].as_str().unwrap_or("failed").to_string()),
             _ => {}
         }
-        if start.elapsed() > Duration::from_secs(secs) {
+        if start.elapsed() > crate::patience(Duration::from_secs(secs)) {
             return Err(format!("timed out: {j}"));
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -58,7 +58,7 @@ fn wait_job(s: &mut Session, job: u64, secs: u64) -> Result<(), String> {
 fn pump_until(s: &mut Session, secs: u64, what: impl Fn(&Session) -> bool) {
     let start = Instant::now();
     while !what(s) {
-        assert!(start.elapsed() < Duration::from_secs(secs), "timed out: {:?}", s.profiler.error);
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(secs)), "timed out: {:?}", s.profiler.error);
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }

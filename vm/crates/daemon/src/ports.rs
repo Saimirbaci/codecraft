@@ -2,9 +2,10 @@
 //!
 //! A watcher follows the Docker event stream of the running VM. On every container event (and
 //! every 30 s as a safety net) it lists the running containers and reconciles host listeners
-//! with their published TCP ports. A host connection to a published port is carried over vsock
-//! to the same port on the guest's loopback, where dockerd's userland proxy forwards it to the
-//! container.
+//! with their published TCP and UDP ports. A host connection to a published TCP port is carried
+//! over vsock to the same port on the guest's loopback, where dockerd's userland proxy forwards it
+//! to the container; UDP datagrams travel the same way, one vsock association per host peer
+//! ([`codecraft_engine_proto::udp`]).
 //!
 //! dockerd only sees the guest's ports, so a host port taken by another program (another
 //! container engine, a dev server) is invisible to it. Two checks make that fail like Docker:
@@ -14,11 +15,11 @@
 //!   [`reconcile`] cannot listen on a new forward, it stops the container and records the error
 //!   in `status.last_error`, instead of leaving it running with the port going elsewhere.
 //!
-//! UDP ports are not forwarded (a known gap) and not checked.
+//! UDP ports are checked with a bind only (nothing to connect to).
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -27,6 +28,7 @@ use std::time::{Duration, Instant};
 use codecraft_engine_proto::control::{PortForward, VmState};
 use codecraft_engine_proto::http;
 use codecraft_engine_proto::splice::{FramedIo, splice};
+use codecraft_engine_proto::udp;
 use codecraft_engine_proto::wire::{GUEST_DOCKER_SOCK, Target};
 
 use crate::engine::Engine;
@@ -36,7 +38,17 @@ use crate::log;
 pub struct Forwarder {
     pub info: PortForward,
     stop: Arc<AtomicBool>,
+    /// TCP listening addresses (woken on close); UDP sockets notice `stop` by themselves.
     addrs: Vec<SocketAddr>,
+}
+
+/// `tcp` or `udp` from a Docker port spec (`80/tcp`, `53/udp`, `80`); `None` for others (sctp).
+fn protocol_of(spec: &str) -> Option<&'static str> {
+    match spec.rsplit_once('/').map(|(_, p)| p) {
+        None | Some("tcp") => Some("tcp"),
+        Some("udp") => Some("udp"),
+        Some(_) => None,
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -59,11 +71,12 @@ pub fn host_ip(requested: &str, all_interfaces: bool) -> &str {
     }
 }
 
-/// The fixed host TCP ports a container will publish, from its `/containers/{id}/json`:
-/// `(host_ip, host_port)` after [`host_ip`] mapping. Random ports (`-p 80`), port ranges, UDP,
-/// and containers in the host's or another container's network namespace are skipped.
-pub fn wanted_bindings(inspect: &serde_json::Value, all_interfaces: bool) -> Vec<(String, u16)> {
-    let mut out: Vec<(String, u16)> = Vec::new();
+/// The fixed host ports a container will publish, from its `/containers/{id}/json`:
+/// `(host_ip, host_port, protocol)` after [`host_ip`] mapping. Random ports (`-p 80`), port
+/// ranges, SCTP, and containers in the host's or another container's network namespace are
+/// skipped.
+pub fn wanted_bindings(inspect: &serde_json::Value, all_interfaces: bool) -> Vec<(String, u16, String)> {
+    let mut out: Vec<(String, u16, String)> = Vec::new();
     let host_config = inspect.get("HostConfig");
     let mode = host_config.and_then(|h| h.get("NetworkMode")).and_then(|m| m.as_str()).unwrap_or("");
     if mode == "host" || mode == "none" || mode.starts_with("container:") {
@@ -73,9 +86,7 @@ pub fn wanted_bindings(inspect: &serde_json::Value, all_interfaces: bool) -> Vec
         return out;
     };
     for (port, list) in bindings {
-        if !port.ends_with("/tcp") && port.contains('/') {
-            continue;
-        }
+        let Some(protocol) = protocol_of(port) else { continue };
         for b in list.as_array().map(Vec::as_slice).unwrap_or_default() {
             let Some(host_port) = b
                 .get("HostPort")
@@ -86,8 +97,9 @@ pub fn wanted_bindings(inspect: &serde_json::Value, all_interfaces: bool) -> Vec
                 continue;
             };
             let ip = host_ip(b.get("HostIp").and_then(|v| v.as_str()).unwrap_or(""), all_interfaces).to_string();
-            if !out.contains(&(ip.clone(), host_port)) {
-                out.push((ip, host_port));
+            let binding = (ip, host_port, protocol.to_string());
+            if !out.contains(&binding) {
+                out.push(binding);
             }
         }
     }
@@ -114,6 +126,23 @@ pub fn port_unavailable(ip: &str, port: u16) -> Option<String> {
     }
 }
 
+/// Why a host UDP port cannot be published, or `None` if it is free.
+pub fn udp_port_unavailable(ip: &str, port: u16) -> Option<String> {
+    if ip.parse::<IpAddr>().is_err() {
+        return Some(format!("invalid host address {ip:?}"));
+    }
+    match UdpSocket::bind((ip, port)) {
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => Some("port is already allocated".into()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// [`port_unavailable`] or [`udp_port_unavailable`] by protocol.
+fn unavailable(ip: &str, port: u16, protocol: &str) -> Option<String> {
+    if protocol == "udp" { udp_port_unavailable(ip, port) } else { port_unavailable(ip, port) }
+}
+
 /// Docker's wording for a port that cannot be published.
 fn bind_error(container: &str, ip: &str, port: u16, why: &str) -> String {
     let addr = (ip, port).to_socket_addrs().ok().and_then(|mut a| a.next()).map(|a| a.to_string());
@@ -138,13 +167,13 @@ pub fn check_start(engine: &Arc<Engine>, container: &str) -> Result<(), String> 
     }
     let name = inspect.get("Name").and_then(|n| n.as_str()).unwrap_or(container).trim_start_matches('/').to_string();
     let wanted = wanted_bindings(&inspect, engine.config.publish_on_all_interfaces);
-    let ours: BTreeSet<(String, u16)> = lock(&engine.forwards).keys().cloned().collect();
-    for (ip, port) in wanted {
+    let ours: BTreeSet<(String, u16, String)> = lock(&engine.forwards).keys().cloned().collect();
+    for (ip, port, protocol) in wanted {
         // Already forwarded by us (another container of this engine): dockerd decides.
-        if ours.contains(&(ip.clone(), port)) {
+        if ours.contains(&(ip.clone(), port, protocol.clone())) {
             continue;
         }
-        if let Some(why) = port_unavailable(&ip, port) {
+        if let Some(why) = unavailable(&ip, port, &protocol) {
             let message = bind_error(&name, &ip, port, &why);
             log!("refused to start {name}: {message}");
             return Err(message);
@@ -173,9 +202,9 @@ pub fn desired(containers: &serde_json::Value, all_interfaces: bool) -> (usize, 
             .to_string();
         let Some(ports) = c.get("Ports").and_then(|p| p.as_array()) else { continue };
         for p in ports {
-            if p.get("Type").and_then(|t| t.as_str()) != Some("tcp") {
+            let Some(protocol) = p.get("Type").and_then(|t| t.as_str()).filter(|t| matches!(*t, "tcp" | "udp")) else {
                 continue;
-            }
+            };
             let Some(public) = p.get("PublicPort").and_then(|v| v.as_u64()).and_then(|v| u16::try_from(v).ok()) else {
                 continue;
             };
@@ -186,15 +215,20 @@ pub fn desired(containers: &serde_json::Value, all_interfaces: bool) -> (usize, 
             out.insert(PortForward {
                 host_ip: host_ip(ip, all_interfaces).to_string(),
                 host_port: public,
-                protocol: "tcp".into(),
+                protocol: protocol.into(),
                 container: name.clone(),
             });
         }
     }
-    // One listener per (ip, port) even if several entries (v4 + v6) map to it.
+    // One listener per (ip, port, protocol) even if several entries (v4 + v6) map to it.
     let mut seen = BTreeSet::new();
-    let out = out.into_iter().filter(|f| seen.insert((f.host_ip.clone(), f.host_port))).collect();
+    let out = out.into_iter().filter(|f| seen.insert(forward_key(f))).collect();
     (running, out)
+}
+
+/// The key of a forward in `Engine::forwards`.
+fn forward_key(f: &PortForward) -> (String, u16, String) {
+    (f.host_ip.clone(), f.host_port, f.protocol.clone())
 }
 
 /// Lists running containers and makes the host listeners match.
@@ -210,27 +244,27 @@ pub fn reconcile(engine: &Arc<Engine>) -> std::io::Result<()> {
         return Ok(());
     }
     let mut forwards = lock(&engine.forwards);
-    let want_keys: BTreeSet<(String, u16)> = want.iter().map(|f| (f.host_ip.clone(), f.host_port)).collect();
-    let stale: Vec<(String, u16)> = forwards.keys().filter(|k| !want_keys.contains(*k)).cloned().collect();
+    let want_keys: BTreeSet<(String, u16, String)> = want.iter().map(forward_key).collect();
+    let stale: Vec<(String, u16, String)> = forwards.keys().filter(|k| !want_keys.contains(*k)).cloned().collect();
     for key in stale {
         if let Some(f) = forwards.remove(&key) {
             f.close();
-            log!("unpublished {}:{}", key.0, key.1);
+            log!("unpublished {}:{}/{}", key.0, key.1, key.2);
         }
     }
     let mut failed: Vec<(String, String)> = Vec::new();
     for f in want {
-        let key = (f.host_ip.clone(), f.host_port);
+        let key = forward_key(&f);
         if forwards.contains_key(&key) {
             continue;
         }
-        let opened = match port_unavailable(&f.host_ip, f.host_port) {
+        let opened = match unavailable(&f.host_ip, f.host_port, &f.protocol) {
             Some(why) => Err(why),
             None => Forwarder::open(Arc::clone(engine), f.clone()).map_err(|e| e.to_string()),
         };
         match opened {
             Ok(fw) => {
-                log!("published {}:{} -> {}", f.host_ip, f.host_port, f.container);
+                log!("published {}:{}/{} -> {}", f.host_ip, f.host_port, f.protocol, f.container);
                 forwards.insert(key, fw);
             }
             Err(why) => {
@@ -277,6 +311,9 @@ pub fn clear(engine: &Engine) {
 
 impl Forwarder {
     fn open(engine: Arc<Engine>, info: PortForward) -> std::io::Result<Self> {
+        if info.protocol == "udp" {
+            return Self::open_udp(engine, info);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let mut listeners = vec![TcpListener::bind((info.host_ip.as_str(), info.host_port))?];
         // Browsers try ::1 first for "localhost"; listen there too when we can.
@@ -304,6 +341,31 @@ impl Forwarder {
             })?;
         }
         Ok(Self { info, stop, addrs })
+    }
+
+    /// UDP: a socket per address; each host peer gets its own association with the guest.
+    fn open_udp(engine: Arc<Engine>, info: PortForward) -> std::io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut sockets = vec![UdpSocket::bind((info.host_ip.as_str(), info.host_port))?];
+        if info.host_ip == "127.0.0.1"
+            && let Ok(s6) = UdpSocket::bind(("::1", info.host_port))
+        {
+            sockets.push(s6);
+        }
+        let port = info.host_port;
+        for socket in sockets {
+            let (stop, engine) = (Arc::clone(&stop), Arc::clone(&engine));
+            thread::Builder::new().name(format!("udp-{port}")).spawn(move || {
+                let connect = || {
+                    let _guard = engine.activity();
+                    engine.agent_connect(Target::Udp(format!("127.0.0.1:{port}")))
+                };
+                if let Err(e) = udp::serve_host(socket, connect, stop, udp::SESSION_IDLE) {
+                    log!("udp port {port}: {e}");
+                }
+            })?;
+        }
+        Ok(Self { info, stop, addrs: Vec::new() })
     }
 
     fn close(&self) {
@@ -406,15 +468,18 @@ mod tests {
     fn desired_forwards_from_container_list() {
         let (running, fwd) = desired(&containers(), false);
         assert_eq!(running, 3);
-        let got: Vec<(String, u16, String)> = fwd.into_iter().map(|f| (f.host_ip, f.host_port, f.container)).collect();
-        assert_eq!(got, vec![("127.0.0.1".into(), 8080, "web".into()), ("127.0.0.1".into(), 15432, "db".into())]);
+        let got: Vec<(String, u16, String, String)> =
+            fwd.into_iter().map(|f| (f.host_ip, f.host_port, f.protocol, f.container)).collect();
+        let f =
+            |port: u16, protocol: &str, c: &str| ("127.0.0.1".to_string(), port, protocol.to_string(), c.to_string());
+        assert_eq!(got, vec![f(5353, "udp", "web"), f(8080, "tcp", "web"), f(15432, "tcp", "db")]);
     }
 
     #[test]
     fn all_interfaces_mode_keeps_explicit_loopback() {
         let (_, fwd) = desired(&containers(), true);
         let got: Vec<(String, u16)> = fwd.into_iter().map(|f| (f.host_ip, f.host_port)).collect();
-        assert_eq!(got, vec![("0.0.0.0".into(), 8080), ("127.0.0.1".into(), 15432)]);
+        assert_eq!(got, vec![("0.0.0.0".into(), 5353), ("0.0.0.0".into(), 8080), ("127.0.0.1".into(), 15432)]);
     }
 
     #[test]
@@ -435,12 +500,22 @@ mod tests {
             }
         });
         let got = wanted_bindings(&inspect, false);
+        let b = |ip: &str, port: u16, protocol: &str| (ip.to_string(), port, protocol.to_string());
         assert_eq!(
             got,
-            vec![("127.0.0.1".to_string(), 8443), ("127.0.0.1".to_string(), 8080), ("10.0.0.5".to_string(), 83)]
+            vec![
+                b("127.0.0.1", 8443, "tcp"),
+                b("127.0.0.1", 5353, "udp"),
+                b("127.0.0.1", 8080, "tcp"),
+                b("10.0.0.5", 83, "tcp")
+            ]
         );
         let all = wanted_bindings(&inspect, true);
-        assert!(all.contains(&("0.0.0.0".to_string(), 8080)));
+        assert!(all.contains(&b("0.0.0.0", 8080, "tcp")));
+        assert!(all.contains(&b("0.0.0.0", 5353, "udp")));
+        // SCTP is not forwarded.
+        let sctp = serde_json::json!({"HostConfig": {"PortBindings": {"9/sctp": [{"HostPort": "9"}]}}});
+        assert!(wanted_bindings(&sctp, false).is_empty());
         for mode in ["host", "none", "container:abc"] {
             let mut i = inspect.clone();
             i["HostConfig"]["NetworkMode"] = serde_json::json!(mode);
@@ -460,6 +535,31 @@ mod tests {
         drop(held);
         assert_eq!(port_unavailable("127.0.0.1", port), None);
         assert!(port_unavailable("not-an-ip", port).is_some());
+    }
+
+    #[test]
+    fn a_udp_port_held_by_another_socket_is_unavailable() {
+        let held = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert_eq!(udp_port_unavailable("127.0.0.1", port).as_deref(), Some("port is already allocated"));
+        assert_eq!(unavailable("127.0.0.1", port, "udp").as_deref(), Some("port is already allocated"));
+        drop(held);
+        assert_eq!(udp_port_unavailable("127.0.0.1", port), None);
+        assert!(udp_port_unavailable("nope", port).is_some());
+        // The same number over TCP is a different port.
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port();
+        if UdpSocket::bind(("127.0.0.1", tcp_port)).is_ok() {
+            assert_eq!(unavailable("127.0.0.1", tcp_port, "udp"), None);
+        }
+    }
+
+    #[test]
+    fn protocols_of_port_specs() {
+        assert_eq!(protocol_of("80/tcp"), Some("tcp"));
+        assert_eq!(protocol_of("80"), Some("tcp"));
+        assert_eq!(protocol_of("53/udp"), Some("udp"));
+        assert_eq!(protocol_of("9/sctp"), None);
     }
 
     #[test]

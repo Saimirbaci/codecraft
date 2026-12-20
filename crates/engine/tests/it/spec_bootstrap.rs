@@ -72,7 +72,7 @@ fn session(home: &Path, root: &Path, fake: &Path, worktrees: &Path) -> Session {
 }
 
 fn wait(s: &mut Session, what: &str, mut cond: impl FnMut(&mut Session) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(90));
     while !cond(s) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         s.pump();

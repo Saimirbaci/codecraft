@@ -13,7 +13,7 @@ use codecraft_workspace::ToolWindowId;
 
 fn wait(s: &mut Session, what: &str, secs: u64, mut done: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(secs) {
+    while start.elapsed() < crate::patience(Duration::from_secs(secs)) {
         s.pump();
         if done(s) {
             return;
@@ -224,7 +224,7 @@ fn rust_analyzer_refactorings() {
         s.execute("refactor.rename", &Value::Null).unwrap();
         wait(&mut s, "rename popup", 60, |s| matches!(&s.popup, Some(Popup::Rename { .. } | Popup::Message { .. })));
         if matches!(&s.popup, Some(Popup::Rename { name, .. }) if name == "greet")
-            || start.elapsed() > Duration::from_secs(60)
+            || start.elapsed() > crate::patience(Duration::from_secs(60))
         {
             break;
         }
@@ -354,7 +354,7 @@ fn inline_call_pressed_twice_applies_once() {
     // Inline pressed twice: the call is inlined once.
     let original = text(&s);
     let start = Instant::now();
-    while text(&s) == original && start.elapsed() < Duration::from_secs(60) {
+    while text(&s) == original && start.elapsed() < crate::patience(Duration::from_secs(60)) {
         select(&mut s, at, at);
         s.status.clear();
         s.execute("refactor.inline", &Value::Null).unwrap();
@@ -405,7 +405,7 @@ fn change_signature_from_a_call() {
             s.refactor.change_signature.as_ref().is_some_and(|d| d.calls.is_some()) || s.popup.is_some()
         });
         let calls = s.refactor.change_signature.as_ref().and_then(|d| d.calls.as_ref()).map_or(0, Vec::len);
-        if calls == 2 || start.elapsed() > Duration::from_secs(90) {
+        if calls == 2 || start.elapsed() > crate::patience(Duration::from_secs(90)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));

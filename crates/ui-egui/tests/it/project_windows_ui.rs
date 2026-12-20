@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use codecraft_engine::Popup;
 use codecraft_ui_egui::App;
 
-/// The engine keeps the number of project windows in a process-wide counter that every App
-/// frame updates, so the tests of this binary run one at a time.
+/// The engine keeps the number of project windows per UI thread (every App frame updates it),
+/// so other tests' Apps cannot disturb it; these tests still run one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {

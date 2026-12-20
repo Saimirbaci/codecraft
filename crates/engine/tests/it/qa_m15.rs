@@ -39,9 +39,9 @@ fn write(root: &Path, files: &[(&str, &str)]) {
 }
 
 fn pump_until(s: &mut Session, what: &str, secs: u64, mut done: impl FnMut(&mut Session) -> bool) {
-    let start = Instant::now();
+    let deadline = Instant::now() + crate::patience(Duration::from_secs(secs));
     while !done(s) {
-        assert!(start.elapsed() < Duration::from_secs(secs), "timed out waiting for {what}: {}", s.status);
+        assert!(Instant::now() < deadline, "timed out waiting for {what}: {}", s.status);
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -285,7 +285,7 @@ fn codecraft_state_stays_out_of_the_commit() {
 fn resolve(s: &mut Session, mut v: Value) -> Value {
     let start = Instant::now();
     while v["pending"] == json!(true) {
-        assert!(start.elapsed() < Duration::from_secs(180), "timed out resolving {v}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(180)), "timed out resolving {v}");
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
         let token = v["token"].as_u64().unwrap();
@@ -415,7 +415,7 @@ fn wait_job(s: &mut Session, job: u64, secs: u64) -> Value {
             }
             _ => {}
         }
-        assert!(start.elapsed() < Duration::from_secs(secs), "timed out: {j}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(secs)), "timed out: {j}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }

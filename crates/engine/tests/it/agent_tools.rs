@@ -383,7 +383,7 @@ mod ws {
 fn wait_ws(s: &mut Session, c: &mut ws::Client, id: u64) -> Value {
     let start = Instant::now();
     loop {
-        assert!(start.elapsed() < Duration::from_secs(30), "no response {id}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(30)), "no response {id}");
         s.pump();
         if let Some(m) = c.poll()
             && m["id"] == id
@@ -420,7 +420,7 @@ fn line_channel<R: std::io::Read + Send + 'static>(r: R) -> crossbeam_channel::R
 fn wait_line(s: &mut Session, rx: &crossbeam_channel::Receiver<Value>, id: u64) -> Value {
     let start = Instant::now();
     loop {
-        assert!(start.elapsed() < Duration::from_secs(30), "no bridged response {id}");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(30)), "no bridged response {id}");
         s.pump();
         while let Ok(v) = rx.try_recv() {
             if v["id"] == id {
@@ -531,7 +531,7 @@ fn ide_server_serves_engine_tools_and_agent_jobs_get_the_bridge() {
     drop(send);
     drop(in_w);
     let start = Instant::now();
-    while !bridge.is_finished() && start.elapsed() < Duration::from_secs(10) {
+    while !bridge.is_finished() && start.elapsed() < crate::patience(Duration::from_secs(10)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -567,7 +567,7 @@ fn stdio_server_in_process() {
             json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "file_write", "arguments": { "path": "notes.txt", "content": "x" } } }),
         );
         while got.len() < 4 {
-            match rx.recv_timeout(Duration::from_secs(30)) {
+            match rx.recv_timeout(crate::patience(Duration::from_secs(30))) {
                 Ok(v) => got.push(v),
                 Err(_) => break,
             }
@@ -754,7 +754,7 @@ fn ok_eventually(s: &mut Session, name: &str, args: Value, good: impl Fn(&Value)
         if !r.is_error && good(&v) {
             return v;
         }
-        assert!(start.elapsed() < Duration::from_secs(180), "{name} {args}: {}", result_text(&r));
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(180)), "{name} {args}: {}", result_text(&r));
         for _ in 0..50 {
             s.pump();
             std::thread::sleep(Duration::from_millis(10));

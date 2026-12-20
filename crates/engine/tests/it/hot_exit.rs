@@ -34,7 +34,7 @@ fn env() -> Env {
 
 fn wait_idle(s: &mut Session) {
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(60) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(60)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -89,7 +89,7 @@ fn kept_files(dir: &Path) -> Vec<PathBuf> {
 /// Autosave and wait for the writer.
 fn settle(s: &mut Session) {
     s.pump();
-    assert!(s.hot_exit.flush(Duration::from_secs(10)));
+    assert!(s.hot_exit.flush(crate::patience(Duration::from_secs(10))));
 }
 
 /// What a quit does in the desktop app.

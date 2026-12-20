@@ -16,7 +16,7 @@ fn session(root: &Path) -> Session {
     s.lsp_enabled = false;
     s.execute("file.open", &json!({ "path": root })).unwrap();
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(30) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(30)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -35,7 +35,8 @@ fn wait_text(s: &mut Session, tab: u64, needle: &str) -> Value {
         if r["text"].as_str().unwrap().contains(needle) {
             return r;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "no `{needle}` in:\n{}", r["text"].as_str().unwrap());
+        let text = r["text"].as_str().unwrap();
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "no `{needle}` in:\n{text}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -54,7 +55,7 @@ fn alive(pid: u32) -> bool {
 fn wait_dead(pid: u32) {
     let start = Instant::now();
     while alive(pid) {
-        assert!(start.elapsed() < Duration::from_secs(5), "process {pid} survived");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(5)), "process {pid} survived");
         std::thread::sleep(Duration::from_millis(30));
     }
 }
@@ -135,7 +136,7 @@ fn tabs_input_and_output() {
     let start = Instant::now();
     while read(&mut s, a)["alive"] == true {
         s.pump();
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(10)));
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(read(&mut s, a)["exitCode"], 7);
@@ -147,7 +148,7 @@ fn tabs_input_and_output() {
     s.execute("terminal.close", &Value::Null).unwrap();
     assert!(s.terminal.tabs.is_empty());
     assert!(!s.ws.layout.is_visible(ToolWindowId::Terminal));
-    assert!(terminal::wait_closed(&mut s, Duration::from_secs(10)));
+    assert!(terminal::wait_closed(&mut s, crate::patience(Duration::from_secs(10))));
     for pid in pids {
         wait_dead(pid);
     }
@@ -274,7 +275,7 @@ fn open_claude_code_connects_to_the_ide_server() {
     let start = Instant::now();
     while !s.ide.is_running() {
         s.pump();
-        assert!(start.elapsed() < Duration::from_secs(20), "the IDE server did not start");
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "the IDE server did not start");
         std::thread::sleep(Duration::from_millis(10));
     }
     let fake = script(

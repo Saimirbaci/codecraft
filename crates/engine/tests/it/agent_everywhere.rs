@@ -173,8 +173,8 @@ impl Bridge {
 
     fn close(mut self, s: &mut Session) {
         self.input = None;
-        let start = Instant::now();
-        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) && start.elapsed() < Duration::from_secs(10) {
+        let deadline = Instant::now() + crate::patience(Duration::from_secs(10));
+        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < deadline {
             s.pump();
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -482,7 +482,7 @@ fn stdio_cancellation_in_process() {
         };
         let wait = |id: u64, got: &mut Vec<Value>| -> Value {
             let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(60) {
+            while start.elapsed() < crate::patience(Duration::from_secs(60)) {
                 if let Ok(v) = rx.recv_timeout(Duration::from_millis(50)) {
                     got.push(v.clone());
                     if v["id"] == id {

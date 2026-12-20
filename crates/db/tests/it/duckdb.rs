@@ -219,7 +219,7 @@ fn real_duckdb_when_installed() {
     assert!(conn.server_version().unwrap().starts_with("DuckDB"));
     for sql in [
         "CREATE TABLE people (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL)",
-        "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES people(id), price DECIMAL(10,2), at DATE)",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES people(id), price DECIMAL(10,2), \"at\" DATE)",
         "INSERT INTO people SELECT i, 'p' || i FROM range(1, 1201) t(i)",
         "INSERT INTO items VALUES (1, 1, 9.99, DATE '2024-02-29')",
         "CREATE VIEW v AS SELECT * FROM people",
@@ -238,5 +238,16 @@ fn real_duckdb_when_installed() {
     assert!(d.columns[0].primary_key);
     assert_eq!(d.foreign_keys.first().map(|f| f.ref_table.as_str()), Some("people"));
     assert_eq!(conn.row_count("main", "people").unwrap(), 1200);
-    assert!(query_all(conn.as_mut(), "SELEC 1").is_err());
+    // A real error message, not a row: DuckDB 2's agent mode (on when the test runs under an
+    // agent) would print errors as JSON rows on stdout.
+    let err = query_all(conn.as_mut(), "SELEC 1").unwrap_err().to_string();
+    assert!(err.to_ascii_lowercase().contains("syntax error"), "{err}");
+    assert!(!err.contains("agent mode"), "{err}");
+    // `at` is reserved in DuckDB 2: quoted, it works in 1.x and 2.x alike.
+    let (_, rows, _) = query_all(conn.as_mut(), "SELECT \"at\" FROM items").unwrap();
+    assert_eq!(rows.len(), 1);
+    // The IDE's own queries quote every identifier, so a reserved column name is fine.
+    let open = codecraft_db::sql::select_table(DbKind::DuckDb, "main", "items", Some(("at", true)), Some(10));
+    let (_, rows, _) = query_all(conn.as_mut(), &open).unwrap_or_else(|e| panic!("{open}: {e}"));
+    assert_eq!(rows.len(), 1);
 }

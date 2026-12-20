@@ -14,7 +14,7 @@ const MAIN: &str = "mod other {\n    pub struct Helper;\n}\n\nmod util {\n    pu
 
 fn wait(s: &mut Session, what: &str, secs: u64, mut done: impl FnMut(&Session) -> bool) {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(secs) {
+    while start.elapsed() < crate::patience(Duration::from_secs(secs)) {
         s.pump();
         if done(s) {
             return;
@@ -67,7 +67,7 @@ fn complete(s: &mut Session, label: &str) {
             return;
         }
         // Still indexing: ask again.
-        assert!(start.elapsed() < Duration::from_secs(90), "no `{label}` completion: {:?}", s.popup);
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(90)), "no `{label}` completion: {:?}", s.popup);
         std::thread::sleep(Duration::from_millis(500));
     }
 }

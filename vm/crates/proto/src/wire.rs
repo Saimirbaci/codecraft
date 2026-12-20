@@ -74,6 +74,8 @@ pub enum Target {
     Tcp(String),
     /// Absolute unix socket path.
     Unix(String),
+    /// `ip:port` over UDP: each `Data` frame is one datagram, both ways ([`crate::udp`]).
+    Udp(String),
 }
 
 /// The answer line to a [`Request`].

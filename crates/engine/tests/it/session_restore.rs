@@ -14,7 +14,7 @@ use codecraft_engine::{CommandError, Session};
 
 fn wait_idle(s: &mut Session) {
     let start = Instant::now();
-    while s.jobs_running() && start.elapsed() < Duration::from_secs(60) {
+    while s.jobs_running() && start.elapsed() < crate::patience(Duration::from_secs(60)) {
         s.pump();
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -382,7 +382,7 @@ fn wait_terminal_text(s: &mut Session, tab: u64, needle: &str) {
         if r["text"].as_str().unwrap().contains(needle) {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "no `{needle}` in:\n{}", r["text"]);
+        assert!(start.elapsed() < crate::patience(Duration::from_secs(20)), "no `{needle}` in:\n{}", r["text"]);
         std::thread::sleep(Duration::from_millis(20));
     }
 }
