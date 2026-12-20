@@ -494,6 +494,23 @@ pub fn vmm_binary(paths: &EnginePaths) -> PathBuf {
 }
 
 /// Writes the spec and starts `codecraft-vmm` in its own process group.
+/// Tuning switches of our libkrun build (`vm/scripts/patches/`; a stock libkrun ignores them).
+/// `KRUN_FS_NO_FLUSH=1`: virtio-fs answers FUSE FLUSH with ENOSYS, so the guest stops sending
+/// one per `close()` (the host side only emulated a `close` of a dup'ed fd): about a quarter
+/// off small-file creates and reads on bind mounts, no cost when idle.
+///
+/// The same patch adds `KRUN_HALT_POLL_US` (an idle vCPU polls that long before its thread
+/// parks, like KVM's halt polling). It is not set by default: 200 µs made reads faster but
+/// quadrupled the idle VM's CPU (0.3 % -> 1.3 %). Set it in the daemon's environment to try it.
+///
+/// A variable already set in the daemon's environment wins (`is_set`), to measure or turn off.
+pub const VMM_TUNING: [(&str, &str); 1] = [("KRUN_FS_NO_FLUSH", "1")];
+
+/// The tuning variables to set on `codecraft-vmm`.
+pub fn vmm_env(is_set: impl Fn(&str) -> bool) -> Vec<(&'static str, &'static str)> {
+    VMM_TUNING.iter().copied().filter(|(k, _)| !is_set(k)).collect()
+}
+
 pub fn launch_vmm(paths: &EnginePaths, spec: &VmSpec, spec_path: &Path) -> io::Result<Child> {
     spec.validate().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     if let Some(dir) = spec_path.parent() {
@@ -504,8 +521,11 @@ pub fn launch_vmm(paths: &EnginePaths, spec: &VmSpec, spec_path: &Path) -> io::R
     let log_path = paths.logs_dir().join("vmm.log");
     let mut log = fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
     let _ = writeln!(log, "{} launching VM", crate::log::now());
-    Command::new(vmm_binary(paths))
-        .arg("--spec")
+    let mut cmd = Command::new(vmm_binary(paths));
+    for (key, value) in vmm_env(|k| std::env::var_os(k).is_some()) {
+        cmd.env(key, value);
+    }
+    cmd.arg("--spec")
         .arg(spec_path)
         .arg("--lib-dir")
         .arg(paths.lib_dir())
@@ -596,6 +616,14 @@ mod tests {
         engine.tick(); // stopped: nothing to do
         engine.stop().unwrap(); // stopping a stopped engine is a no-op
         assert_eq!(engine.state(), VmState::Stopped);
+    }
+
+    #[test]
+    fn vmm_tuning_defaults_yield_to_the_environment() {
+        let all = vmm_env(|_| false);
+        assert_eq!(all, VMM_TUNING.to_vec());
+        assert_eq!(all, vec![("KRUN_FS_NO_FLUSH", "1")]);
+        assert!(vmm_env(|k| k == "KRUN_FS_NO_FLUSH").is_empty(), "an explicit setting wins");
     }
 
     #[test]

@@ -11,6 +11,7 @@ set -eu
 LIBKRUN_VERSION=${LIBKRUN_VERSION:-v1.19.8}
 LIBKRUNFW_VERSION=${LIBKRUNFW_VERSION:-v5.6.4}   # libkrun 1.19 loads libkrunfw ABI 5
 engine=${CODECRAFT_ENGINE_HOME:-$HOME/.codecraft/engine}
+here=$(cd "$(dirname "$0")" && pwd)
 src="$engine/src"
 mkdir -p "$src" "$engine/lib"
 
@@ -56,6 +57,14 @@ if [ ! -d libkrun ]; then
   git clone --depth 1 -b "$LIBKRUN_VERSION" https://github.com/containers/libkrun.git
 fi
 cd libkrun
+# Our small-file I/O patches (halt polling, no FUSE FLUSH; both off unless codecraft-vmm's
+# environment turns them on): start from the pristine tree so re-running is safe.
+git checkout -q -- .
+for p in "$here"/patches/libkrun-"${LIBKRUN_VERSION#v}"-*.patch; do
+  [ -e "$p" ] || continue
+  git apply "$p"
+  echo "applied $(basename "$p")"
+done
 xcode_lib="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib"
 [ -e "$xcode_lib/libclang.dylib" ] || xcode_lib=/Library/Developer/CommandLineTools/usr/lib
 rust_lld_dir="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin/gcc-ld"

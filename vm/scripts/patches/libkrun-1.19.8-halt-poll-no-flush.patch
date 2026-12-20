@@ -1,0 +1,79 @@
+diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
+index 0588e5d..46641a9 100644
+--- a/src/devices/src/virtio/fs/macos/passthrough.rs
++++ b/src/devices/src/virtio/fs/macos/passthrough.rs
+@@ -2240,6 +2240,11 @@ impl FileSystem for PassthroughFs {
+         handle: Handle,
+         _lock_owner: u64,
+     ) -> io::Result<()> {
++        // FLUSH only emulates close() of a dup'ed fd on the host. Answering ENOSYS makes the
++        // guest kernel stop sending it (fc->no_flush), saving a round trip per close().
++        if no_flush() {
++            return Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS));
++        }
+         let data = self
+             .handles
+             .read()
+@@ -2857,3 +2862,9 @@ impl FileSystem for PassthroughFs {
+         Ok(())
+     }
+ }
++
++/// `KRUN_FS_NO_FLUSH=1`: answer FUSE FLUSH with ENOSYS (see `flush`).
++fn no_flush() -> bool {
++    static NO_FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *NO_FLUSH.get_or_init(|| std::env::var("KRUN_FS_NO_FLUSH").is_ok_and(|v| v == "1"))
++}
+diff --git a/src/vmm/src/macos/vstate.rs b/src/vmm/src/macos/vstate.rs
+index f32080b..7c2ebcc 100644
+--- a/src/vmm/src/macos/vstate.rs
++++ b/src/vmm/src/macos/vstate.rs
+@@ -619,6 +619,35 @@ impl Vcpu {
+         timeout: Option<Duration>,
+     ) {
+         if self.vcpu_list.should_wait(hvf_vcpuid) {
++            // Halt polling (like KVM's halt_poll_ns): a vCPU that just went idle is often woken
++            // again within microseconds (a virtio completion, an IPI from another vCPU). Parking
++            // the thread and waking it costs tens of microseconds on macOS; poll briefly first.
++            let poll = halt_poll();
++            if !poll.is_zero() {
++                let poll = timeout.map_or(poll, |t| t.min(poll));
++                let start = std::time::Instant::now();
++                loop {
++                    match receiver.try_recv() {
++                        Ok(_) => return,
++                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
++                            panic!("WFE channel closed unexpectedly")
++                        }
++                        Err(crossbeam_channel::TryRecvError::Empty) => {}
++                    }
++                    if start.elapsed() >= poll {
++                        break;
++                    }
++                    std::hint::spin_loop();
++                }
++                if let Some(t) = timeout {
++                    let left = t.saturating_sub(start.elapsed());
++                    if left.is_zero() {
++                        return;
++                    }
++                    let _ = receiver.recv_timeout(left);
++                    return;
++                }
++            }
+             if let Some(timeout) = timeout {
+                 match receiver.recv_timeout(timeout) {
+                     Ok(_) => {}
+@@ -1118,3 +1147,12 @@ mod tests {
+         );
+     }
+ }
++
++/// How long an idle vCPU polls for a wake-up before parking: `KRUN_HALT_POLL_US` (default 0, off).
++fn halt_poll() -> Duration {
++    static POLL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *POLL.get_or_init(|| {
++        let us = std::env::var("KRUN_HALT_POLL_US").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
++        Duration::from_micros(us.min(10_000))
++    })
++}

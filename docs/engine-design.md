@@ -196,8 +196,26 @@ file server answers some of these without waiting for the host. Options libkrun 
   wakeup) are a large part of the round trip; not something a default can fix.
 What did help is container start (part of every `docker run`): `rcu_expedited` (below) took the
 user benchmark (`docker run --rm -v …` with the 2000-file loop) from 1.28–1.38 s to 0.94–1.10 s.
-Closing the rest needs libkrun work (asynchronous RELEASE/close, no FLUSH round trip, lower
-wakeup latency); see Known gaps.
+
+libkrun patches (2026-12-19, `vm/scripts/patches/libkrun-1.19.8-halt-poll-no-flush.patch`,
+applied by `build-libkrun.sh`; both are switched by `codecraft-vmm`'s environment and do nothing
+in a stock libkrun or when unset):
+- **No FLUSH** (`KRUN_FS_NO_FLUSH=1`, set by the daemon): libkrun answered every FUSE FLUSH (one
+  per `close()`) by `dup` + `close` of the host fd, a full round trip for nothing (writes are
+  already synchronous: no writeback cache). Answering ENOSYS once makes the guest kernel stop
+  sending FLUSH (`fc->no_flush`). Same benchmark, interleaved A/B runs of a stock and a patched
+  engine on the same machine (load average 35–60, so absolute times vary; quiet pairs): 2000
+  creates 0.70–1.35 s → 0.66–1.03 s (median of paired ratios 0.75), `cat` of them 0.38–0.47 s →
+  0.28–0.40 s (0.79); `ls -l`, `stat` and `rm` unchanged; no idle cost. On by default.
+- **Halt polling** (`KRUN_HALT_POLL_US`, like KVM's `halt_poll_ns`): a vCPU that executes WFI
+  polls for a wake-up that long before its thread parks. With 200 µs on top of No FLUSH: creates
+  ~1.0 s → 0.65–0.68 s, `cat` ~0.4 s → 0.19–0.28 s, but the idle VM's CPU went from 0.33 % to
+  1.3 % (vCPU threads spin on every timer tick), which breaks the "≈ 0 % idle" goal. Off by
+  default; set it in the daemon's environment to trade idle CPU for I/O latency. (An adaptive
+  window that grows only while wake-ups arrive within it, as KVM does, would keep idle CPU flat;
+  not done yet.)
+The remaining gap to OrbStack needs a non-blocking virtio-fs worker (several requests in flight,
+asynchronous RELEASE) inside libkrun; see Known gaps.
 
 ### Lifecycle
 
@@ -367,10 +385,11 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
 ## 7. Known gaps
 
 - IPv6 egress; UDP egress other than DNS (QUIC falls back to TCP). (UDP *publishing* works.)
-- Small-file I/O on bind mounts is 3–4× slower than OrbStack (see File sharing): libkrun's
+- Small-file I/O on bind mounts is still 2–3× slower than OrbStack (see File sharing): libkrun's
   virtio-fs answers every request synchronously on one thread per share, and waking an idle vCPU
-  costs a host thread wakeup. Needs libkrun changes (async RELEASE, no FLUSH round trip, more
-  request queues, wakeup latency), either upstream or as a patch in `build-libkrun.sh`.
+  costs a host thread wakeup. The FLUSH round trip is gone (patch); halt polling helps but costs
+  idle CPU unless made adaptive; async RELEASE and more requests in flight need deeper libkrun
+  changes. Our patches are worth offering upstream.
 - The port check covers starts through the API; a container started by a restart policy at VM
   boot whose host port is taken is stopped after the fact (`status.last_error` says why).
 - Pausing the VM during host sleep; clock resync after long sleeps (libkrun's guest clock
