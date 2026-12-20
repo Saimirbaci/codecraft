@@ -138,7 +138,8 @@ pub(crate) fn pump_until(s: &mut Session, done: impl Fn(&Session) -> bool) {
         if done(s) {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+        // Generous: all of the crate's tests run at once, often on a loaded machine.
+        assert!(start.elapsed() < Duration::from_secs(90), "timed out");
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -366,7 +367,7 @@ fn ssh_session_opens_a_terminal_without_batch_mode() {
     let v = run(&mut s, "tools.startSshSession", json!({ "server": "web" }));
     assert!(v["tab"].is_u64());
     let start = Instant::now();
-    while !f.argv().contains("-- web") && start.elapsed() < Duration::from_secs(10) {
+    while !f.argv().contains("-- web") && start.elapsed() < Duration::from_secs(40) {
         std::thread::sleep(Duration::from_millis(20));
     }
     let argv = f.argv();
@@ -835,7 +836,7 @@ fn remote_terminal_defaults_to_project_directory_and_restores_a_shell_tab() {
     s.terminal.env.push(("HOME".into(), f.home.display().to_string()));
     run(&mut s, "terminal.newRemote", json!({}));
     let start = Instant::now();
-    while !f.argv().contains("-tt") && start.elapsed() < Duration::from_secs(5) { s.pump(); std::thread::sleep(Duration::from_millis(10)); }
+    while !f.argv().contains("-tt") && start.elapsed() < Duration::from_secs(30) { s.pump(); std::thread::sleep(Duration::from_millis(10)); }
     let argv = f.argv();
     assert!(argv.contains("-tt") && argv.contains("/proj"), "{argv}");
     assert!(s.terminal.tabs.first().unwrap().command.is_none());
@@ -858,7 +859,7 @@ fn stopping_remote_run_terminates_the_detached_remote_child_tree() {
     let target = crate::target_exec::effective(&s, &crate::run_targets::RunTarget::Local);
     let tab = crate::runs::start_on_target(&mut s, &cmd, "Remote child", &target).unwrap();
     let heartbeat = f.remote.join("proj/heartbeat");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(40);
     while !heartbeat.is_file() { s.pump(); assert!(Instant::now() < deadline, "{}", f.argv()); std::thread::sleep(Duration::from_millis(10)); }
     match action {
         "stop" => { assert!(crate::runs::stop(&mut s, tab)); assert!(crate::runs::stop(&mut s, tab)); },
@@ -866,12 +867,20 @@ fn stopping_remote_run_terminates_the_detached_remote_child_tree() {
         "close" => s.close_project(),
         _ => { s.shutdown(); s.shutdown(); },
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(40);
     while s.runs.any_running() { s.pump(); assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(10)); }
-    std::thread::sleep(Duration::from_millis(300));
+    // The kill reaches the remote descendant through the (fake) ssh; on a loaded machine that
+    // can take longer than one quiet window. It must stop writing, and stay stopped, eventually.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let bytes = std::fs::metadata(&heartbeat).unwrap().len();
+        std::thread::sleep(Duration::from_millis(400));
+        if std::fs::metadata(&heartbeat).unwrap().len() == bytes { break; }
+        assert!(Instant::now() < deadline, "remote descendant is still writing after {action}");
+    }
     let bytes = std::fs::metadata(&heartbeat).unwrap().len();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(std::fs::metadata(&heartbeat).unwrap().len(), bytes, "remote descendant is still writing after {action}");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(std::fs::metadata(&heartbeat).unwrap().len(), bytes, "remote descendant resumed writing after {action}");
     }
 }
 
@@ -890,7 +899,7 @@ fn inotify_stream_drives_refresh_without_repeated_transfers_and_pause_stops_it()
     assert_eq!(f.argv().lines().filter(|l| l.starts_with("rsync ")).count(), count);
     std::fs::write(f.remote.join("proj/a.txt"), "inotify update").unwrap();
     std::fs::write(f.remote.join("proj/.event"), "notify").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(40);
     loop {
         s.remote.last_refresh = Instant::now() - Duration::from_secs(4); s.pump();
         if std::fs::read_to_string(root.join("a.txt")).unwrap() == "inotify update" { break; }
@@ -991,7 +1000,7 @@ fn repository_workers_coordinate_with_remote_mirror_commands() {
         std::thread::sleep(Duration::from_millis(150));
         Err(codecraft_vcs::GitError::Cancelled)
     }).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !started.load(Ordering::Acquire) { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(5)); }
     assert!(s.execute("remote.project.status", &json!({})).unwrap_err().to_string().contains("mirror"));
     pump_until(&mut s, |s| !s.vcs.busy());

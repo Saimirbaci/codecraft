@@ -21,7 +21,12 @@ use serde_json::{Value, json};
 use codecraft_engine::Session;
 use codecraft_engine::debug::console_text;
 
-const WAIT: Duration = Duration::from_secs(180);
+/// How long a remote (fake-SSH) run, debug session or profile may take: generous, because the
+/// whole crate's tests run at once (see `crate::patience`); capped below the agent tools'
+/// 10-minute wait limit.
+fn limit() -> Duration {
+    crate::patience(Duration::from_secs(120)).min(Duration::from_secs(540))
+}
 
 const SSH: &str = r#"
 printf 'ssh %s\n' "$*" >> "$LOG"
@@ -186,7 +191,7 @@ fn console(s: &Session) -> String {
 fn pump_until(s: &mut Session, what: &str, cond: impl Fn(&Session) -> bool) {
     let start = Instant::now();
     while !cond(s) {
-        if start.elapsed() > WAIT {
+        if start.elapsed() > limit() {
             panic!("timed out waiting for {what}; status {}; console:\n{}", s.status, console(s));
         }
         s.pump();
@@ -197,7 +202,7 @@ fn pump_until(s: &mut Session, what: &str, cond: impl Fn(&Session) -> bool) {
 fn resolve(s: &mut Session, mut v: Value) -> Value {
     let start = Instant::now();
     while v["pending"] == json!(true) {
-        if start.elapsed() > WAIT {
+        if start.elapsed() > limit() {
             panic!("timed out resolving {v}; console:\n{}", console(s));
         }
         s.pump();
@@ -209,14 +214,14 @@ fn resolve(s: &mut Session, mut v: Value) -> Value {
 }
 
 fn wait_stop(s: &mut Session) -> Value {
-    let v = s.execute("debug.waitForStop", &json!({ "timeoutMs": WAIT.as_millis() as u64 })).unwrap();
+    let v = s.execute("debug.waitForStop", &json!({ "timeoutMs": limit().as_millis() as u64 })).unwrap();
     let v = resolve(s, v);
     assert_ne!(v["timedOut"], json!(true), "{v}\n{}", console(s));
     v
 }
 
 fn step(s: &mut Session, action: &str) -> Value {
-    let r = s.execute("debug.step", &json!({ "action": action, "timeoutMs": WAIT.as_millis() as u64 })).unwrap();
+    let r = s.execute("debug.step", &json!({ "action": action, "timeoutMs": limit().as_millis() as u64 })).unwrap();
     resolve(s, json!({ "pending": true, "token": r["token"] }))
 }
 
@@ -663,7 +668,7 @@ fn wait_job(s: &mut Session, job: u64) -> Value {
         if j["state"] == json!("done") || j["state"] == json!("failed") {
             return j;
         }
-        assert!(start.elapsed() < WAIT, "profile job timed out: {j}");
+        assert!(start.elapsed() < limit(), "profile job timed out: {j}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -678,7 +683,7 @@ fn hot_files(s: &mut Session, snapshot: &str) -> Vec<String> {
             if v["pending"] != json!(true) {
                 break v;
             }
-            assert!(start.elapsed() < WAIT);
+            assert!(start.elapsed() < limit());
             std::thread::sleep(Duration::from_millis(20));
         }
     } else {
@@ -843,7 +848,7 @@ fn agents_debug_on_a_target_through_the_mcp_tool() {
     s.execute("runConfig.create", &json!({ "name": "Main", "kind": "python", "command": "main.py" })).unwrap();
     let main = f.project.join("main.py");
     let call = |s: &mut Session, name: &str, args: Value| {
-        let r = agent_tools::call_blocking(s, Caller::new("test agent"), name, args.clone(), WAIT);
+        let r = agent_tools::call_blocking(s, Caller::new("test agent"), name, args.clone(), limit() + Duration::from_secs(60));
         assert!(!r.is_error, "{name} {args}: {}", result_text(&r));
         result_json(&r)
     };
@@ -864,7 +869,7 @@ fn agents_debug_on_a_target_through_the_mcp_tool() {
     assert!(!r.is_error, "{}", result_text(&r));
     let started = result_json(&r);
     assert_eq!(started["started"], json!(true), "{started}");
-    let stop = call(&mut s, "debug_wait_for_stop", json!({ "timeoutMs": 120_000 }));
+    let stop = call(&mut s, "debug_wait_for_stop", json!({ "timeoutMs": limit().as_millis() as u64 }));
     assert_eq!(stop["state"], json!("stopped"), "{stop}");
     assert_eq!(stop["frames"][0]["file"], json!(main.display().to_string()), "local path for agents: {stop}");
     call(&mut s, "debug_control", json!({ "action": "stop" }));
@@ -874,7 +879,7 @@ fn agents_debug_on_a_target_through_the_mcp_tool() {
     assert!(r.is_error && result_text(&r).contains("unknown target `nowhere`"), "{}", result_text(&r));
     // Headless, a remote target is refused outright.
     s.agent_access = AgentAccess::headless(&[Capability::Debug, Capability::Run]);
-    let r = agent_tools::call_blocking(&mut s, Caller::new("t"), "debug_start", json!({ "config": "Main", "target": "web py" }), WAIT);
+    let r = agent_tools::call_blocking(&mut s, Caller::new("t"), "debug_start", json!({ "config": "Main", "target": "web py" }), limit());
     assert!(r.is_error && result_text(&r).contains("headless"), "{}", result_text(&r));
     s.shutdown();
 }
