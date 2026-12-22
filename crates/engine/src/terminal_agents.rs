@@ -28,6 +28,12 @@ const MAX_RECORD_BYTES: u64 = 4096;
 const MAX_FIRST_LINE: usize = 64 * 1024;
 /// At most this many candidate files are looked at per tab.
 const MAX_CANDIDATES: usize = 50;
+/// The fields of a session file's first line that [`pick`] reads. A host sends only these
+/// (`"key":"value"` pairs, the first of each), not the whole line: Codex puts its instructions
+/// there (about 20 KB), and fifty of them per tab once outgrew the whole lookup's answer.
+const SUMMARY_FIELDS: &str = "type|id|session_id|parent_thread_id|cwd";
+/// At most this many files are sorted by age to find the newest [`MAX_CANDIDATES`].
+const MAX_SORTED: usize = 2000;
 /// A runaway store is not walked forever.
 const MAX_WALK: usize = 50_000;
 
@@ -173,13 +179,20 @@ pub(crate) fn pick(record: &AgentRecord, candidates: &[Candidate]) -> Option<Str
         let id = match record.agent {
             Agent::Codex => {
                 let Ok(v) = serde_json::from_str::<Value>(&c.first_line) else { continue };
-                let Some(payload) = v.get("payload") else { continue };
+                // The full first line nests the fields under `payload`; a host's summary
+                // ([`SUMMARY_FIELDS`]) has them at the top.
+                let meta = v.get("payload").unwrap_or(&v);
                 if v.get("type").and_then(Value::as_str) != Some("session_meta")
-                    || !here(payload.get("cwd").and_then(Value::as_str))
+                    || !here(meta.get("cwd").and_then(Value::as_str))
                 {
                     continue;
                 }
-                payload.get("id").or_else(|| payload.get("session_id")).and_then(Value::as_str).map(str::to_string)
+                // A helper thread (Codex's Guardian review) belongs to the conversation that
+                // started it, which is the one to resume.
+                ["parent_thread_id", "id", "session_id"]
+                    .into_iter()
+                    .find_map(|k| meta.get(k).and_then(Value::as_str))
+                    .map(str::to_string)
             }
             Agent::Prime => {
                 let Ok(v) = serde_json::from_str::<Value>(&c.first_line) else { continue };
@@ -288,15 +301,19 @@ pub(crate) fn poll_section() -> String {
         s.push_str(&format!("    {}) st=\"{}\"; sx='*{suffix}' ;;\n", agent.name(), agent.store_sh()));
     }
     s.push_str("    *) continue ;;\n  esac\n");
+    // Sorted by age before the newest are kept (`find` lists in directory order).
     s.push_str(&format!(
-        "  l=$(find \"$st\" -type f -name \"$sx\" -newer \"$f\" 2>/dev/null | head -n {MAX_CANDIDATES})\n"
+        "  l=$(find \"$st\" -type f -name \"$sx\" -newer \"$f\" 2>/dev/null | head -n {MAX_SORTED})\n"
     ));
     s.push_str("  [ -n \"$l\" ] || continue\n");
     s.push_str("  set -f; o=$IFS; IFS='\n'\n");
-    s.push_str("  for p in $(ls -t $l 2>/dev/null); do\n");
+    s.push_str(&format!("  for p in $(ls -t $l 2>/dev/null | head -n {MAX_CANDIDATES}); do\n"));
     s.push_str(&format!("    printf '%s %s\\n' '{FILE_MARKER}' \"$p\"\n"));
+    // Only the fields `pick` reads, as a small JSON object (the first of each key).
     s.push_str(&format!(
-        "    case $p in *.db) echo ;; *) head -n 1 \"$p\" 2>/dev/null | head -c {MAX_FIRST_LINE}; echo ;; esac\n"
+        "    case $p in *.db) echo ;; *) head -n 1 \"$p\" 2>/dev/null | head -c {MAX_FIRST_LINE} | \
+         grep -oE '\"({SUMMARY_FIELDS})\":\"[^\"\\\\]*\"' | awk '!s[substr($0, 1, index($0, \":\"))]++' | \
+         paste -sd, - | sed 's/^/{{/; s/$/}}/' ;; esac\n"
     ));
     s.push_str("  done\n  IFS=$o; set +f\ndone\n");
     s
@@ -404,6 +421,19 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_helper_thread_resolves_to_its_conversation() {
+        let c = |line: &str| Candidate { path: "/h/.codex/sessions/x.jsonl".into(), first_line: line.into() };
+        // Codex 0.179's Guardian review: its own id, the conversation as parent and session.
+        let guardian = c(r#"{"timestamp":"t","type":"session_meta","payload":{"session_id":"01a26d47-main","id":"01a29f25-guard","parent_thread_id":"01a26d47-main","cwd":"/srv/app","source":{"subagent":{"other":"guardian"}}}}"#);
+        assert_eq!(pick(&record("codex", "/srv/app"), &[guardian]).as_deref(), Some("01a26d47-main"));
+        // A host's summary: the same fields, flat.
+        let flat = c(r#"{"type":"session_meta","session_id":"01a26d47-main","id":"01a26d47-main","cwd":"/srv/app"}"#);
+        assert_eq!(pick(&record("codex", "/srv/app"), &[flat]).as_deref(), Some("01a26d47-main"));
+        let elsewhere = c(r#"{"type":"session_meta","id":"x-1","cwd":"/other"}"#);
+        assert_eq!(pick(&record("codex", "/srv/app"), &[elsewhere]), None);
+    }
+
+    #[test]
     fn resume_commands_and_shims() {
         assert_eq!(Agent::Codex.resume_command("s-1"), "codex resume s-1");
         assert_eq!(Agent::Agy.resume_command("s-1"), "agy --conversation s-1");
@@ -490,5 +520,54 @@ mod tests {
         let found = parse_poll(&text);
         assert_eq!(found.len(), 1, "{text}");
         assert_eq!((found[0].1.session.as_str(), found[0].2), ("01a1", false));
+    }
+
+    /// Codex's session headers are ~20 KB and a busy store has hundreds of them: the host sends
+    /// a small summary of the newest, so the lookup's answer stays small and finds the
+    /// conversation (not a helper thread, not whichever files `find` listed first).
+    #[cfg(unix)]
+    #[test]
+    fn the_poll_section_summarises_big_codex_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let d = home.join(".codecraft/terminals");
+        std::fs::create_dir_all(&d).unwrap();
+        let rec = d.join("tab-1.agent.json");
+        std::fs::write(&rec, r#"{"agent":"codex","pid":"999999","cwd":"/srv/app","pcwd":"/srv/app"}"#).unwrap();
+        let now = SystemTime::now();
+        let at = |secs_ago: u64| now - std::time::Duration::from_secs(secs_ago);
+        let touch = |p: &Path, t: SystemTime| std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        touch(&rec, at(10_000));
+        // Instructions mention ids and directories in escaped JSON: never mistaken for fields.
+        let instructions = format!("{}\\\"id\\\":\\\"evil\\\",\\\"cwd\\\":\\\"/srv/app\\\"", "x".repeat(20_000));
+        let header = |id: &str, extra: &str| {
+            format!(
+                r#"{{"timestamp":"t","type":"session_meta","payload":{{"account_scoped":true,"creator_user_id":"u-1","session_id":"{id}","id":"{id}"{extra},"cwd":"/srv/app","base_instructions":"{instructions}"}}}}"#
+            )
+        };
+        let day = home.join(".codex/sessions/2026/12/22");
+        std::fs::create_dir_all(&day).unwrap();
+        // Sixty older sessions of other conversations, still newer than the tab's start.
+        for i in 0..60 {
+            let p = day.join(format!("rollout-old-{i:02}.jsonl"));
+            std::fs::write(&p, header(&format!("old-{i:02}"), "")).unwrap();
+            touch(&p, at(9_000 - i));
+        }
+        // The conversation, then its helper thread written last.
+        let main = day.join("rollout-main.jsonl");
+        std::fs::write(&main, format!("{}\n{{}}\n", header("01a26d47-main", ""))).unwrap();
+        touch(&main, at(100));
+        let guardian = day.join("rollout-guardian.jsonl");
+        std::fs::write(&guardian, header("01a29f25-guard", r#","parent_thread_id":"01a26d47-main""#)).unwrap();
+        touch(&guardian, at(10));
+
+        let script = format!("d=\"$HOME/.codecraft/terminals\"\n{}", poll_section());
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(&script).env("HOME", home).env_remove("CODEX_HOME").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.len() < 20_000, "the answer is a summary, not the headers ({} bytes)", text.len());
+        assert!(!text.contains("evil"), "escaped text inside a value is not a field");
+        let found = parse_poll(&text);
+        assert_eq!(found.len(), 1, "{text}");
+        assert_eq!((found[0].1.session.as_str(), found[0].2), ("01a26d47-main", false), "{text}");
     }
 }

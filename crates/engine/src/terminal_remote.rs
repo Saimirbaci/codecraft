@@ -189,6 +189,13 @@ pub(crate) fn run_ssh(program: &std::path::Path, args: &[String]) -> Option<Stri
         }
     };
     let bytes = reader.join().unwrap_or_default();
+    // Both used to fail silently, so remote tabs never learned their agents' sessions.
+    if bytes.len() >= MAX_POLL_BYTES {
+        log::warn!("terminal ssh: the host's answer reached {MAX_POLL_BYTES} bytes and was cut off");
+    }
+    if status.is_none() {
+        log::warn!("terminal ssh: no answer from the host within {}s", SSH_TIMEOUT.as_secs());
+    }
     status.filter(|s| s.success()).map(|_| String::from_utf8_lossy(&bytes).into_owned())
 }
 
