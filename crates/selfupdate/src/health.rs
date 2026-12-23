@@ -65,12 +65,11 @@ pub fn is_current_payload() -> bool {
     })
 }
 fn matches_payload(store: &crate::Store, id: &str, exe: &std::path::Path) -> bool {
-    store
-        .executable(id)
-        .ok()
-        .and_then(|p| p.canonicalize().ok())
-        .zip(exe.canonicalize().ok())
-        .is_some_and(|(expected, actual)| expected == actual)
+    let same = |expected: PathBuf| {
+        expected.canonicalize().ok().zip(exe.canonicalize().ok()).is_some_and(|(expected, actual)| expected == actual)
+    };
+    // The launcher starts every version from the one stable bundle (see `stable.rs`).
+    store.executable(id).is_ok_and(same) || (store.stable_id().as_deref() == Some(id) && same(store.stable_executable()))
 }
 #[cfg(test)]
 mod tests {

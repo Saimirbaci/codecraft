@@ -42,6 +42,13 @@ fn main() -> eframe::Result {
         println!("CodeCraft headless health protocol OK");
         return Ok(());
     }
+    // Started directly from an installed copy (a pinned Dock tile, Finder) rather than by the
+    // launcher: go through the launcher, which picks the current version and can update it.
+    if std::env::var_os("CODECRAFT_LAUNCHER").is_none() && through_launcher() {
+        return Ok(());
+    }
+    // Keep the launcher from replacing the stable app bundle while it runs.
+    let _stable_lease = stable_lease();
     // Hold a shared running lease even if the background supervisor is interrupted.
     let _version_lease = if codecraft_selfupdate::health::is_current_payload()
         && let Ok(id) = std::env::var("CODECRAFT_VERSION_ID")
@@ -56,6 +63,53 @@ fn main() -> eframe::Result {
         None
     };
     codecraft_ui_egui::launch(parse(std::env::args_os().skip(1)))
+}
+
+/// Hand this start to the recorded launcher when this executable is an installed payload.
+/// True when the launcher took over (it is supervising a new instance, or handed the paths to
+/// a running one); false to start here as before (no launcher, or it failed quickly).
+fn through_launcher() -> bool {
+    let (Ok(base), Ok(exe)) = (codecraft_selfupdate::default_base(), std::env::current_exe()) else {
+        return false;
+    };
+    let store = codecraft_selfupdate::Store::new(base, PathBuf::new());
+    if !store.owns_executable(&exe) {
+        return false;
+    }
+    let Some(launcher) = store.launcher_path() else {
+        return false;
+    };
+    let mut child = match std::process::Command::new(&launcher)
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            log::warn!("could not start the launcher {}: {e}", launcher.display());
+            return false;
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    log::warn!("the launcher exited with {status}; starting without it");
+                }
+                return status.success();
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn stable_lease() -> Option<codecraft_selfupdate::Lock> {
+    let store = codecraft_selfupdate::Store::new(codecraft_selfupdate::default_base().ok()?, PathBuf::new());
+    let (exe, stable) = (std::env::current_exe().ok()?.canonicalize().ok()?, store.stable_executable().canonicalize().ok()?);
+    (exe == stable).then(|| store.stable_lease().ok()).flatten()
 }
 
 fn parse(args: impl Iterator<Item = OsString>) -> Launch {

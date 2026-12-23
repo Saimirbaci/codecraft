@@ -221,3 +221,25 @@ fn nothing_is_forwarded_without_a_listener_or_for_a_fresh_start() {
     assert!(rx.try_recv().is_err());
     drop(server);
 }
+#[test]
+fn bundled_versions_run_from_one_stable_app_path() {
+    let f = Fixture::new();
+    // A macOS-style factory: the payload is an `.app` bundle.
+    let factory = f._dir.path().join("bundled factory");
+    let body = format!("printf '%s\\n' \"$0\" >> \"$CODECRAFT_HOME/started\"; {HEALTHY}");
+    script(&factory.join("CodeCraft.app/Contents/MacOS"), &body);
+    let mut cmd = f.cmd();
+    cmd.env("CODECRAFT_FACTORY_DIR", &factory);
+    let out = bounded(cmd.spawn().unwrap());
+    assert!(out.status.success(), "{out:?}");
+    let s = Store::new(f.s.base.clone(), factory.clone());
+    let started = fs::read_to_string(s.base.join("started")).unwrap();
+    assert_eq!(started.trim(), s.stable_executable().to_str().unwrap(), "the factory runs from the stable app");
+    assert_eq!(s.stable_id().as_deref(), Some(codecraft_selfupdate::FACTORY));
+    // The payload can find the launcher again when started from a pinned Dock tile.
+    assert_eq!(
+        s.launcher_path().unwrap().canonicalize().unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_codecraft-launcher")).canonicalize().unwrap()
+    );
+    assert!(s.owns_executable(&s.stable_executable()));
+}

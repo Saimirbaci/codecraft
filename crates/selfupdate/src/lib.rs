@@ -6,6 +6,7 @@ pub mod health;
 pub mod preflight;
 mod snapshot;
 pub mod source;
+mod stable;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};

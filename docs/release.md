@@ -382,6 +382,16 @@ installed launcher. `cargo xtask bundle --version-payload <dir> [--release]` cre
 ad-hoc signed foreground payload for staging (use no `--sign` for local self-updates).
 `--layout-only` works for both modes. Developer `cargo run -p codecraft` stays direct.
 
+On macOS the launcher does not run a version from its store folder. It first clones the selected
+`CodeCraft.app` to `~/.codecraft/app/CodeCraft.app` (an APFS clone, so no extra disk) and starts
+it from there. The Dock therefore sees one app path across updates and rollbacks, and a pinned
+tile keeps working. The copy is skipped when `app/.installed.json` already names the version,
+and never replaced while the app runs from it (`running/app.lock`). If the copy fails, that
+version runs from the store as before. The launcher records its own path in
+`~/.codecraft/launcher.json`. An installed payload started without it (a pinned Dock tile, Finder)
+starts that launcher with its arguments and exits, so the app can still update. Forced
+`--factory` runs in place.
+
 Linux packages install the launcher as `bin/codecraft` and the factory as
 `bin/factory/codecraft`; Windows packages use `codecraft.exe` and `factory/codecraft.exe`.
 The stable entry point accepts `--factory`, `--version-id <id>`, `--status`, and `--rollback`.

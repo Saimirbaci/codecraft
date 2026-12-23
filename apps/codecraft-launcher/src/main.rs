@@ -74,6 +74,12 @@ fn run() -> io::Result<()> {
         writeln!(io::stdout().lock(), "{}", store.status_json()?)?;
         return Ok(());
     }
+    // A payload started without us (a pinned Dock tile) finds us through this.
+    if let Ok(exe) = std::env::current_exe()
+        && let Err(e) = store.record_launcher(&exe)
+    {
+        let _ = store.log(&format!("could not record the launcher path: {e}"));
+    }
     if let Some(pid) = opts.wait_pid {
         let deadline = Instant::now() + Duration::from_secs(300);
         while process_alive(pid).inspect_err(|e| {
@@ -167,7 +173,20 @@ fn run() -> io::Result<()> {
         if !opts.factory {
             store.begin_boot(&selected, now())?;
         }
-        let reason = supervise(&store, &selected, &health, timeout, &opts.args, !opts.factory)?;
+        // Every version runs from one bundle path, so the Dock keeps a single tile across
+        // updates. Forced factory recovery runs in place, touching as little as possible.
+        let executable = if opts.factory {
+            store.executable(&selected)?
+        } else {
+            match store.materialize(&selected) {
+                Ok(exe) => exe,
+                Err(e) => {
+                    store.log(&format!("running {selected} from the store; stable app not updated: {e}"))?;
+                    store.executable(&selected)?
+                }
+            }
+        };
+        let reason = supervise(&store, &selected, &executable, &health, timeout, &opts.args, !opts.factory)?;
         if reason.is_none() {
             if !opts.factory {
                 store.clean_exit(&selected)?;
@@ -187,13 +206,14 @@ fn run() -> io::Result<()> {
 fn supervise(
     store: &Store,
     id: &str,
+    executable: &std::path::Path,
     health: &std::path::Path,
     timeout: Duration,
     args: &[OsString],
     record_health: bool,
 ) -> io::Result<Option<String>> {
     let launcher = std::env::current_exe()?;
-    let child = match Command::new(store.executable(id)?)
+    let child = match Command::new(executable)
         .args(args)
         .env("CODECRAFT_HOME", &store.base)
         .env("CODECRAFT_VERSION_ID", id)
