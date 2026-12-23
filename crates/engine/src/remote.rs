@@ -231,6 +231,11 @@ pub(crate) enum Step {
         path: PathBuf,
         text: String,
     },
+    /// Server mode: a call to the project's `codecraft-server`.
+    Agent {
+        link: Arc<crate::remote_agent::AgentLink>,
+        step: crate::remote_agent::AgentStep,
+    },
 }
 
 impl Step {
@@ -283,6 +288,10 @@ pub(crate) enum Follow {
         local: PathBuf,
         open_window: bool,
     },
+    /// Server mode: connected (and converted / refreshed); the output is a JSON report.
+    AgentReady,
+    /// Server mode: cached files brought up to date after a change on the server.
+    AgentRefresh,
 }
 
 /// Connection state shown in a remote project's status bar and command responses.
@@ -384,6 +393,8 @@ pub struct RemoteState {
     pub home_override: Option<PathBuf>,
     /// Instead of `~/.ssh/config`.
     pub ssh_config_override: Option<PathBuf>,
+    /// Instead of the `codecraft-server` builds bundled with the app (tests).
+    pub server_dir: Option<PathBuf>,
     pub programs: Programs,
     /// Separate interactive and bulk shared connections per server; fixtures can turn sharing off.
     pub share_connections: bool,
@@ -424,6 +435,13 @@ pub struct RemoteState {
     pub conflicts: Vec<PathBuf>,
     pub conflicts_open: bool,
     tree_queue: std::collections::VecDeque<(String, Step)>,
+    /// Server mode: the project's `codecraft-server` (None: the mirror).
+    pub(crate) agent: Option<Arc<crate::remote_agent::AgentLink>>,
+    pub(crate) agent_events: Option<Receiver<crate::remote_agent::AgentEvent>>,
+    /// Paths the server reported changed, waiting for the debounce.
+    pub(crate) agent_changed: std::collections::BTreeSet<String>,
+    pub(crate) agent_changed_at: Option<Instant>,
+    pub(crate) agent_rescanned: Option<Instant>,
     /// Reconnecting by itself after the connection was lost.
     pub(crate) reconnect: AutoReconnect,
     watcher: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>,
@@ -452,6 +470,18 @@ impl std::fmt::Debug for RemoteState {
     }
 }
 
+impl RemoteState {
+    /// A server-mode start or refresh is running.
+    pub(crate) fn agent_busy(&self) -> bool {
+        self.ops.values().any(|(follow, _)| matches!(follow, Follow::AgentReady | Follow::AgentRefresh))
+    }
+
+    /// Queue a project-tree change for the server (applied one at a time by the pump).
+    pub(crate) fn queue_tree(&mut self, server: String, step: Step) {
+        self.tree_queue.push_back((server, step));
+    }
+}
+
 impl Default for RemoteState {
     fn default() -> Self {
         static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -459,6 +489,7 @@ impl Default for RemoteState {
         Self {
             home_override: None,
             ssh_config_override: None,
+            server_dir: None,
             programs: Programs::default(),
             share_connections: true,
             control_dir_override: None,
@@ -494,6 +525,11 @@ impl Default for RemoteState {
             conflicts: Vec::new(),
             conflicts_open: false,
             tree_queue: Default::default(),
+            agent: None,
+            agent_events: None,
+            agent_changed: Default::default(),
+            agent_changed_at: None,
+            agent_rescanned: None,
             reconnect: AutoReconnect::default(),
             watcher: None,
             tests: BTreeMap::new(),
@@ -903,7 +939,7 @@ impl Drop for ActiveInvocation {
     fn drop(&mut self) { active_invocations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.0); }
 }
 
-fn run_process(
+pub(crate) fn run_process(
     program: &str,
     args: &[String],
     stdin: Option<&Path>,
@@ -1081,6 +1117,7 @@ fn run_steps(steps: &[Step], cancel: &AtomicBool) -> Result<Vec<String>, String>
                 }
                 std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
             }
+            Step::Agent { link, step } => outputs.push(crate::remote_agent::run_step(link, step)?),
         }
     }
     Ok(outputs)
@@ -1191,7 +1228,10 @@ pub(crate) fn pump(s: &mut Session) -> bool {
                 let dep = cfg
                     .server(&server)
                     .ok_or_else(|| failed("restore the remote project's deployment mapping before uploading"))?;
-                if let Some(remote) = dep.remote_for(&rel) {
+                if let Some(link) = s.remote.agent.clone() {
+                    let step = Step::Agent { link, step: crate::remote_agent::AgentStep::Upload(local.clone()) };
+                    start_op(s, &server, format!("Upload {rel}"), vec![step], Follow::ProjectUpload { local: local.clone() }, true)?;
+                } else if let Some(remote) = dep.remote_for(&rel) {
                     crate::deployment::upload_file_op(s, &server, &local, &remote, "Upload")?;
                 } else {
                     persist_uploads(s);
@@ -1230,6 +1270,11 @@ pub(crate) fn pump(s: &mut Session) -> bool {
     }
     apply_reload(s);
     changed |= maintain_reconnect(s);
+    if s.remote.agent.is_some() {
+        // Server mode: the server pushes changes; no mirror refresh, inotify script or polling.
+        changed |= crate::remote_agent::pump(s);
+        return changed;
+    }
     maintain_watcher(s);
     let interactive = interactive_busy(s);
     if let Some((_, streaming, dirty)) = &s.remote.watcher
@@ -1361,7 +1406,7 @@ pub(crate) fn interactive_busy(s: &Session) -> bool {
 }
 
 type ReloadFiles = Vec<(PathBuf, String, Option<std::time::SystemTime>, Vec<(codecraft_workspace::DocId, u64)>)>;
-fn start_reload(s: &mut Session, paths: Vec<PathBuf>) {
+pub(crate) fn start_reload(s: &mut Session, paths: Vec<PathBuf>) {
     let paths = paths.into_iter().filter_map(|path| {
         let versions: Vec<_> = s.ws.docs().filter(|doc| doc.path.as_ref() == Some(&path)).map(|doc| (doc.id, doc.doc.revision())).collect();
         (!versions.is_empty()).then_some((path, versions))
@@ -1412,6 +1457,8 @@ pub(crate) fn protect_buffers(s: &Session) {
 fn finish(s: &mut Session, follow: Follow, result: Result<Vec<String>, String>) {
     match follow {
         Follow::Nothing => {}
+        Follow::AgentReady => crate::remote_agent::ready(s, result),
+        Follow::AgentRefresh => crate::remote_agent::refreshed(s, result),
         Follow::LspProbe { server, generation, kind } => {
             if s.remote.project.as_ref().is_none_or(|project| project.server != server) || s.remote.control_generation.get(&server).copied().unwrap_or(0) != generation { return; }
             let tool = result.ok().and_then(|out| out.last().cloned()).and_then(|out| out.lines().last().map(str::to_owned)).filter(|tool| matches!(tool.as_str(), "rust-analyzer" | "clangd" | "basedpyright-langserver" | "pyright-langserver"));
@@ -1652,6 +1699,15 @@ fn finish(s: &mut Session, follow: Follow, result: Result<Vec<String>, String>) 
                     crate::remote_cmds::remote_dev_ready(s, &server, &remote, &local);
                 }
             }
+            Err(error) if open_window && (error.contains("has no codecraft-server") || error.contains("runs on Linux")) => {
+                // No server for this host: mirror the folder instead.
+                s.notify(NotificationLevel::Warning, "Using a local mirror", format!("{error}. The folder is copied instead."));
+                if let Err(e) = crate::remote_cmds::start_remote_dev_with(s, &server, &remote, true)
+                    && let Some(d) = &mut s.remote.remote_dev
+                {
+                    d.error = Some(e.to_string());
+                }
+            }
             Err(error) => {
                 if let Some(d) = &mut s.remote.remote_dev {
                     d.error = Some(error.clone());
@@ -1762,6 +1818,7 @@ pub(crate) fn after_save(s: &mut Session, saved: &[PathBuf]) {
 
 /// Stop background work and close every connection (window closing).
 pub(crate) fn shutdown(s: &mut Session) {
+    crate::remote_agent::detach(s);
     stop_watcher(&mut s.remote);
     s.remote.cancel.store(true, Ordering::Relaxed);
     let masters: Vec<Master> = s.remote.masters.drain().map(|(_, m)| m).collect();
@@ -1814,6 +1871,7 @@ pub fn transfers_running(s: &Session) -> bool {
 
 /// Restore the remote marker when a cached mirror is opened (including Recent Projects).
 pub(crate) fn project_opened(s: &mut Session, root: &Path) {
+    crate::remote_agent::detach(s);
     stop_watcher(&mut s.remote);
     s.remote.project = None;
     s.remote.reload = None;
@@ -1848,6 +1906,7 @@ pub(crate) fn project_opened(s: &mut Session, root: &Path) {
             Default::default()
         }
     };
+    crate::remote_agent::attach(s, root, &cfg, &name, &remote);
     s.remote.project = Some(RemoteProject {
         server: name,
         destination,
@@ -2013,6 +2072,7 @@ pub(crate) fn fetch_external_lsp(s: &mut Session, local: &Path, line: usize, col
 }
 
 fn fetch_external_position(s: &mut Session, local: &Path, line: usize, column: usize, utf16: bool) -> Result<bool, CommandError> {
+    if crate::remote_agent::fetch_for_open(s, local, line, column, utf16)? { return Ok(true); }
     let Some(cache) = external_cache(s) else { return Ok(false) };
     let Ok(rel) = local.strip_prefix(&cache) else { return Ok(false) };
     if local.is_file() { return Ok(false); }
@@ -2039,6 +2099,10 @@ fn fetch_external_position(s: &mut Session, local: &Path, line: usize, column: u
 /// result and the old baseline; the transfer log tells the user how to reconcile it.
 pub(crate) fn tree_operation(s: &mut Session, from: &Path, to: Option<&Path>, directory: bool, create: bool) -> Result<(), CommandError> {
     let Some(project) = s.remote.project.clone() else { return Ok(()) };
+    if let Some(link) = s.remote.agent.clone() {
+        if project.connection != ConnectionState::Connected { return Err(failed("Reconnect before changing the remote project tree; local changes are preserved")); }
+        return crate::remote_agent::tree_operation(s, &link, from, to, directory, create);
+    }
     let root = s.project_root().ok_or_else(|| failed("project closed"))?;
     let relative = codecraft_remote::deploy::rel_path(&root, from).filter(|p| !p.is_empty()).ok_or_else(|| failed("tree operation is outside the remote project"))?;
     let cfg = crate::deployment::load(&root).map_err(failed)?;
@@ -2428,7 +2492,9 @@ pub(crate) fn diagnostics(s: &mut Session, _: &Value) -> crate::commands::CmdRes
     let active: Vec<_> = active_invocations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter()
         .filter(|(_, (host, _, _))| host == &project.server)
         .map(|(id, (_, kind, at))| serde_json::json!({"id": id, "kind": kind, "ageMs": at.elapsed().as_millis()})).collect();
-    let report = serde_json::json!({"host": project.server, "masters": masters, "inFlight": s.remote.ops.iter().filter(|(id, _)| s.remote.op_hosts.get(id).is_some_and(|host| host == &project.server)).map(|(id, (follow, _))| serde_json::json!({"id": id, "ageMs": s.remote.op_started.get(id).map(|at| at.elapsed().as_millis()), "kind": format!("{follow:?}").split_whitespace().next().unwrap_or("operation")})).collect::<Vec<_>>(), "invocations": history,
+    let report = serde_json::json!({"host": project.server, "mode": if s.remote.agent.is_some() { "server" } else { "mirror" },
+        "server": s.remote.agent.as_ref().map(|link| serde_json::json!({"connected": link.connected(), "cachedFiles": link.cached().len(), "hello": link.hello()})),
+        "masters": masters, "inFlight": s.remote.ops.iter().filter(|(id, _)| s.remote.op_hosts.get(id).is_some_and(|host| host == &project.server)).map(|(id, (follow, _))| serde_json::json!({"id": id, "ageMs": s.remote.op_started.get(id).map(|at| at.elapsed().as_millis()), "kind": format!("{follow:?}").split_whitespace().next().unwrap_or("operation")})).collect::<Vec<_>>(), "invocations": history,
         "terminals": s.terminal.tabs.iter().filter(|tab| tab.remote).map(|tab| serde_json::json!({"tab": tab.id, "echoMedianUs": tab.term.echo_latency().0, "echoSamples": tab.term.echo_latency().1, "busy": tab.term.recently_active(Duration::from_secs(3))})).collect::<Vec<_>>(),
         "processes": {"scope": "CodeCraft-owned helper channels; excludes user shell processes and helper descendants", "active": active, "activeCount": active.len(), "languageServerCount": s.remote.lsp_started.keys().filter(|kind| s.servers.contains_key(kind) && !s.remote.local_lsp.contains(kind)).count(), "watcherCount": usize::from(s.remote.auto_refresh_mode() == "inotify"), "watcher": s.remote.watcher_started.filter(|_| s.remote.auto_refresh_mode() == "inotify").map(|at| serde_json::json!({"kind": "inotifywait", "ageMs": at.elapsed().as_millis()})), "languageServers": s.remote.lsp_started.iter().filter(|(kind, _)| s.servers.contains_key(kind) && !s.remote.local_lsp.contains(kind)).map(|(kind, at)| serde_json::json!({"kind": kind.label(), "ageMs": at.elapsed().as_millis()})).collect::<Vec<_>>()},
         "frameSections": s.remote.frame_sections, "watcherReason": *s.remote.watcher_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner),

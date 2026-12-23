@@ -55,6 +55,10 @@ pub struct DeploymentConfig {
     /// Remote Development mirror: the project is a local cache of this server's folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_development: Option<String>,
+    /// Remote Development through `codecraft-server` on the host (the default) instead of a
+    /// full local mirror; `false` keeps the mirror.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_mode: Option<bool>,
 }
 
 impl DeploymentConfig {

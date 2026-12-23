@@ -117,6 +117,7 @@ pub mod refactor;
 mod refactor_cmds;
 mod reformat;
 pub mod remote;
+mod remote_agent;
 mod remote_cmds;
 mod render_cmds;
 mod run_cmds;

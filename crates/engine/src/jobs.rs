@@ -39,6 +39,18 @@ impl Jobs {
 const TASK_PROJECT: &str = "project-load";
 const TASK_FIND: &str = "find-in-files";
 
+/// The project tree: from the host in server mode (the local cache when it is unreachable),
+/// else from disk.
+fn scan_project(root: &std::path::Path, agent: Option<&crate::remote_agent::AgentLink>) -> Result<codecraft_fs::FileTree, String> {
+    if let Some(link) = agent {
+        match link.scan() {
+            Ok(tree) => return Ok(tree),
+            Err(e) => log::warn!("remote project tree: {e}; showing the cached files"),
+        }
+    }
+    codecraft_fs::scan(root, &ScanOptions::default()).map_err(|e| e.to_string())
+}
+
 impl Session {
     /// The project is still being scanned (or its Cargo metadata read): its run configurations
     /// and Cargo targets are not known yet.
@@ -65,9 +77,11 @@ impl Session {
             },
         );
         let (tx, rx) = bounded(1);
+        let agent = self.remote.agent.clone();
         std::thread::spawn(move || {
-            let tree = codecraft_fs::scan(&root, &ScanOptions::default()).map_err(|e| e.to_string());
-            let cargo = if root.join("Cargo.toml").is_file() {
+            let tree = scan_project(&root, agent.as_deref());
+            // Server mode: the cache holds only opened files, and Cargo runs on the host.
+            let cargo = if agent.is_none() && root.join("Cargo.toml").is_file() {
                 Some(codecraft_cargo::metadata(&root, true).map_err(|e| e.to_string()))
             } else {
                 None
@@ -95,6 +109,7 @@ impl Session {
         }
         self.ws.project = None;
         self.remote.project = None;
+        crate::remote_agent::detach(self);
         crate::remote::stop_project_watcher(self);
         self.ws.find = None;
         self.ws.runs.clear();
@@ -114,8 +129,9 @@ impl Session {
     pub(crate) fn jobs_rescan(&mut self) {
         let Some(root) = self.ws.project.as_ref().map(|p| p.root.clone()) else { return };
         let (tx, rx) = bounded(1);
+        let agent = self.remote.agent.clone();
         std::thread::spawn(move || {
-            let tree = codecraft_fs::scan(&root, &ScanOptions::default()).map_err(|e| e.to_string());
+            let tree = scan_project(&root, agent.as_deref());
             let _ = tx.send((root, tree));
         });
         self.jobs.rescan = Some(rx);
@@ -132,8 +148,13 @@ impl Session {
         let opts = FindOptions { file_mask: mask.filter(|m| !m.trim().is_empty()), ..FindOptions::default() };
         let (tx, rx) = bounded(1);
         let c = cancel.clone();
+        let agent = self.remote.agent.clone();
         std::thread::spawn(move || {
-            let r = codecraft_fs::find_in_files(&root, &regex, &opts, &c).map_err(|e| e.to_string());
+            let r = match agent {
+                // Server mode: search the host's files, not the cache of opened ones.
+                Some(link) => link.find(regex.as_str(), opts.file_mask.as_deref(), opts.max_results),
+                None => codecraft_fs::find_in_files(&root, &regex, &opts, &c).map_err(|e| e.to_string()),
+            };
             let _ = tx.send(r);
         });
         self.ws.find = Some(FindResults {

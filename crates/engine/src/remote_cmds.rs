@@ -1029,6 +1029,12 @@ fn remote_development(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 fn start_remote_dev(s: &mut Session, server_name: &str, path: &str) -> CmdResult {
+    start_remote_dev_with(s, server_name, path, false)
+}
+
+/// `mirror`: copy the whole folder (the old way, and the fallback for hosts without a
+/// `codecraft-server` build); else start the server and fetch only the project manifest.
+pub(crate) fn start_remote_dev_with(s: &mut Session, server_name: &str, path: &str, mirror: bool) -> CmdResult {
     if s.remote.busy() {
         return Err(CommandError::Failed("wait for the current remote operation to finish".into()));
     }
@@ -1047,14 +1053,28 @@ fn start_remote_dev(s: &mut Session, server_name: &str, path: &str) -> CmdResult
         crate::remote::safe_name(leaf),
         crate::remote::short_hash(path).get(..8).unwrap_or("")
     ));
-    let steps = project_refresh_steps(s, &server, &local, path)?;
+    let keeps_mirror = deployment::load(&local).ok().and_then(|cfg| cfg.server_mode) == Some(false);
+    let server_mode = !mirror && !keeps_mirror && crate::remote_agent::available(s.remote.server_dir.as_deref());
+    let (steps, summary) = if server_mode {
+        let opts = s.remote.ssh_options(server_name);
+        let (link, _) = crate::remote_agent::AgentLink::new(server.clone(), opts, path.to_string(), local.clone(), s.remote.server_dir.clone());
+        let connect = crate::remote_agent::AgentStep::Connect { convert: None, dirty: Default::default() };
+        let manifest = crate::remote_agent::AgentStep::FetchIfExists("Cargo.toml".into());
+        (vec![
+            Step::Mkdir(local.clone()),
+            Step::Agent { link: link.clone(), step: connect },
+            Step::Agent { link, step: manifest },
+        ], format!("Open {server_name}:{path} with codecraft-server"))
+    } else {
+        (project_refresh_steps(s, &server, &local, path)?, format!("Mirror {server_name}:{path}"))
+    };
     let follow = Follow::RemoteDev {
         server: server_name.to_string(),
         remote: path.to_string(),
         local: local.clone(),
         open_window: true,
     };
-    let id = start_op(s, server_name, format!("Mirror {server_name}:{path}"), steps, follow, true)?;
+    let id = start_op(s, server_name, summary, steps, follow, true)?;
     s.ws.layout.show(ToolWindowId::FileTransfer);
     Ok(json!({ "operation": id, "local": local }))
 }
@@ -1088,6 +1108,9 @@ fn disconnect_project(s: &mut Session, _: &Value) -> CmdResult {
     project.connection = crate::remote::ConnectionState::Disconnected;
     project.error = None;
     let server = project.server.clone();
+    if let Some(link) = s.remote.agent.clone() {
+        std::thread::spawn(move || link.shutdown());
+    }
     crate::remote::stop_project_servers(s);
     crate::runs::stop_all(s);
     crate::remote::disconnect_master(s, &server);
@@ -1178,6 +1201,14 @@ pub(crate) fn remote_dev_ready(s: &mut Session, server: &str, remote: &str, loca
 pub(crate) fn sync_from_remote(s: &mut Session, p: &Value) -> CmdResult {
     let root = deployment::project_root(s)?;
     let cfg = deployment::load(&root).map_err(CommandError::Failed)?;
+    if cfg.remote_development.is_some() && s.remote.agent.is_some() {
+        // Server mode: (re)start the server and bring cached files up to date.
+        if s.remote.agent_busy() {
+            return Ok(json!({"pending": true}));
+        }
+        let id = crate::remote_agent::start(s)?;
+        return Ok(json!({"operation": id}));
+    }
     if cfg.remote_development.is_some() {
         if s.remote.busy() {
             return Err(CommandError::Failed(
@@ -1251,6 +1282,10 @@ fn resolve_conflict(s: &mut Session, p: &Value) -> CmdResult {
     if !s.remote.conflicts.contains(&rel) || rel.is_absolute() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
         return Err(failed("choose a listed conflict inside the project"));
     }
+    if let Some(link) = s.remote.agent.clone() {
+        crate::remote_agent::resolve_conflict(s, &link, &rel, req_str(p, "action")?)?;
+        return ok();
+    }
     let (incoming, baseline) = crate::remote::mirror_paths(&root)?;
     let local = root.join(&rel);
     let remote = incoming.join(&rel);
@@ -1305,4 +1340,4 @@ fn resolve_conflict(s: &mut Session, p: &Value) -> CmdResult {
 
 #[cfg(test)]
 #[path = "remote_tests.rs"]
-mod tests;
+pub(crate) mod tests;

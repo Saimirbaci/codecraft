@@ -37,6 +37,8 @@ log.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The engine's tests run the server in-process as the fake SSH host's codecraft-server.
+codecraft-server = { path = "../../apps/codecraft-server" }
 base64 = "0.22"
 
 [lints]

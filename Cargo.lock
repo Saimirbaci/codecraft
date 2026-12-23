@@ -935,6 +935,7 @@ dependencies = [
  "codecraft-profile",
  "codecraft-remote",
  "codecraft-selfupdate",
+ "codecraft-server",
  "codecraft-spec",
  "codecraft-syntax",
  "codecraft-term",
