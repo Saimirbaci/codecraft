@@ -3,8 +3,8 @@
 //! Incoming is an incremental rsync snapshot; baseline contains the last accepted contents.
 //! Local-only changes remain local. Two-sided changes stay untouched and are reported.
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -126,25 +126,47 @@ fn replace(source: &Path, dest: &Path) -> RemoteResult<()> {
             Err(e) => return Err(io(e)),
         }
     }
+    let meta = fs::symlink_metadata(source).map_err(io)?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return Err(RemoteError::Invalid(format!("{} is not a bounded regular file", source.display())));
+    }
     let parent = dest.parent().ok_or_else(|| RemoteError::Invalid("mirror file has no parent".into()))?;
     fs::create_dir_all(parent).map_err(io)?;
     let tmp =
         dest.with_file_name(format!(".{}.codecraft-refresh", dest.file_name().unwrap_or_default().to_string_lossy()));
-    let mut to = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(io)?;
+    // A leftover from an interrupted refresh (or anything else under our private name) goes first:
+    // the copy must create a new file, never write through what is there.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+        _ => {}
+    }
     let result = (|| {
-        let mut from = File::open(source).map_err(io)?.take(MAX_FILE_BYTES.saturating_add(1));
-        let bytes = std::io::copy(&mut from, &mut to).map_err(io)?;
+        // `fs::copy` makes a copy-on-write clone where the file system can (APFS `fclonefileat`,
+        // Btrfs/XFS reflinks), so the working copy, baseline and snapshot share their blocks
+        // until one of them changes; elsewhere it is an ordinary copy. Permissions come along.
+        let bytes = fs::copy(source, &tmp).map_err(io)?;
         if bytes > MAX_FILE_BYTES {
             return Err(RemoteError::Invalid("file grew beyond the mirror limit".into()));
         }
-        to.flush().map_err(io)?;
-        fs::set_permissions(&tmp, fs::metadata(source).map_err(io)?.permissions()).map_err(io)?;
         fs::rename(&tmp, dest).map_err(io)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Replace `dest` (same bytes as `source`) with a clone of `source`, keeping `dest`'s permissions.
+fn share(source: &Path, dest: &Path) -> RemoteResult<()> {
+    let permissions = fs::metadata(dest).map_err(io)?.permissions();
+    replace(source, dest)?;
+    fs::set_permissions(dest, permissions).map_err(io)
+}
+
+/// Marks a mirror whose unchanged files were re-cloned from the snapshot (see [`share`]).
+fn shared_marker(baseline: &Path) -> Option<PathBuf> {
+    let leaf = baseline.file_name()?.to_string_lossy();
+    Some(baseline.parent()?.join(format!(".{leaf}.shared")))
 }
 
 /// Capture a regular file for a checked upload, preserving exactly the bytes sent as baseline.
@@ -195,6 +217,10 @@ pub fn refresh_coordinated(
     let (remote_files, remote_dirs) = files(incoming)?;
     let (base_files, base_dirs) = files(baseline)?;
     let paths: BTreeSet<_> = remote_files.union(&base_files).cloned().collect();
+    // Mirrors written before files were cloned hold three full copies; the first refresh re-shares
+    // every file whose three copies agree, once.
+    let marker = shared_marker(baseline);
+    let reshare = marker.as_ref().is_some_and(|m| !m.exists());
     let mut report = Refresh::default();
     for rel in &remote_dirs {
         coordinate(rel, &mut |_| {
@@ -234,7 +260,12 @@ pub fn refresh_coordinated(
             }
             let same = equal(&here, &there).unwrap_or(false);
             if same {
-                if !equal(&there, &base)? { replace(&there, &base)?; }
+                if !equal(&there, &base)? {
+                    replace(&there, &base)?;
+                } else if reshare && there.is_file() {
+                    share(&there, &base)?;
+                    share(&there, &here)?;
+                }
             } else if equal(&here, &base).unwrap_or(false) {
                 replace(&there, &here)?;
                 replace(&there, &base)?;
@@ -259,12 +290,64 @@ pub fn refresh_coordinated(
             Ok(())
         })?;
     }
+    if reshare && let Some(marker) = marker {
+        fs::write(marker, b"").map_err(io)?;
+    }
     Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_refresh_reshares_existing_copies_once_and_keeps_local_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (local, incoming, base) = (dir.path().join("l"), dir.path().join("r"), dir.path().join("b"));
+        for root in [&local, &incoming, &base] { fs::create_dir_all(root.join("src")).unwrap(); }
+        for root in [&local, &incoming, &base] { fs::write(root.join("src/a.rs"), "same").unwrap(); }
+        fs::write(local.join("edited"), "mine").unwrap();
+        fs::write(base.join("edited"), "old").unwrap();
+        fs::write(incoming.join("edited"), "old").unwrap();
+        fs::set_permissions(local.join("src/a.rs"), fs::Permissions::from_mode(0o750)).unwrap();
+        let marker = dir.path().join(".b.shared");
+        assert!(!marker.exists());
+        let report = refresh(&local, &incoming, &base).unwrap();
+        assert!(report.changed.is_empty() && report.conflicts.is_empty(), "{report:?}");
+        assert!(marker.exists());
+        assert_eq!(fs::read_to_string(local.join("src/a.rs")).unwrap(), "same");
+        assert_eq!(fs::read_to_string(base.join("src/a.rs")).unwrap(), "same");
+        assert_eq!(fs::metadata(local.join("src/a.rs")).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(fs::read_to_string(local.join("edited")).unwrap(), "mine");
+        // Copies stay independent: writing one never shows through the others.
+        fs::write(local.join("src/a.rs"), "changed here").unwrap();
+        assert_eq!(fs::read_to_string(base.join("src/a.rs")).unwrap(), "same");
+        assert_eq!(fs::read_to_string(incoming.join("src/a.rs")).unwrap(), "same");
+        // Later refreshes leave identical files alone.
+        let before = fs::metadata(base.join("edited")).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        refresh(&local, &incoming, &base).unwrap();
+        assert_eq!(fs::metadata(base.join("edited")).unwrap().modified().unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_temporary_symlink_is_replaced_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (local, incoming, base) = (dir.path().join("l"), dir.path().join("r"), dir.path().join("b"));
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::write(incoming.join("a"), "remote").unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, local.join(".a.codecraft-refresh")).unwrap();
+        refresh(&local, &incoming, &base).unwrap();
+        assert_eq!(fs::read_to_string(local.join("a")).unwrap(), "remote");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(fs::symlink_metadata(local.join(".a.codecraft-refresh")).is_err());
+    }
 
     #[test]
     fn coordinated_refresh_resamples_dirty_paths_between_file_transactions() {
