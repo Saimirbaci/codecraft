@@ -1054,6 +1054,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -1062,6 +1063,18 @@ dependencies = [
 name = "codecraft-selfupdate"
 version = "0.5.27"
 dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "codecraft-server"
+version = "0.5.27"
+dependencies = [
+ "codecraft-fs",
+ "codecraft-remote",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

@@ -3,6 +3,7 @@
 //! Pure logic for the SSH and remote features (M11 track S): nothing here starts a process or
 //! opens a connection. The engine runs the argument vectors built here on worker threads.
 //!
+//! - [`agent`]: the `codecraft-server` protocol (JSON lines over ssh stdio).
 //! - [`ssh_config`]: `~/.ssh/config` with `Host` patterns and `Include`.
 //! - [`server`]: SSH servers (config hosts plus CodeCraft-defined ones from `ssh.json`).
 //! - [`command`]: argument vectors for `ssh` (BatchMode, ControlMaster), `rsync` and `scp`.
@@ -20,6 +21,7 @@
     clippy::unreachable
 )]
 
+pub mod agent;
 pub mod command;
 pub mod deploy;
 pub mod listing;

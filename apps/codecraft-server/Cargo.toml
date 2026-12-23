@@ -1,0 +1,24 @@
+[package]
+name = "codecraft-server"
+description = "CodeCraft server: runs on an SSH host and serves the project's files, tree, search and changes to the IDE (like the VS Code and Zed remote servers)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "codecraft-server"
+path = "src/main.rs"
+
+[dependencies]
+codecraft-fs.workspace = true
+codecraft-remote.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
