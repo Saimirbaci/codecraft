@@ -165,7 +165,7 @@ fn remove_dir(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn make_executable(path: &Path) -> Result<(), String> {
+pub(crate) fn make_executable(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let mut perm = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.permissions();
     perm.set_mode(0o755);
@@ -173,7 +173,7 @@ fn make_executable(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(unix))]
-fn make_executable(_path: &Path) -> Result<(), String> {
+pub(crate) fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -330,6 +330,9 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     if !opts.layout_only { cargo_build(root, opts, &packages)?; }
     let payload_layout = AppLayout::new(&bundle_dir);
     if opts.dry_run {
+        if !opts.layout_only && std::env::var_os(crate::server::SKIP_ENV).is_none() {
+            crate::server::build(root, opts)?;
+        }
         println!("# lay out {} (factory payload + stable launcher unless --version-payload)", payload_layout.app.display());
         if !opts.layout_only {
             if opts.version_payload.is_none() {
@@ -348,6 +351,12 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     } else {
         write_launcher_bundle(&bundle_dir, bin, (!opts.layout_only).then_some(launcher.as_path()), None)?
     };
+    // codecraft-server for SSH hosts, inside the app that runs (the factory app of a release).
+    if !opts.layout_only && std::env::var_os(crate::server::SKIP_ENV).is_none() {
+        let builds = crate::server::build(root, opts)?;
+        let app = if opts.version_payload.is_some() { layout.app.clone() } else { layout.app.join("Contents/Resources/factory").join(format!("{APP_NAME}.app")) };
+        crate::server::install_into(&app, &builds)?;
+    }
     if !opts.layout_only && cfg!(target_os = "macos") {
         if opts.version_payload.is_none() {
             sign_bundle(root, opts, &AppLayout::new(&layout.app.join("Contents/Resources/factory")))?;

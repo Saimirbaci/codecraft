@@ -1,4 +1,4 @@
-//! Workspace automation: `cargo xtask <layers|catalog|parity|bundle|dmg|notarize|package-linux|package-deb|
+//! Workspace automation: `cargo xtask <layers|catalog|parity|bundle|dmg|server|notarize|package-linux|package-deb|
 //! package-windows|package-windows-installer|version>`.
 //!
 //! - `layers`  checks crate layering (a crate may only depend on lower layers; no UI deps below L3).
@@ -22,6 +22,7 @@
 mod clean;
 mod icon;
 mod package;
+mod server;
 mod sign;
 mod update;
 mod version;
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         "parity" => parity(&root),
         "bundle" => opts().and_then(|o| package::bundle(&root, &o)).map(drop),
         "dmg" => opts().and_then(|o| package::dmg(&root, &o)).map(drop),
+        "server" => opts().and_then(|o| server::run(&root, &o)),
         "notarize" => sign::NotarizeOptions::parse(&rest).and_then(|o| package::notarize(&root, &o)),
         "package-linux" => opts().and_then(|o| package::package_linux(&root, &o)).map(drop),
         "package-windows" => opts().and_then(|o| package::package_windows(&root, &o)).map(drop),
@@ -57,7 +59,7 @@ fn main() -> ExitCode {
         "update-keygen" => update::keygen(&root, &rest),
         "update-pack" => update::pack(&rest),
         "clean-target" => clean::run(&root, &rest),
-        _ => Err("usage: cargo xtask <layers|catalog|parity|bundle|dmg|notarize|package-linux|package-deb|package-windows|\
+        _ => Err("usage: cargo xtask <layers|catalog|parity|bundle|dmg|server|notarize|package-linux|package-deb|package-windows|\
                   package-windows-installer|version|update-keygen|update-pack|clean-target> \
                   [--release] [--dry-run] [--sign <identity>] [--profile <notarytool profile>]"
             .to_string()),
