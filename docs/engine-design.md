@@ -36,7 +36,7 @@ Processes and responsibilities:
 | `codecraft-engined` | `vm/crates/daemon` | Owns both sockets; provisions the system image; starts the VM on the first Docker API connection; splices API connections to dockerd in the guest; watches Docker events and forwards published ports; serves guest egress and DNS; stops the VM when idle; adopts a VM that survived a daemon crash. |
 | `codecraft-vmm` | `vm/crates/vmm` | `Hypervisor` trait + libkrun backend (loaded with `dlopen`). Reads a `VmSpec` (JSON) and becomes the VM. The only host binary that needs the `com.apple.security.hypervisor` entitlement. |
 | `codecraft-guest` | `vm/crates/guest` | Static musl binary run as the guest workload: mounts disks and shares, sets up the uplink, nftables and DNS, serves the host on vsock, supervises dockerd, housekeeping. |
-| `ccengine` | `vm/crates/cli` | Start/stop/status/logs/shell/info/doctor/reset, `docker-context`, `install-cli`. |
+| `ccengine` | `vm/crates/cli` | Start/stop/status/logs/shell/info/doctor/reset, `docker-context`, `install-cli`, `migrate`. |
 | — | `vm/crates/proto` | Shared: paths, config, wire + control protocols, splice, DNS codec, HTTP/1.1 client. |
 
 Everything is plain `std` threads (no tokio): connections are few and long-lived, and blocking I/O
@@ -256,6 +256,63 @@ resolves the host names (image pulls fail too; pre-pull first). `host_loopback_a
 stops containers from reaching host services through `host.docker.internal`. Both are enforced on
 the host side, where the guest cannot change them. Shares can be narrowed or made read-only.
 
+### Migrating from OrbStack / Docker Desktop (`ccengine migrate`)
+
+`vm/crates/cli/src/migrate/` (user docs: `vm/README.md`, "Move from OrbStack or Docker
+Desktop"). Both engines are driven through the Docker Engine API only (`proto/src/http.rs`, now
+with chunked request bodies); no files of the other engine are read, so the same code works for
+OrbStack, Docker Desktop and any Docker socket.
+
+- **Plan first** (`plan.rs`): `/info`, `/images/json`, `/containers/json?all=1`, `/volumes`,
+  `/networks`, `/system/df?type=volume` from both sides, `inspect` of the selected images,
+  networks and containers. The plan is the first JSON line (`event: plan`) and the dry-run
+  output. A dry run builds its clients with `Api::read_only`, which refuses every method but
+  `GET` before connecting (unit-tested, so running it against a real OrbStack is safe).
+- **Consistency**: a volume mounted by a running/paused/restarting source container refuses the
+  whole run (checked at plan time and again right before each copy). `--stop-source` stops those
+  containers (`POST /stop?t=60`), never removes or restarts them.
+- **Volume copy**: a helper container on each side (`dev.codecraft.migrate=1`, never started,
+  network none, the volume at `/ccmigrate/v` with `NoCopy`, read-only on the source; the image's
+  declared `VOLUME`s are covered with tmpfs so the helper creates no anonymous volumes);
+  `GET /containers/{src}/archive?path=/ccmigrate/v` is streamed straight into
+  `PUT /containers/{dst}/archive?path=/ccmigrate` in 256 KiB chunks (memory stays flat for any
+  size; unit test with a 64 MiB body checks the producer never runs more than socket buffers
+  ahead). The archive's top entry is the volume root, so its owner and mode (Postgres' 0700
+  uid 999) are restored too. Helpers are removed afterwards (`v=0`) and leftovers of an
+  interrupted run are removed at the start of the next.
+- **Verification** (`tarscan.rs`): a streaming tar parser (ustar, GNU, PAX; bounded memory)
+  computes an order-independent manifest while the bytes pass (XOR of per-entry SHA-256 over
+  path, type, mode, uid, gid, mtime (not for directories), link target, device numbers, xattrs
+  and content). After the copy the target volume is archived again and scanned; any difference
+  fails the volume. Hard-linked groups may be stored in a different order on the other
+  filesystem, so a second, looser digest (files and hard links alike, contents separately)
+  accepts that case only.
+- **Idempotent, resumable**: `<engine home>/migrate/<hash of source socket>.json` (atomic write
+  after every step) records images (source → target id), networks, volumes (`created`, `done`,
+  digest) and containers. A volume `created && !done` is removed and copied again; a volume the
+  tool did not create is only replaced if it is empty and unused (`df` size 0, ref count 0),
+  never otherwise.
+- **Images**: `GET /images/get?names=<tags>` (or the id for untagged images a container uses)
+  streamed into `POST /images/load`; errors in the load's JSON stream fail the image. Images whose
+  architecture differs from the host's are skipped.
+- **Containers** (`container.rs`): the create body is the source's `Config` + `HostConfig` +
+  one endpoint per network (aliases without the old short id, static IPs). Changes: restart
+  policy `no` (original in a label; dockerd starts `always`/`unless-stopped` containers when it
+  boots, and a copy must never run next to its original), anonymous volumes mounted by name,
+  `MaskedPaths`/`ReadonlyPaths` dropped (daemon defaults), non-runc runtimes and cgroup parents
+  dropped with a warning, `container:<id>`/links/volumes-from rewritten to names and created in
+  dependency order, binds outside the engine's shares reported. A container is not created when
+  one of its volumes is not on the target (Docker would silently create an empty one).
+- **Disk**: host free space on the engine's filesystem must stay ≥ 5 GiB + 1.1 × the copy, and
+  the data disk must have 1.1 × the copy free.
+
+Measured (2026-12-24, two scratch engines on the same M2 Max, 2 vCPU each): 0.8 GB (3 images,
+4 volumes incl. a 200 MB random file and a 44 MB Postgres data dir, 2 networks, 4 containers) in
+20 s; volumes 55–70 MB/s, image loads 25–35 MB/s. The migrated Postgres started with identical
+data (row count and md5 of all rows), `docker compose up -d` adopted the migrated project (same
+container id, redis data kept). A dry run against a real OrbStack (26 images, 33 containers,
+72 volumes) planned 14.7 GB in ~1 s.
+
 ## 3. Licenses
 
 | Component | License | How we use it | May we ship it? |
@@ -331,6 +388,17 @@ e2e` (3.2 s).
   `uptime_secs`, `last_boot_ms`, `docker_host`, `containers_running`, `active_connections`,
   `ports[] {host_ip, host_port, protocol, container}`, `cpus`, `memory_mib`, `idle_timeout_secs`,
   `last_error`. Fields are only ever added.
+- **Migration**: `ccengine migrate --from <context|socket> [--dry-run] --json` prints JSON lines
+  on stdout (human text on stderr): first `{"event":"plan","items":[{"kind","name","action":
+  "copy|create|skip|blocked","reason"?,"size_bytes"?,"project"?}],"estimated_bytes",
+  "host_free_bytes","guest_free_bytes","ok","refusal"?,"to_stop":[…]}`, then
+  `{"event":"item","kind","name","status":"start|done|skipped|failed","message"?,"bytes"?}`,
+  `{"event":"progress","kind","name","bytes","total_bytes","rate_bytes_per_sec"}` (~1/s),
+  `{"event":"warning"|"error","message","kind"?,"name"?}` and last
+  `{"event":"done","ok","done","skipped","failed","bytes","secs","stopped_source_containers"}`.
+  Exit 0 = everything planned done or skipped (dry run: plan acceptable), 1 = refused or some
+  item failed, 2 = usage. It starts the engine itself. `--restore-restart-policies` ends with
+  `{"event":"done","ok":true,"restored":N}`.
 - **Is it installed?** `~/.codecraft/engine/bin/ccengine` exists; `ccengine doctor` prints a
   checklist (non-zero exit if something is missing).
 - **CLI tools**: `~/.codecraft/engine/bin/docker`, `bin/docker-compose` (standalone), plugins in
@@ -384,6 +452,10 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
 
 ## 7. Known gaps
 
+- `ccengine migrate`: xattrs other than `security.capability` are lost (Docker's archive API
+  does not carry them), sparse files become full-size, only `local` volumes and bridge networks;
+  items are copied one at a time (images ~30 MB/s, volumes ~60 MB/s here; parallel copies would
+  help multi-GB migrations); amd64-only images are skipped.
 - IPv6 egress; UDP egress other than DNS (QUIC falls back to TCP). (UDP *publishing* works.)
 - Small-file I/O on bind mounts is still 2–3× slower than OrbStack (see File sharing): libkrun's
   virtio-fs answers every request synchronously on one thread per share, and waking an idle vCPU

@@ -65,6 +65,7 @@ pipe, or a Hyper-V backend) is in the design doc, "Linux and Windows".
 | `ccengine doctor` | Checks libraries, binaries, hypervisor, CLI, config. |
 | `ccengine reset --yes` | Delete the VM disks (all images, containers, volumes). |
 | `ccengine config` | Print the effective configuration. |
+| `ccengine migrate --from orbstack [--dry-run]` | Copy images, volumes, networks and containers from OrbStack / Docker Desktop (below). |
 
 You rarely need `start`: the first `docker` command after a stop boots the VM (~0.8 s).
 
@@ -101,6 +102,50 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
 - Sandboxing agents: `"network_egress": false` makes the VM offline (pre-pull images first);
   `"host_loopback_access": false` hides host services; narrow `shares` or make them read-only.
 - `dockerd` is merged into dockerd's `daemon.json`.
+
+## Move from OrbStack or Docker Desktop
+
+```sh
+ccengine migrate --from orbstack --dry-run    # the plan: what is copied, skipped, refused, and the size
+docker compose -p myproject stop              # (in OrbStack) stop what uses the volumes you want
+ccengine migrate --from orbstack              # copy; rerun any time, it resumes and skips what is done
+# later, after quitting OrbStack:
+ccengine migrate --restore-restart-policies   # give containers back their restart policies
+docker compose -p myproject up -d             # compose adopts the migrated containers
+```
+
+`--from` takes a docker context name (`orbstack`, `desktop-linux`; read from
+`~/.docker/contexts`, honouring `DOCKER_CONFIG`) or a Docker API socket path. Narrow it with
+`--project NAME` (a compose project: its containers, volumes, networks, images), `--volume NAME`,
+`--only images|volumes|networks|containers`; `--json` prints JSON lines for tools (the IDE).
+
+What it does, and what it will not do:
+- The source is only read. It creates short-lived helper containers there (never started,
+  labelled `dev.codecraft.migrate`, the volume mounted read-only) to read volumes, and removes
+  them. `--dry-run` sends nothing but `GET` requests.
+- A volume used by a **running** source container is not copied (a database being written to
+  would be copied inconsistently): the run is refused with the list. Stop those containers, or
+  pass `--stop-source` (stops them, never removes them, never restarts them; they are listed at
+  the end), or leave them out with `--project`/`--volume`.
+- Every volume copy is verified: the source archive and a re-read of the target volume must have
+  the same files, owners, modes, link targets, device numbers and contents (SHA-256).
+- A non-empty volume that already exists on this engine is never overwritten.
+- Images: arm64 images only on Apple silicon (amd64-only images are skipped with a note; no
+  Rosetta yet).
+- Networks: user-defined bridge networks with their labels, options and subnets (a subnet already
+  used here is left to the engine).
+- Containers are created, **not started** (their ports would clash with OrbStack's), with the
+  same config, labels (so `docker compose` adopts them), port bindings, binds at the same host
+  paths, networks and aliases. Their restart policy is set to `no` and kept in the label
+  `dev.codecraft.migrate.restart-policy` until `--restore-restart-policies`, because dockerd
+  would otherwise start `always`/`unless-stopped` containers by itself when the engine boots.
+- Disk: the host must keep 5 GB free after the copy (estimate × 1.1), and the engine's data disk
+  must have room; otherwise the run is refused before anything is written.
+- Interrupted (Ctrl-C, crash, full disk)? Run it again. State is in
+  `~/.codecraft/engine/migrate/`; a volume that was being copied is removed and copied again
+  (only volumes this tool created are ever removed).
+- Not carried over: xattrs other than `security.capability` (Docker's archive API drops them),
+  sparse files (copied as full-size files), volumes of other drivers, overlay/macvlan networks.
 
 ## How it works
 

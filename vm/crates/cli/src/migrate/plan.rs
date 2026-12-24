@@ -292,14 +292,16 @@ pub fn build(
     // Images.
     let mut skipped_images: HashMap<String, String> = HashMap::new();
     for id in &image_ids {
-        let Some(img) = source.image_by_id(id) else {
+        // Intermediate build images are not in `/images/json`; inspect finds them.
+        let (status, inspect, _) = src.call("GET", &format!("/images/{}/json", seg(id)), None)?;
+        if status != 200 {
             skipped_images.insert(id.clone(), "image no longer on the source".into());
             continue;
-        };
+        }
+        let img = source.image_by_id(id).unwrap_or(&inspect);
         let tags = image_tags(img);
         let name = tags.first().cloned().unwrap_or_else(|| short_id(id));
         let size = img.get("Size").and_then(Value::as_u64);
-        let inspect = src.get(&format!("/images/{}/json", seg(id)))?;
         let arch = s(&inspect, "Architecture");
         let (action, reason) = if !arch.is_empty() && arch != facts.arch {
             let r = format!("linux/{arch} image; only linux/{} images run on this engine (no Rosetta)", facts.arch);
@@ -521,6 +523,13 @@ pub fn short_id(id: &str) -> String {
     id.trim_start_matches("sha256:").chars().take(12).collect()
 }
 
+/// A byte count for people (`812 MB`, `22.4 GB`).
 pub fn gb(b: u64) -> String {
-    format!("{:.1} GB", b as f64 / 1e9)
+    if b >= 1_000_000_000 {
+        format!("{:.1} GB", b as f64 / 1e9)
+    } else if b >= 1_000_000 {
+        format!("{} MB", b / 1_000_000)
+    } else {
+        format!("{} kB", b.div_ceil(1000))
+    }
 }

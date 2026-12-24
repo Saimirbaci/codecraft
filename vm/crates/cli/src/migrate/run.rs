@@ -37,6 +37,8 @@ pub struct Runner<'a> {
     pub out: &'a mut Out,
     pub shares: Vec<String>,
     pub totals: Totals,
+    /// Source containers stopped by this run.
+    pub stopped: Vec<String>,
     src_helper_image: Option<(String, Vec<String>)>,
     dst_helper_image: Option<(String, Vec<String>)>,
 }
@@ -132,7 +134,17 @@ impl Ticker {
 
 impl<'a> Runner<'a> {
     pub fn new(src: &'a Api, dst: &'a Api, state: &'a mut StateFile, out: &'a mut Out, shares: Vec<String>) -> Self {
-        Self { src, dst, state, out, shares, totals: Totals::default(), src_helper_image: None, dst_helper_image: None }
+        Self {
+            src,
+            dst,
+            state,
+            out,
+            shares,
+            totals: Totals::default(),
+            stopped: Vec::new(),
+            src_helper_image: None,
+            dst_helper_image: None,
+        }
     }
 
     fn save(&mut self) {
@@ -164,6 +176,7 @@ impl<'a> Runner<'a> {
         for (id, name) in &plan.to_stop {
             self.out.human(&format!("stopping source container {name} (it is not removed and will not be restarted)"));
             self.src.ok("POST", &format!("/containers/{}/stop{}", seg(id), query(&[("t", "60")])), None)?;
+            self.stopped.push(name.clone());
             if !self.state.state.stopped_source.contains(name) {
                 self.state.state.stopped_source.push(name.clone());
             }

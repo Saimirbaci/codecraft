@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use codecraft_engine_proto::paths::EnginePaths;
 
+mod migrate;
+
 struct Env {
     ccengine: PathBuf,
     docker: PathBuf,

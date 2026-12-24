@@ -346,10 +346,10 @@ pub fn migrate(
     let mut runner = Runner::new(&src, &dst, &mut state, out, shares);
     let result = runner.run(&plan, &source);
     let totals = runner.totals;
+    let stopped = std::mem::take(&mut runner.stopped);
     if let Err(e) = &result {
         out.error(None, e);
     }
-    let stopped = state.state.stopped_source.clone();
     let ok = result.is_ok() && totals.failed == 0;
     out.raw(json!({"event": "done", "ok": ok, "done": totals.done, "skipped": totals.skipped, "failed": totals.failed,
                    "bytes": totals.bytes, "secs": t0.elapsed().as_secs_f64(), "stopped_source_containers": stopped,
