@@ -184,6 +184,8 @@ impl MonitorApp {
     pub fn build(notify: Notify, args: Args, found: Vec<Endpoint>, ctx: Option<&egui::Context>) -> Self {
         let theme = Theme::by_name(args.theme.as_deref().unwrap_or("Dark"));
         if let Some(ctx) = ctx {
+            // The style is per theme: pin ours (not the system's) before styling it.
+            ctx.set_theme(if theme.dark { egui::Theme::Dark } else { egui::Theme::Light });
             theme.apply(ctx);
         }
         let home = args.engine_home.clone().map(Home::new).or_else(Home::current);
@@ -819,12 +821,14 @@ impl MonitorApp {
         } else if ui.rect_contains_pointer(rect) {
             ui.painter().rect_filled(rect, 2.0, hover);
         }
-        let r = ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
-            // Clicks on the row's text select the row (text selection would swallow them).
-            ui.style_mut().interaction.selectable_labels = false;
-            add(ui)
-        });
-        Some((r.inner, resp))
+        // A child that does not grow the list: a row never widens the rows below it.
+        let inner = rect.shrink2(vec2(4.0, 0.0));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+        child.set_clip_rect(inner.intersect(ui.clip_rect()));
+        // Clicks on the row's text select the row (text selection would swallow them).
+        child.style_mut().interaction.selectable_labels = false;
+        let r = add(&mut child);
+        Some((r, resp))
     }
 
     fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
@@ -941,7 +945,7 @@ impl MonitorApp {
                     let live = self.stats.get(&c.id);
                     let shown = Self::row(ui, selected, self.theme.hover, self.theme.list_selection, |ui| {
                         Self::cell(ui, 12.0, |ui| self.dot(ui, self.state_color(&c.state)));
-                        let name_w = (ui.available_width() - 640.0).max(160.0);
+                        let name_w = (ui.available_width() - 790.0).max(120.0);
                         Self::cell(ui, name_w, |ui| {
                             let service = model::label(c, model::SERVICE_LABEL);
                             ui.label(RichText::new(service.unwrap_or(&c.name)).strong()).on_hover_text(&c.name);
@@ -973,14 +977,14 @@ impl MonitorApp {
                         });
                         Self::cell(ui, 90.0, |ui| {
                             for p in model::http_ports(c).into_iter().take(3) {
-                                let r = ui.link(RichText::new(p.to_string()).small()).on_hover_text(format!("Open {}", model::port_url(p)));
+                                let r = ui.link(RichText::new(p.to_string()).small().color(self.theme.link)).on_hover_text(format!("Open {}", model::port_url(p)));
                                 if r.clicked() {
                                     ui.ctx().open_url(egui::OpenUrl::new_tab(model::port_url(p)));
                                 }
                             }
                         });
                         let mut act = None;
-                        Self::cell(ui, ui.available_width(), |ui| {
+                        Self::cell(ui, 150.0, |ui| {
                             if running {
                                 if ui.small_button("Stop").clicked() {
                                     act = Some("stop");
@@ -991,7 +995,7 @@ impl MonitorApp {
                             } else if ui.small_button("Start").clicked() {
                                 act = Some("start");
                             }
-                            ui.menu_button("⋯", |ui| {
+                            ui.menu_button("More", |ui| {
                                 if ui.button("Logs").clicked() {
                                     act = Some("logs");
                                     ui.close();
