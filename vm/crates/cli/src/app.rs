@@ -43,6 +43,9 @@ USAGE: ccengine <command> [options]
                           install docker, docker-compose, buildx into the engine's bin/
   doctor                  check the installation
   reset [--yes]           delete the VM disks (all images, containers, volumes)
+  migrate --from <orbstack|context|socket> [--dry-run] [--json] [...]
+                          copy images, volumes, networks, containers from another
+                          Docker engine (`ccengine migrate --help`)
   config                  print the effective config and its path
   daemon                  run the daemon in the foreground
   version
@@ -69,6 +72,7 @@ pub fn main() -> ExitCode {
         }
         "logs" => cmd_logs(&paths, rest),
         "shell" | "exec" => return cmd_shell(&paths, rest),
+        "migrate" => return crate::migrate::cmd(&paths, rest),
         "info" => cmd_info(&paths),
         "docker-context" => cmd_docker_context(&paths),
         "install-cli" => tools::install_cli(&paths, flag("--register-plugins")),
@@ -226,6 +230,22 @@ fn cmd_start(paths: &EnginePaths, json: bool, low_disk: bool) -> Result<(), Stri
         println!("ready in {} ms; use: export DOCKER_HOST={}", t.elapsed().as_millis(), status.docker_host);
     }
     Ok(())
+}
+
+/// Starts the daemon and the VM (like `ccengine start`) without printing.
+pub(crate) fn start_engine(paths: &EnginePaths) -> Result<Status, String> {
+    ensure_daemon(paths)?;
+    parse_status(control(paths, &ControlRequest::Start)?)
+}
+
+/// Free bytes on the engine's data disk (`/var/lib/docker`), if the guest answers.
+pub(crate) fn guest_disk_free(paths: &EnginePaths) -> Option<u64> {
+    let mut s = tunnel(paths).ok()?;
+    let info = wire::call(&mut s, &Request::Info).ok()??;
+    let total = info.get("data_disk_total_kib")?.as_u64()?;
+    let used = info.get("data_disk_used_kib")?.as_u64()?;
+    // ext4 keeps ~5 % for root.
+    (total - total / 20).saturating_sub(used).checked_mul(1024)
 }
 
 fn cmd_shutdown(paths: &EnginePaths) -> Result<(), String> {

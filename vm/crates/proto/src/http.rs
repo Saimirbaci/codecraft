@@ -51,6 +51,69 @@ pub fn write_request(w: &mut impl Write, method: &str, path: &str, body: Option<
     w.flush()
 }
 
+/// Writes a request head with extra headers (`Connection: close` is always sent). Use with
+/// [`ChunkedWriter`] for a streamed body of unknown length (`Transfer-Encoding: chunked`).
+pub fn write_head(w: &mut impl Write, method: &str, path: &str, headers: &[(&str, &str)]) -> io::Result<()> {
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: codecraft-engine\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "header with a line break"));
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    w.write_all(req.as_bytes())
+}
+
+/// Encodes a request body as HTTP/1.1 chunks. Every `write` becomes one chunk (empty writes are
+/// skipped, since an empty chunk ends the body); [`ChunkedWriter::finish`] writes the last chunk.
+pub struct ChunkedWriter<W: Write> {
+    inner: W,
+}
+
+impl<W: Write> ChunkedWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self { inner }
+    }
+
+    /// Writes the terminating zero-length chunk, flushes and returns the inner writer.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.inner.write_all(b"0\r\n\r\n")?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for ChunkedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.inner.write_all(format!("{:x}\r\n", buf.len()).as_bytes())?;
+        self.inner.write_all(buf)?;
+        self.inner.write_all(b"\r\n")?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Percent-encodes a query parameter value (everything but RFC 3986 unreserved characters).
+pub fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Reads the status line and headers.
 pub fn read_head(r: &mut impl BufRead) -> io::Result<Head> {
     let mut total = 0usize;
@@ -225,6 +288,32 @@ mod tests {
         assert_eq!(r.head.status, 204);
         assert_eq!(r.body, b"rest");
         assert!(String::from_utf8(d.output).unwrap().ends_with("Content-Length: 2\r\n\r\n{}"));
+    }
+
+    #[test]
+    fn chunked_writer_round_trips_through_the_reader() {
+        let mut out = Vec::new();
+        write_head(&mut out, "PUT", "/x", &[("Transfer-Encoding", "chunked")]).unwrap();
+        let mut w = ChunkedWriter::new(&mut out);
+        w.write_all(b"hello ").unwrap();
+        assert_eq!(w.write(b"").unwrap(), 0);
+        w.write_all(b"world").unwrap();
+        w.finish().unwrap();
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert!(text.starts_with("PUT /x HTTP/1.1\r\n"));
+        assert!(text.contains("Transfer-Encoding: chunked\r\n\r\n6\r\nhello \r\n5\r\nworld\r\n0\r\n\r\n"));
+        let body_at = text.find("\r\n\r\n").unwrap() + 4;
+        let mut decoded = Vec::new();
+        ChunkedReader::new(Cursor::new(&out[body_at..])).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, b"hello world");
+        assert!(write_head(&mut Vec::new(), "GET", "/", &[("X", "a\r\nInjected: 1")]).is_err());
+    }
+
+    #[test]
+    fn query_values_are_escaped() {
+        assert_eq!(query_escape("a-b_c.d~e"), "a-b_c.d~e");
+        assert_eq!(query_escape("ghcr.io/x/y:1 &z"), "ghcr.io%2Fx%2Fy%3A1%20%26z");
+        assert_eq!(query_escape("{\"label\":[\"a=1\"]}"), "%7B%22label%22%3A%5B%22a%3D1%22%5D%7D");
     }
 
     #[test]

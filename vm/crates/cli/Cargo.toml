@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 codecraft-engine-proto.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 # The engine runs on Unix hosts only; elsewhere the binary just says so.
