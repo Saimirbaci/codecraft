@@ -882,6 +882,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codecraft-containers-app"
+version = "0.5.30"
+dependencies = [
+ "codecraft-containers",
+ "codecraft-ui-egui",
+ "crossbeam-channel",
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "env_logger",
+ "log",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codecraft-dap"
 version = "0.5.30"
 dependencies = [
