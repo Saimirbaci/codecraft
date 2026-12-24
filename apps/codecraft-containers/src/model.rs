@@ -269,6 +269,12 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
+/// Free disk space in GiB with one decimal (`4.0 GiB`), the unit the engine's disk guard and its
+/// messages use, so the monitor and the engine never show the same number two ways.
+pub fn gib(n: u64) -> String {
+    format!("{:.1} GiB", n as f64 / f64::from(1u32 << 30))
+}
+
 pub fn rate_text(bytes_per_sec: f64) -> String {
     if !bytes_per_sec.is_finite() || bytes_per_sec < 0.5 {
         return "0 B/s".into();
@@ -337,6 +343,14 @@ mod tests {
             labels.push((SERVICE_LABEL.to_string(), s.to_string()));
         }
         ContainerSummary { id: format!("id-{name}"), name: name.into(), state: state.into(), labels, ..Default::default() }
+    }
+
+    #[test]
+    fn disk_space_is_shown_in_the_engine_guard_units() {
+        assert_eq!(gib(4 << 30), "4.0 GiB");
+        assert_eq!(gib(5 << 30), "5.0 GiB");
+        assert_eq!(gib(4_600_000_000), "4.3 GiB");
+        assert_eq!(gib(0), "0.0 GiB");
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::Args;
 use crate::backend::{Backend, EngineOp, Msg, Notify, Op, open_terminal, prune_noun};
 use crate::logs::LogView;
 use crate::migrate::{self, Migration, Phase};
-use crate::model::{self, Ring, StatsBook, bytes, duration, percent, rate_text, short_id};
+use crate::model::{self, Ring, StatsBook, bytes, duration, gib, percent, rate_text, short_id};
 
 const ROW_H: f32 = 24.0;
 const EVENTS_KEPT: usize = 2_000;
@@ -632,7 +632,7 @@ impl MonitorApp {
             parts.push(format!("{} running", s.containers_running));
         }
         if let Some(free) = s.disk_free_bytes {
-            parts.push(format!("{} free", bytes(free)));
+            parts.push(format!("{} free", gib(free)));
         }
         ui.label(RichText::new(parts.join(" · ")).color(self.theme.text_muted));
         if let Some(e) = &s.last_error {
@@ -699,9 +699,9 @@ impl MonitorApp {
                     let head = if critical { "Disk space critical" } else { "Disk space low" };
                     ui.label(RichText::new(format!("⚠ {head}")).strong().color(accent));
                     if let Some(free) = s.disk_free_bytes {
-                        let mut t = format!("{} free", bytes(free));
+                        let mut t = format!("{} free", gib(free));
                         if s.disk_stop_free_bytes > 0 {
-                            t.push_str(&format!(" (containers stop below {})", bytes(s.disk_stop_free_bytes)));
+                            t.push_str(&format!(" (containers stop below {})", gib(s.disk_stop_free_bytes)));
                         }
                         ui.label(t);
                     }
@@ -722,7 +722,7 @@ impl MonitorApp {
                         let hint = if enough {
                             "Restart exactly the containers the disk guard stopped".to_string()
                         } else {
-                            format!("Free up space first: resuming needs {} free", bytes(s.disk_resume_free_bytes))
+                            format!("Free up space first: resuming needs {} free", gib(s.disk_resume_free_bytes))
                         };
                         if ui.add_enabled(!acting, egui::Button::new("Resume")).on_hover_text(hint).clicked() {
                             self.run(Op::Engine(EngineOp::DiskResume));
