@@ -37,9 +37,11 @@ fn is_timeout(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
-/// Guest side: relays between the framed connection `conn` and `socket` (connected to the
-/// published port) until `conn` ends. Returns the datagrams relayed `(to socket, from socket)`.
-pub fn relay_guest<S: Stream>(conn: S, socket: UdpSocket) -> io::Result<(u64, u64)> {
+/// Relays between the framed connection `conn` and the connected `socket` until `conn` ends.
+/// Used by the guest for a published port (`socket` is connected to the port on the guest's
+/// loopback) and by the host for outbound UDP ([`crate::udp_egress`]: `socket` is connected to
+/// the destination). Returns the datagrams relayed `(to socket, from socket)`.
+pub fn relay_connected<S: Stream>(conn: S, socket: UdpSocket) -> io::Result<(u64, u64)> {
     socket.set_read_timeout(Some(TICK))?;
     let done = Arc::new(AtomicBool::new(false));
     let mut writer = conn.try_clone_stream()?;
@@ -233,7 +235,7 @@ mod tests {
         thread::spawn(move || {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             socket.connect(target).unwrap();
-            let _ = relay_guest(guest_end, socket);
+            let _ = relay_connected(guest_end, socket);
         });
         host_end
     }
@@ -334,7 +336,7 @@ mod tests {
         let (mut host_end, guest_end) = UnixStream::pair().unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.connect(target).unwrap();
-        let relay = thread::spawn(move || relay_guest(guest_end, socket));
+        let relay = thread::spawn(move || relay_connected(guest_end, socket));
         wire::write_frame(&mut host_end, FrameKind::Data, b"hi").unwrap();
         let mut payload = Vec::new();
         assert_eq!(wire::read_frame(&mut host_end, &mut payload).unwrap(), Some(FrameKind::Data));

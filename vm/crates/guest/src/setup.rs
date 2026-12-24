@@ -11,37 +11,52 @@ use codecraft_engine_proto::wire::{EGRESS_PROXY_PORT, GATEWAY_IP, GUEST_IP, UPLI
 
 use crate::memory;
 
-/// Name of the guest's uplink: a dummy interface that only exists so outbound packets have a
-/// route; nftables redirects their TCP to the egress proxy before they would leave.
+/// Name of the guest's uplink. Normally a TUN device owned by the agent: outbound TCP is
+/// redirected to the egress proxy by nftables before it would reach it, outbound UDP is read from
+/// it and carried to the host ([`codecraft_engine_proto::udp_egress`]). If the TUN device cannot
+/// be created it is a dummy interface and only TCP and DNS leave the VM.
 pub const UPLINK: &str = "cc0";
 /// Where the data disk is mounted.
 pub const DATA_MOUNT: &str = "/data";
+/// MTU of a TUN uplink: whole UDP datagrams up to 64 KiB reach the agent unfragmented.
+pub const TUN_MTU: u32 = 65_535;
 
 /// The nftables ruleset of the engine:
+/// - DNS to the gateway (`10.200.0.1:53`, UDP and TCP) goes to the agent's resolver on
+///   `GUEST_IP`. kind points its nodes' resolv.conf at the gateway and expects Docker's embedded
+///   DNS behind it, which it finds only in iptables rules; with dockerd's nftables backend it
+///   finds none, and without this the nodes cannot resolve anything (image pulls fail);
 /// - outbound TCP (from the guest itself and from containers) is redirected to the egress proxy,
 ///   which carries it to the host over vsock;
-/// - other outbound traffic (UDP, ICMP) is rejected so it fails fast instead of timing out. DNS
-///   is not affected: it goes to the guest's own resolver on `GUEST_IP`.
-pub fn nft_ruleset() -> String {
+/// - outbound UDP goes to the uplink when it is the agent's TUN device (`udp_uplink`);
+/// - other outbound traffic (ICMP, and UDP without the TUN device) is rejected so it fails fast
+///   instead of timing out. DNS is not affected: it goes to the guest's own resolver on
+///   `GUEST_IP`.
+pub fn nft_ruleset(udp_uplink: bool) -> String {
+    let allowed = if udp_uplink { "{ tcp, udp }" } else { "tcp" };
     format!(
         r#"table ip codecraft
 delete table ip codecraft
 table ip codecraft {{
 	chain prerouting {{
 		type nat hook prerouting priority dstnat - 10; policy accept;
+		ip daddr {GATEWAY_IP} udp dport 53 dnat to {GUEST_IP}:53
+		ip daddr {GATEWAY_IP} tcp dport 53 dnat to {GUEST_IP}:53
 		meta l4proto tcp fib daddr oif "{UPLINK}" redirect to :{EGRESS_PROXY_PORT}
 	}}
 	chain output {{
 		type nat hook output priority dstnat - 10; policy accept;
+		ip daddr {GATEWAY_IP} udp dport 53 dnat to {GUEST_IP}:53
+		ip daddr {GATEWAY_IP} tcp dport 53 dnat to {GUEST_IP}:53
 		meta l4proto tcp oifname "{UPLINK}" redirect to :{EGRESS_PROXY_PORT}
 	}}
 	chain forward {{
 		type filter hook forward priority filter - 10; policy accept;
-		oifname "{UPLINK}" meta l4proto != tcp reject
+		oifname "{UPLINK}" meta l4proto != {allowed} reject
 	}}
 	chain output_filter {{
 		type filter hook output priority filter - 10; policy accept;
-		oifname "{UPLINK}" meta l4proto != tcp reject
+		oifname "{UPLINK}" meta l4proto != {allowed} reject
 	}}
 }}
 "#
@@ -66,12 +81,17 @@ pub fn has_ext4_magic(head: &[u8]) -> bool {
     head.get(1080..1082) == Some(&[0x53, 0xef])
 }
 
-/// Commands that bring up the uplink and routing.
-pub fn network_commands() -> Vec<Vec<String>> {
+/// Commands that bring up the uplink and routing. `tun`: the uplink already exists as the agent's
+/// TUN device; otherwise a dummy interface is created.
+pub fn network_commands(tun: bool) -> Vec<Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    vec![
-        s(&["ip", "link", "set", "lo", "up"]),
-        s(&["ip", "link", "add", UPLINK, "type", "dummy"]),
+    let mut cmds = vec![s(&["ip", "link", "set", "lo", "up"])];
+    if tun {
+        cmds.push(vec!["ip".into(), "link".into(), "set".into(), UPLINK.into(), "mtu".into(), TUN_MTU.to_string()]);
+    } else {
+        cmds.push(s(&["ip", "link", "add", UPLINK, "type", "dummy"]));
+    }
+    cmds.extend([
         vec![
             "ip".into(),
             "addr".into(),
@@ -83,7 +103,12 @@ pub fn network_commands() -> Vec<Vec<String>> {
         s(&["ip", "link", "set", UPLINK, "up"]),
         s(&["ip", "route", "replace", "default", "via", GATEWAY_IP, "dev", UPLINK]),
         s(&["sysctl", "-q", "-w", "net.ipv4.ip_forward=1"]),
-    ]
+        // dockerd refuses IPv6 networks (`docker network create --ipv6`, which kind uses)
+        // unless IPv6 forwarding is on.
+        s(&["sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding=1"]),
+        s(&["sysctl", "-q", "-w", "net.ipv6.conf.default.forwarding=1"]),
+    ]);
+    cmds
 }
 
 /// Runs a setup command, logging failures. Returns success.
@@ -186,13 +211,34 @@ pub fn shares(boot: &BootConfig) {
 /// vCPUs a normal grace period takes tens of milliseconds in this VM; expedited ones finish in
 /// microseconds at the cost of an IPI to each vCPU. `docker run --rm alpine true` went from
 /// 0.42 s to 0.26 s.
+///
+/// Limits raised like other container engines do, for workloads that need them: inotify
+/// instances and watches (kind and Kubernetes nodes, file watchers in dev containers run out of
+/// the defaults of 128 and 8192) and `vm.max_map_count` (Elasticsearch, OpenSearch).
 pub fn kernel_tunables() -> Vec<(&'static str, &'static str)> {
-    vec![("/sys/kernel/rcu_expedited", "1")]
+    vec![
+        ("/sys/kernel/rcu_expedited", "1"),
+        ("/proc/sys/fs/inotify/max_user_instances", "8192"),
+        ("/proc/sys/fs/inotify/max_user_watches", "524288"),
+        ("/proc/sys/vm/max_map_count", "262144"),
+    ]
+}
+
+/// Whether a tunable whose current text is `current` should be set to `wanted`: numeric limits
+/// are only ever raised (a kernel that already allows more keeps it); anything unreadable is set.
+pub fn needs_raise(current: &str, wanted: &str) -> bool {
+    match (current.trim().parse::<u64>(), wanted.parse::<u64>()) {
+        (Ok(c), Ok(w)) => c < w,
+        _ => true,
+    }
 }
 
 /// Basic mounts and identity.
 pub fn base(boot: &BootConfig) {
     for (path, value) in kernel_tunables() {
+        if !needs_raise(&fs::read_to_string(path).unwrap_or_default(), value) {
+            continue;
+        }
         if let Err(e) = fs::write(path, value) {
             eprintln!("codecraft-guest: cannot set {path}: {e}");
         }
@@ -208,13 +254,13 @@ pub fn base(boot: &BootConfig) {
     let _ = fs::write("/etc/resolv.conf", resolv_conf());
 }
 
-/// Uplink, routes and firewall.
-pub fn network() -> Result<(), String> {
-    for cmd in network_commands() {
+/// Uplink, routes and firewall. `tun`: the uplink is the agent's TUN device (see [`UPLINK`]).
+pub fn network(tun: bool) -> Result<(), String> {
+    for cmd in network_commands(tun) {
         run(&cmd);
     }
     let rules = "/run/codecraft.nft";
-    fs::write(rules, nft_ruleset()).map_err(|e| format!("cannot write {rules}: {e}"))?;
+    fs::write(rules, nft_ruleset(tun)).map_err(|e| format!("cannot write {rules}: {e}"))?;
     if !run_args(&["nft", "-f", rules]) {
         return Err("cannot load the nftables ruleset".into());
     }
@@ -281,12 +327,33 @@ mod tests {
 
     #[test]
     fn ruleset_redirects_tcp_and_rejects_the_rest() {
-        let r = nft_ruleset();
+        let r = nft_ruleset(false);
         assert!(r.contains("fib daddr oif \"cc0\" redirect to :15001"));
         assert!(r.contains("oifname \"cc0\" redirect to :15001"));
         assert!(r.contains("meta l4proto != tcp reject"));
         // Idempotent load: create, delete, recreate.
         assert!(r.starts_with("table ip codecraft\ndelete table ip codecraft\n"));
+    }
+
+    #[test]
+    fn ruleset_lets_udp_through_to_a_tun_uplink() {
+        let r = nft_ruleset(true);
+        assert!(r.contains("oifname \"cc0\" meta l4proto != { tcp, udp } reject"));
+        assert!(!r.contains("meta l4proto != tcp reject"));
+        assert!(r.contains("fib daddr oif \"cc0\" redirect to :15001"), "TCP is still redirected");
+    }
+
+    #[test]
+    fn dns_to_the_gateway_reaches_the_agent_before_the_tcp_redirect() {
+        let r = nft_ruleset(true);
+        for chain in ["chain prerouting", "chain output"] {
+            let body = &r[r.find(chain).unwrap()..];
+            let body = &body[..body.find('}').unwrap()];
+            let udp = body.find("ip daddr 10.200.0.1 udp dport 53 dnat to 10.200.0.2:53").unwrap();
+            let tcp = body.find("ip daddr 10.200.0.1 tcp dport 53 dnat to 10.200.0.2:53").unwrap();
+            let redirect = body.find("redirect to :15001").unwrap();
+            assert!(udp < redirect && tcp < redirect, "{chain}");
+        }
     }
 
     #[test]
@@ -309,9 +376,14 @@ mod tests {
 
     #[test]
     fn network_commands_set_a_default_route_via_the_gateway() {
-        let cmds = network_commands();
-        assert!(cmds.iter().any(|c| c.join(" ") == "ip route replace default via 10.200.0.1 dev cc0"));
-        assert!(cmds.iter().any(|c| c.join(" ") == "ip addr add 10.200.0.2/24 dev cc0"));
+        for tun in [true, false] {
+            let cmds: Vec<String> = network_commands(tun).iter().map(|c| c.join(" ")).collect();
+            assert!(cmds.contains(&"ip route replace default via 10.200.0.1 dev cc0".to_string()));
+            assert!(cmds.contains(&"ip addr add 10.200.0.2/24 dev cc0".to_string()));
+            assert!(cmds.contains(&"sysctl -q -w net.ipv6.conf.all.forwarding=1".to_string()));
+            assert_eq!(cmds.contains(&"ip link add cc0 type dummy".to_string()), !tun);
+            assert_eq!(cmds.contains(&"ip link set cc0 mtu 65535".to_string()), tun);
+        }
     }
 
     #[test]
@@ -329,7 +401,15 @@ mod tests {
     }
 
     #[test]
-    fn rcu_is_expedited() {
-        assert!(kernel_tunables().contains(&("/sys/kernel/rcu_expedited", "1")));
+    fn rcu_is_expedited_and_limits_are_raised() {
+        let t = kernel_tunables();
+        assert!(t.contains(&("/sys/kernel/rcu_expedited", "1")));
+        assert!(t.contains(&("/proc/sys/fs/inotify/max_user_instances", "8192")));
+        assert!(t.contains(&("/proc/sys/vm/max_map_count", "262144")));
+        assert!(needs_raise("128\n", "8192"));
+        assert!(!needs_raise("1048576\n", "524288"), "never lowered");
+        assert!(!needs_raise("1", "1"));
+        assert!(needs_raise("", "1"));
+        assert!(needs_raise("garbage", "1"));
     }
 }

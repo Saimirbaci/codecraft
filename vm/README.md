@@ -36,6 +36,21 @@ ccengine install-cli --register-plugins  # adds ~/.codecraft/engine/cli-plugins 
 
 `docker-compose` (standalone, in `bin/`) works without registering plugins.
 
+### VPN containers and Kubernetes (gluetun, kind)
+
+The stock guest kernel has no iptables matches, policy routing or WireGuard, which gluetun and
+kind's kube-proxy need. Build the engine's own kernel once (~12 min, uses the running engine to
+compile it; the stock library is kept as `lib/libkrunfw.5.dylib.stock`):
+
+```sh
+ccengine start && vm/scripts/build-kernel.sh && ccengine shutdown && ccengine start
+ccengine doctor        # [info] guest kernel: CodeCraft build (iptables matches, policy routing, WireGuard, ...)
+```
+
+Then `docker run --cap-add NET_ADMIN --device /dev/net/tun qmcgaw/gluetun …` and
+`kind create cluster` work against the engine. What is missing and why: `../docs/engine-design.md`,
+"Guest kernel".
+
 ## Linux
 
 Same engine on KVM. Install libkrun and libkrunfw from your distribution (Fedora:
@@ -102,7 +117,10 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
   host port already used by another program (OrbStack, Docker Desktop, a dev server) fails the
   start like Docker: `Bind for 127.0.0.1:8080 failed: port is already allocated`.
 - Bind mounts work for paths under the shares, at the same paths as on the host.
-- `host.docker.internal` reaches services on the host's loopback.
+- `host.docker.internal` reaches services on the host's loopback (TCP and UDP).
+- Outbound TCP and UDP (DNS to any resolver, NTP, QUIC, WireGuard/OpenVPN over UDP) leave
+  through the host, so the host's VPN and firewall apply. IPv4 only; no ICMP (`ping`) to the
+  outside.
 - Sandboxing agents: `"network_egress": false` makes the VM offline (pre-pull images first);
   `"host_loopback_access": false` hides host services; narrow `shares` or make them read-only.
 - `dockerd` is merged into dockerd's `daemon.json`.
@@ -178,13 +196,14 @@ What it does, and what it will not do:
 ```text
 docker / compose / IDE ──► docker.sock ─┐
 ccengine ────────────────► engine.sock ─┤ codecraft-engined ──vsock──► codecraft-guest ─► dockerd
-                                        │   ports, egress, DNS, idle stop      (in the VM)
+                                        │   ports, TCP/UDP egress, DNS,        (in the VM)
+                                        │   idle stop
                                         └─► codecraft-vmm (libkrun: HVF/KVM) = the VM
 ```
 
 | Crate | Binary | |
 |---|---|---|
-| `crates/proto` | — | paths, config, wire/control protocols, splice, DNS, HTTP |
+| `crates/proto` | — | paths, config, wire/control protocols, splice, UDP forwarding and egress, DNS, HTTP |
 | `crates/vmm` | `codecraft-vmm` | `Hypervisor` trait, libkrun backend (dlopen) |
 | `crates/daemon` | `codecraft-engined` | sockets, VM lifecycle, provisioning, ports, egress/DNS |
 | `crates/guest` | `codecraft-guest` | in-VM agent (static musl) |
@@ -203,6 +222,9 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
   CARGO_TARGET_DIR=target cargo clippy --target aarch64-unknown-linux-musl --all-targets  # Linux code paths
 scripts/install.sh && CODECRAFT_ENGINE_E2E=1 CARGO_TARGET_DIR=target cargo test -p ccengine --test e2e
 ```
+
+E2E extras: `CODECRAFT_ENGINE_E2E_INTERNET=1` (direct DNS to 1.1.1.1 over UDP),
+`CODECRAFT_ENGINE_E2E_KERNEL=1` (the engine runs the kernel from `scripts/build-kernel.sh`).
 
 Rules as in the IDE (`../AGENTS.md`): no `unwrap`/`expect`/`panic` outside tests; `unsafe` only in
 `vmm/src/ffi.rs`, `guest/src/sys.rs` and `daemon/src/sys.rs`, each block with a `SAFETY` comment;

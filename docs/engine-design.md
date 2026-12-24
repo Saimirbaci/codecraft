@@ -20,7 +20,7 @@ tests pass on Linux, but the VM has not been booted on a KVM host yet. Windows b
         └──────────────┬──────────────────────┘
                  codecraft-engined  (daemon, 4 MB RSS, 0 % CPU idle)
                  │  starts on demand / idle-stops        ▲ run/host.sock
-                 │  run/agent.sock (vsock 1024)          │ (vsock 1025: guest egress TCP + DNS)
+                 │  run/agent.sock (vsock 1024)          │ (vsock 1025: guest egress TCP, UDP + DNS)
                  ▼                                       │
             codecraft-vmm  ── libkrun (HVF on macOS, KVM on Linux), one process = the VM
                  │ virtio-blk: system.img (/), data.img (/var/lib/docker)
@@ -96,13 +96,51 @@ container-to-container traffic (`172.17.x`) went to the host and timed out, and 
 listening on `:80` was exposed on the host's `*:80` on all interfaces. Connected-UDP DNS
 (Go, busybox `nslookup`) also failed through TSI.
 
-So the runtime VM has no TSI and no virtio-net. The guest has a dummy uplink `cc0` (10.200.0.2/24,
-default route via 10.200.0.1). nftables redirects outbound TCP (from the guest and, via
-`fib daddr oif "cc0"`, from containers) to the agent's transparent proxy on :15001, which reads
-the original destination (`SO_ORIGINAL_DST`) and asks the daemon over vsock to connect there.
-Non-TCP traffic to the uplink is rejected so it fails fast. Container bridge networking, ICC and
-compose service DNS stay entirely inside the guest kernel. A user-space TCP/IP stack (gvproxy,
-passt, slirp) was not needed: the guest kernel terminates TCP and we only splice streams.
+So the runtime VM has no TSI and no virtio-net. The guest's uplink `cc0` (10.200.0.2/24, default
+route via 10.200.0.1) is a TUN device the agent holds open. nftables redirects outbound TCP (from
+the guest and, via `fib daddr oif "cc0"`, from containers) to the agent's transparent proxy on
+:15001 before it reaches `cc0`; the proxy reads the original destination (`SO_ORIGINAL_DST`) and
+asks the daemon over vsock to connect there. ICMP to the uplink is rejected so it fails fast.
+Container bridge networking, ICC and compose service DNS stay entirely inside the guest kernel. A
+user-space TCP/IP stack (gvproxy, passt, slirp) was not needed: the guest kernel terminates TCP
+and we only splice streams.
+
+Outbound UDP (2026-12-24; before, only DNS left the VM): the UDP datagrams the guest kernel routes
+to `cc0` (after Docker's masquerade, so their source is 10.200.0.2) are read by the agent from the
+TUN device as IPv4 packets (`proto/src/packet.rs`, `proto/src/udp_egress.rs`). Each flow (source
+address:port, destination address:port) gets one vsock connection to the daemon opened with
+`connect udp <dst>`, carrying one datagram per `Data` frame both ways, the same framing as a
+published UDP port in the other direction (`proto/src/udp.rs`). The daemon sends from a host UDP
+socket connected to the destination (256 KiB buffers: macOS otherwise refuses datagrams over
+9216 bytes) and returns the replies; the agent writes each reply into the TUN device as an IPv4
+packet from the destination to the flow's source (checksums computed), conntrack reverses the
+masquerade and the kernel delivers it to the container. The TUN MTU is 65535, so datagrams up to
+64 KiB reach the agent whole. Why TUN and not nftables TPROXY: the libkrunfw 5.6.4 kernel has
+neither `NFT_TPROXY`/`NF_TPROXY_IPV4` nor `NFT_SOCKET`, and a UDP `redirect` loses the original
+destination (`SO_ORIGINAL_DST` is TCP/SCTP only); `CONFIG_TUN=y` is there. If `/dev/net/tun`
+cannot be opened the agent falls back to a dummy uplink and rejects UDP as before.
+Bounds and policy: at most 1024 flows in the guest (the least recently used is closed to make
+room) and 2048 on the host; a flow is closed after 30 s without traffic, or 180 s once it carried
+two or more datagrams each way (VPN tunnels with a 25 s keepalive keep theirs). A destination the
+daemon refuses (`network_egress: false`; 10.200.0.1 with `host_loopback_access: false`) is
+answered by the agent with ICMP "administratively prohibited" for 5 s, so the application gets
+`EHOSTUNREACH` at once (0.6 ms) instead of a timeout. Broadcast and multicast are not forwarded.
+A flow's host socket is connected, so only the destination's replies come back (like a
+port-restricted NAT); peer-to-peer protocols that expect replies from other addresses (STUN
+hole punching) do not work. Counters are in `ccengine info` (`udp_egress`).
+Measured (M2 Max, host load average 45–57, 2 vCPU guest; `python:3-alpine` client in a
+container to a Python echo server on the host's loopback via `host.docker.internal`): round trip
+of a 64-byte datagram p50 104–119 µs, p90 137–173 µs; 20 000 × 1200-byte datagrams echoed with 64
+in flight: 510–560 Mbit/s each way (175 Mbit/s in a run while the host was busier); a 60 000-byte
+datagram round-trips whole. Internet: DNS to 1.1.1.1:53 directly 19–25 ms (18–21 ms from the
+host itself), an NTP query to time.cloudflare.com 52 ms. 1500 one-shot flows from one container
+(new socket per query) in 1.1 s: all answered, the table stayed at 1024 flows (442 evicted), the
+daemon at 2062 threads and 4120 descriptors, back to idle levels 30 s later.
+Descriptor limits: that test first failed at ~500 flows because the agent ran with the kernel's
+default 1024 open files (two per flow). The agent now sets 65536 soft / 1048576 hard, inherited by
+dockerd and containers (they had 1024/4096 before, too few for databases and Elasticsearch),
+and the daemon raises its soft limit to 65536 (a daemon started from a GUI app on macOS gets
+256), inherited by the VM process.
 
 DNS: the guest's resolver is the agent on 10.200.0.2:53 (UDP and TCP); every query goes to the
 daemon, which answers A queries with the host's own resolver (`getaddrinfo`: VPN split DNS,
@@ -114,6 +152,63 @@ dockerd's `host-gateway` is 10.200.0.1 too.
 
 Firewall backend: the libkrunfw kernel has no `xt_addrtype`, which dockerd's iptables backend
 requires, so dockerd runs with `firewall-backend: nftables` (supported since Docker 28).
+
+### Guest kernel: stock libkrunfw, or our build for VPN and Kubernetes workloads
+
+The stock libkrunfw 5.6.4 kernel (Linux 6.12.115, `config-libkrunfw_aarch64`) runs Docker,
+compose and ordinary images, but lacks what VPN and Kubernetes containers need (checked against
+its published config, then with the workloads, 2026-12-24):
+
+| Missing in the stock kernel | Who needs it | What happens |
+|---|---|---|
+| `NETFILTER_XTABLES`, `NFT_COMPAT` and the `xt_*` matches (conntrack, comment, mark, statistic, addrtype, multiport, …); legacy `IP_NF_IPTABLES`/`IP6_NF_IPTABLES` | gluetun's firewall; kube-proxy in iptables mode; any image that runs `iptables -m …` | gluetun exits at start: `iptables --append OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT: Extension conntrack revision 0 not supported`. kind's kube-proxy cannot program Services: CoreDNS never gets ready |
+| `IP_ADVANCED_ROUTER`/`IP_MULTIPLE_TABLES` (`ip rule`) | gluetun and wg-quick (fwmark routing), some CNIs | `ip rule`: `RTNETLINK answers: Not supported` |
+| `NFT_NUMGEN` | kube-proxy in nftables mode (`kubeProxyMode: nftables`) | `numgen random mod 1` rejected; Services do not work |
+| `WIREGUARD` | kernel WireGuard (gluetun falls back to wireguard-go on `/dev/net/tun`) | slower userspace tunnel |
+| `NF_CONNTRACK_MARK`, `NFT_TPROXY`, `NFT_SOCKET`, `NETFILTER_NETLINK_QUEUE`, `IP_SET`, `VXLAN`/`MACVLAN`/`IPVLAN` | `ct mark` rules, transparent proxies, kindnet's network policies (nfqueue), Calico/Flannel-style CNIs, macvlan networks | rule load or network create fails |
+
+Present and enough: `TUN` (`/dev/net/tun`), nftables with NAT/masquerade/redirect/fib/reject,
+`NF_CT_NETLINK`, cgroup v2 with cpu/cpuset/io/memory/pids (kind's systemd and kubelet run fine),
+`/dev/kmsg`, overlayfs, IPv6, bridge + `br_netfilter`, veth, user namespaces, seccomp, BPF.
+
+`vm/scripts/build-kernel.sh` builds libkrunfw with the same kernel tree and config plus
+`vm/scripts/kernel/libkrunfw-5.6.4-codecraft.config` (everything in the table), and installs it
+into `lib/` (keeping the stock library as `libkrunfw.5.dylib.stock`). It compiles the kernel in
+an Alpine container on the engine itself (or any Docker): 11.5 min on 2 vCPUs under heavy host
+load, a ~1.6 GB build volume removed afterwards, ~40 s to re-run with `KEEP_BUILD=1`; libkrunfw's
+`bin2cbundle.py` turns the Image into `kernel.c`, which the host compiler links into the
+library, as `build-libkrun.sh` does with the release's pre-built bundle. The result is the same
+size (24.6 MB vs 25.0 MB), boots as fast (0.39–0.70 s to Docker ready) and needs no engine
+change: the agent and system image are the same for both kernels. Licensing is unchanged
+(GPL-2.0 kernel in an LGPL-2.1 library): shipping it means shipping the libkrun kernel tarball
+URL, libkrunfw's config and our additions file, which are all in this repository or public.
+`ccengine doctor` says which kernel is installed (`lib/libkrunfw-kernel.config` is the built
+kernel's `.config`). Making it the default would mean publishing the built library (or
+`kernel.c`) with the engine rather than building it on each machine.
+
+Verified with our kernel (2026-12-24, 2 vCPU / 2 GiB guest):
+- **gluetun** (`qmcgaw/gluetun`, `--cap-add NET_ADMIN --device /dev/net/tun`, custom WireGuard
+  provider) against a WireGuard server in another container whose UDP port was published on the
+  host, with gluetun's endpoint at `host.docker.internal` (10.200.0.1): so the tunnel ran over
+  UDP egress → host → UDP port forward → container. Firewall enabled, kernel WireGuard, MTU
+  discovery (1440), DNS over TLS, public-IP check and health check `healthy`; a container in
+  `--network container:glu` reached the internet through the tunnel (50 MB download in ~3 s,
+  ~2 s without the tunnel). With the stock kernel gluetun stops at its firewall setup.
+- **kind** v0.33.0 with `kindest/node:v1.36.1` (`DOCKER_HOST` pointing at the engine): cluster
+  ready in 15–16 s, all kube-system pods ready, both kube-proxy modes (iptables, nftables), a
+  pod pulling `nginx:alpine`, a ClusterIP Service reached by name from another pod, pod egress
+  over TCP and direct UDP DNS. With the stock kernel the control plane comes up but kube-proxy
+  fails in both modes (CoreDNS never ready).
+
+Two engine fixes this needed, independent of the kernel: dockerd refuses `docker network create
+--ipv6` (kind's network) without IPv6 forwarding, so the agent sets
+`net.ipv6.conf.{all,default}.forwarding=1`; and kind points its nodes' `resolv.conf` at the
+gateway (10.200.0.1) expecting Docker's embedded DNS behind it, which it looks for only in
+iptables rules (dockerd's nftables backend puts them in nftables), so the agent's ruleset sends
+DNS to 10.200.0.1:53 (UDP and TCP) to its own resolver. The agent also raises
+`fs.inotify.max_user_instances` (128 → 8192), `max_user_watches` (→ 524288) and
+`vm.max_map_count` (65530 → 262144), as Docker Desktop and OrbStack do, for Kubernetes nodes,
+file watchers and Elasticsearch.
 
 ### The vsock protocol and half-close
 
@@ -290,8 +385,8 @@ corrupted. The daemon's disk guard (`daemon/src/disk.rs`) prevents that:
 
 ### Sandbox policy
 
-`network_egress: false` makes the VM offline: outbound TCP is refused by the daemon and DNS only
-resolves the host names (image pulls fail too; pre-pull first). `host_loopback_access: false`
+`network_egress: false` makes the VM offline: outbound TCP and UDP are refused by the daemon and
+DNS only resolves the host names (image pulls fail too; pre-pull first). `host_loopback_access: false`
 stops containers from reaching host services through `host.docker.internal`. Both are enforced on
 the host side, where the guest cannot change them. Shares can be narrowed or made read-only.
 
@@ -506,7 +601,10 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
   does not carry them), sparse files become full-size, only `local` volumes and bridge networks;
   items are copied one at a time (images ~30 MB/s, volumes ~60 MB/s here; parallel copies would
   help multi-GB migrations); amd64-only images are skipped.
-- IPv6 egress; UDP egress other than DNS (QUIC falls back to TCP). (UDP *publishing* works.)
+- IPv6 egress (the uplink is IPv4 only; IPv6 *inside* the VM works: `docker network create
+  --ipv6`). ICMP egress (`ping` to the internet fails at once). UDP egress works per flow through
+  a connected host socket, so replies from other addresses than the destination (STUN hole
+  punching, some P2P) are not delivered.
 - Small-file I/O on bind mounts is still 2–3× slower than OrbStack (see File sharing): libkrun's
   virtio-fs answers every request synchronously on one thread per share, and waking an idle vCPU
   costs a host thread wakeup. The FLUSH round trip is gone (patch); halt polling helps but costs
@@ -523,7 +621,11 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
 - The keychain credential helper installed by `install-cli` is a new binary: macOS asks once for
   keychain access to credentials saved by OrbStack's/Docker's helper (a pull through it blocks
   until that dialog is answered).
-- No Kubernetes; no Linux "machines". (The GUI is Code Craft Containers, `docs/containers-monitor.md`.)
+- No built-in Kubernetes (kind works with our kernel, see "Guest kernel"); no Linux "machines".
+  (The GUI is Code Craft Containers, `docs/containers-monitor.md`.)
+- gluetun, kind and other iptables/policy-routing workloads need `vm/scripts/build-kernel.sh`;
+  the stock libkrunfw kernel cannot run them. Not tested: OpenVPN in gluetun (same TUN + UDP
+  path as WireGuard), multi-node kind.
 - Proxies (`HTTP_PROXY`) of the host are not applied to the guest (corporate proxy setups).
 - Signing/notarization of `codecraft-vmm` for distribution (ad-hoc signing works locally).
 - Disk guard: it watches the host filesystem, not the guest's ext4 (a full `data.img`, at

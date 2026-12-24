@@ -23,6 +23,10 @@ pub fn shutdown(engine: &Arc<Engine>) -> ! {
     std::process::exit(0)
 }
 
+/// Open-file limit the daemon (and the VM process it starts) asks for: every port-forward
+/// connection, egress TCP connection and UDP flow holds a few descriptors in each.
+const OPEN_FILES: u64 = 65_536;
+
 pub fn main() -> ExitCode {
     if std::env::args().any(|a| a == "--version") {
         println!("codecraft-engined {ENGINE_VERSION}");
@@ -65,6 +69,11 @@ pub fn main() -> ExitCode {
     sys::block_termination_signals();
     let engine = Engine::new(paths.clone(), config);
     log!("codecraft-engined {ENGINE_VERSION} starting (pid {})", std::process::id());
+    match sys::raise_open_files(OPEN_FILES) {
+        Ok(n) if n < OPEN_FILES => log!("open-file limit is {n} (wanted {OPEN_FILES}); busy forwards may hit it"),
+        Ok(_) => {}
+        Err(e) => log!("cannot raise the open-file limit: {e}"),
+    }
 
     if let Err(e) = hostsvc::start(Arc::clone(&engine)) {
         log!("cannot serve {}: {e}", paths.host_sock().display());
