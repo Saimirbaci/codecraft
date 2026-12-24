@@ -12,7 +12,7 @@ use codecraft_engine_proto::config::EngineConfig;
 use codecraft_engine_proto::paths::EnginePaths;
 
 use crate::engine::Engine;
-use crate::{hostsvc, log, server, sys};
+use crate::{disk, hostsvc, log, server, sys};
 
 /// Stops the VM, removes the sockets and exits the process.
 pub fn shutdown(engine: &Arc<Engine>) -> ! {
@@ -29,12 +29,12 @@ pub fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let Some(paths) = EnginePaths::from_env() else {
-        eprintln!("codecraft-engined: no home directory (set HOME or CODECRAFT_ENGINE_HOME)");
+        crate::elog!("codecraft-engined: no home directory (set HOME or CODECRAFT_ENGINE_HOME)");
         return ExitCode::from(2);
     };
     for dir in [paths.root().to_path_buf(), paths.run_dir(), paths.logs_dir(), paths.vm_dir(), paths.guest_dir()] {
         if let Err(e) = fs::create_dir_all(&dir) {
-            eprintln!("codecraft-engined: cannot create {}: {e}", dir.display());
+            crate::elog!("codecraft-engined: cannot create {}: {e}", dir.display());
             return ExitCode::from(1);
         }
     }
@@ -44,12 +44,12 @@ pub fn main() -> ExitCode {
     let lock = match fs::OpenOptions::new().create(true).truncate(false).write(true).open(paths.lock_file()) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("codecraft-engined: cannot open lock file: {e}");
+            crate::elog!("codecraft-engined: cannot open lock file: {e}");
             return ExitCode::from(1);
         }
     };
     if lock.try_lock().is_err() {
-        eprintln!("codecraft-engined: already running for {}", paths.root().display());
+        crate::elog!("codecraft-engined: already running for {}", paths.root().display());
         return ExitCode::from(3);
     }
     let _ = fs::write(paths.run_dir().join("daemon.pid"), format!("{}\n", std::process::id()));
@@ -57,7 +57,7 @@ pub fn main() -> ExitCode {
     let config = match EngineConfig::load(&paths.config_file()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("codecraft-engined: {e}");
+            crate::elog!("codecraft-engined: {e}");
             return ExitCode::from(2);
         }
     };
@@ -102,6 +102,25 @@ pub fn main() -> ExitCode {
             e2.tick();
         }
     });
+
+    if let Some(levels) = engine.disk.levels() {
+        log!(
+            "disk guard: warn below {}, stop containers below {}, resume at {}",
+            disk::gib(levels.warn),
+            disk::gib(levels.stop),
+            disk::gib(levels.resume)
+        );
+        let e3 = Arc::clone(&engine);
+        let _ = thread::Builder::new().name("disk-guard".into()).spawn(move || {
+            let notifier = disk::DesktopNotifier::from_env();
+            loop {
+                e3.disk.tick(&e3, &notifier, std::time::Instant::now());
+                thread::sleep(e3.disk.poll_interval());
+            }
+        });
+    } else {
+        log!("disk guard: off (disk_stop_free_gib is 0)");
+    }
 
     let sig = sys::wait_for_termination();
     log!("signal {sig}: shutting down");

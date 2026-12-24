@@ -10,6 +10,9 @@
 //! `{"message": "... Bind for 127.0.0.1:8080 failed: port is already allocated"}`, with the
 //! container left created, not running.
 //!
+//! The same hook lets the disk guard (`disk`) refuse requests that would grow the data disk
+//! while free host disk space is critical ([`grows_data`]), with HTTP 507.
+//!
 //! Responses are never parsed (they flow guest-to-client on their own thread). The client sends
 //! its next request only after reading the previous response (Docker's client does not
 //! pipeline), so an answer the daemon writes itself cannot interleave with dockerd's. Anything
@@ -90,6 +93,44 @@ impl RequestHead {
         (tail == "start" && ok).then_some(id)
     }
 }
+
+/// Whether a request makes the VM's data disk grow: starting or creating containers (their
+/// writes), pulling, loading, building or committing images, creating volumes, copying files
+/// in, exec. Reads, stops, kills, deletes and prunes are not: they are how space is freed.
+pub fn grows_data(req: &RequestHead) -> bool {
+    let method = req.method.to_ascii_uppercase();
+    let path = strip_version(path_only(&req.path));
+    if method == "PUT" {
+        return path.starts_with("/containers/") && path.ends_with("/archive");
+    }
+    if method != "POST" {
+        return false;
+    }
+    if matches!(
+        path,
+        "/containers/create"
+            | "/images/create"
+            | "/images/load"
+            | "/build"
+            | "/commit"
+            | "/volumes/create"
+            | "/session"
+            | "/plugins/pull"
+            | "/plugins/create"
+    ) || path.starts_with("/grpc")
+    {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/containers/")
+        && let Some((_, action)) = rest.split_once('/')
+    {
+        return matches!(action, "start" | "restart" | "unpause" | "exec" | "archive");
+    }
+    path.starts_with("/exec/") && path.ends_with("/start")
+}
+
+/// A request the daemon answers itself: HTTP status and Docker-style message.
+pub type Refusal = (u16, String);
 
 fn path_only(target: &str) -> &str {
     target.split(['?', '#']).next().unwrap_or(target)
@@ -177,6 +218,7 @@ pub fn error_response(status: u16, message: &str) -> Vec<u8> {
         404 => "Not Found",
         409 => "Conflict",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
     let body = serde_json::json!({ "message": message }).to_string();
@@ -250,13 +292,14 @@ pub enum End {
 }
 
 /// Reads requests from `client`, forwards them to `upstream` (raw bytes; the caller frames
-/// them), and for a container start asks `check` first: `Err(message)` answers the client with
-/// a 500 on `reply` instead of forwarding. `upstream` is flushed after every request.
+/// them), and asks `check` about each first: `Some((status, message))` answers the client on
+/// `reply` instead of forwarding (the request's body is read and dropped). `upstream` is
+/// flushed after every request.
 pub fn forward_requests(
     client: &mut impl BufRead,
     upstream: &mut impl Write,
     reply: &mut impl Write,
-    check: &dyn Fn(&str) -> Result<(), String>,
+    check: &dyn Fn(&RequestHead) -> Option<Refusal>,
 ) -> io::Result<End> {
     loop {
         let head = match read_head(client) {
@@ -275,11 +318,9 @@ pub fn forward_requests(
             upstream.flush()?;
             return Ok(End::Raw);
         };
-        if let Some(id) = req.start_target()
-            && let Err(message) = check(id)
-        {
+        if let Some((status, message)) = check(&req) {
             copy_body(client, &mut io::sink(), body)?;
-            reply.write_all(&error_response(500, &message))?;
+            reply.write_all(&error_response(status, &message))?;
             reply.flush()?;
             continue;
         }
@@ -328,7 +369,7 @@ impl<W: Write> Write for Framer<W> {
 pub fn proxy(
     client: UnixStream,
     framed: UnixStream,
-    check: impl Fn(&str) -> Result<(), String> + Send + 'static,
+    check: impl Fn(&RequestHead) -> Option<Refusal> + Send + 'static,
 ) -> io::Result<()> {
     let shared = Shared(Arc::new(Mutex::new(client.try_clone()?)));
     let mut reply = shared.clone();
@@ -414,7 +455,16 @@ mod tests {
         assert!(!head("GET /containers/json HTTP/1.1\r\nConnection: keep-alive\r\n\r\n").hijacks());
     }
 
+    /// The ports check as the server wires it: container starts only, 500.
+    fn starts(check: &dyn Fn(&str) -> Result<(), String>) -> impl Fn(&RequestHead) -> Option<Refusal> + '_ {
+        move |req: &RequestHead| req.start_target().and_then(|id| check(id).err()).map(|m| (500, m))
+    }
+
     fn run(input: &[u8], check: &dyn Fn(&str) -> Result<(), String>) -> (Vec<u8>, Vec<u8>) {
+        run_with(input, &starts(check))
+    }
+
+    fn run_with(input: &[u8], check: &dyn Fn(&RequestHead) -> Option<Refusal>) -> (Vec<u8>, Vec<u8>) {
         let mut client = Cursor::new(input.to_vec());
         let (mut up, mut reply) = (Vec::new(), Vec::new());
         if forward_requests(&mut client, &mut up, &mut reply, check).unwrap() == End::Raw {
@@ -439,6 +489,67 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(v["message"], "Bind for 127.0.0.1:8080 failed");
         assert!(reply.contains(&format!("Content-Length: {}\r\n", body.len())));
+    }
+
+    #[test]
+    fn data_growing_requests() {
+        let grows = |raw: &str| grows_data(&head(&format!("{raw} HTTP/1.1\r\n\r\n")));
+        for yes in [
+            "POST /v1.47/containers/create?name=x",
+            "POST /containers/db/start",
+            "POST /containers/db/restart?t=1",
+            "POST /containers/db/unpause",
+            "POST /containers/db/exec",
+            "POST /exec/abc/start",
+            "PUT /containers/db/archive?path=/x",
+            "POST /images/create?fromImage=alpine",
+            "POST /images/load",
+            "POST /build?t=x",
+            "POST /commit?container=db",
+            "POST /volumes/create",
+            "POST /session",
+            "POST /grpc",
+            "POST /plugins/pull",
+        ] {
+            assert!(grows(yes), "{yes}");
+        }
+        for no in [
+            "GET /containers/json",
+            "GET /containers/db/archive?path=/x",
+            "HEAD /containers/db/archive?path=/x",
+            "POST /containers/db/stop",
+            "POST /containers/db/kill",
+            "POST /containers/db/wait",
+            "POST /containers/db/pause",
+            "POST /containers/db/rename?name=y",
+            "DELETE /containers/db?v=1",
+            "DELETE /images/alpine",
+            "DELETE /volumes/v",
+            "POST /containers/prune",
+            "POST /images/prune",
+            "POST /volumes/prune",
+            "POST /build/prune",
+            "POST /networks/prune",
+            "GET /system/df",
+            "GET /_ping",
+            "GET /events",
+        ] {
+            assert!(!grows(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn refusals_answer_any_request_with_its_status_and_drop_its_body() {
+        let pull = "POST /images/create?fromImage=x HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody";
+        let exec = "POST /exec/abc/start HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+        let list = "GET /containers/json HTTP/1.1\r\n\r\n";
+        let check = |req: &RequestHead| grows_data(req).then(|| (507, "disk full".to_string()));
+        let (up, reply) = run_with(format!("{pull}{exec}{list}").as_bytes(), &check);
+        // The exec start is refused before it can hijack the connection: the list still goes up.
+        assert_eq!(String::from_utf8(up).unwrap(), list);
+        let reply = String::from_utf8(reply).unwrap();
+        assert_eq!(reply.matches("HTTP/1.1 507 Insufficient Storage\r\n").count(), 2, "{reply}");
+        assert!(reply.contains(r#"{"message":"disk full"}"#));
     }
 
     #[test]
@@ -468,10 +579,10 @@ mod tests {
     #[test]
     fn truncated_bodies_are_errors_not_hangs() {
         let mut client = Cursor::new(b"POST /x HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort".to_vec());
-        let r = forward_requests(&mut client, &mut Vec::new(), &mut Vec::new(), &|_| Ok(()));
+        let r = forward_requests(&mut client, &mut Vec::new(), &mut Vec::new(), &|_| None);
         assert!(r.is_err());
         let mut client = Cursor::new(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".to_vec());
-        let r = forward_requests(&mut client, &mut Vec::new(), &mut Vec::new(), &|_| Ok(()));
+        let r = forward_requests(&mut client, &mut Vec::new(), &mut Vec::new(), &|_| None);
         assert!(r.is_err());
     }
 
@@ -505,7 +616,10 @@ mod tests {
         let (mut docker_cli, client_end) = UnixStream::pair().unwrap();
         let (framed_end, mut guest) = UnixStream::pair().unwrap();
         let t = thread::spawn(move || {
-            proxy(client_end, framed_end, |id| if id == "bad" { Err("taken".into()) } else { Ok(()) }).unwrap()
+            proxy(client_end, framed_end, |req: &RequestHead| {
+                (req.start_target() == Some("bad")).then(|| (500, "taken".to_string()))
+            })
+            .unwrap()
         });
         docker_cli.write_all(b"POST /containers/bad/start HTTP/1.1\r\n\r\n").unwrap();
         let mut reply = vec![0u8; 512];

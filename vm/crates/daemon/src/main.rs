@@ -15,6 +15,8 @@ mod api;
 #[cfg(unix)]
 mod app;
 #[cfg(unix)]
+mod disk;
+#[cfg(unix)]
 mod engine;
 #[cfg(unix)]
 mod hostsvc;

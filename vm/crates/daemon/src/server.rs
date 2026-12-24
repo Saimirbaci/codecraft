@@ -2,7 +2,8 @@
 //! - `docker.sock`: Docker Engine API. The first connection starts the VM; each connection is
 //!   spliced to dockerd's socket in the guest (HTTP, streaming, hijacked attach/exec all pass
 //!   through untouched, half-close included), with container starts checked for taken host
-//!   ports first (`api`).
+//!   ports first, and requests that grow the data disk refused while free host disk space is
+//!   critical (`api`, `disk`).
 //! - `engine.sock`: the control protocol (`codecraft_engine_proto::control`).
 
 use std::io::Write;
@@ -61,7 +62,13 @@ fn docker_conn(engine: Arc<Engine>, mut conn: UnixStream) {
     match engine.agent_connect(Target::Unix(GUEST_DOCKER_SOCK.into())) {
         Ok(upstream) => {
             let checker = Arc::clone(&engine);
-            let _ = crate::api::proxy(conn, upstream, move |id| crate::ports::check_start(&checker, id));
+            let _ = crate::api::proxy(conn, upstream, move |req: &crate::api::RequestHead| {
+                if let Some(message) = checker.disk.refusal(req) {
+                    return Some((507, message));
+                }
+                let id = req.start_target()?;
+                crate::ports::check_start(&checker, id).err().map(|m| (500, m))
+            });
         }
         Err(e) => {
             let _ = conn.write_all(&http_error(503, &format!("CodeCraft engine: cannot reach dockerd: {e}")));
@@ -87,6 +94,24 @@ fn status_response(engine: &Engine) -> Response {
     }
 }
 
+/// `disk_resume`: restart the containers the disk guard stopped (booting the VM if needed).
+fn disk_resume(engine: &Arc<Engine>) -> Response {
+    if engine.disk.stopped().is_empty() {
+        return status_response(engine);
+    }
+    let _guard = engine.activity();
+    if let Err(e) = engine.ensure_running() {
+        return Response::err(e);
+    }
+    match engine.disk.resume(engine) {
+        Ok(started) => {
+            log!("disk resume: restarted {}", started.join(", "));
+            status_response(engine)
+        }
+        Err(e) => Response::err(e),
+    }
+}
+
 fn control_conn(engine: Arc<Engine>, mut conn: UnixStream) {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
     let req: ControlRequest = match wire::read_json(&mut conn) {
@@ -103,6 +128,11 @@ fn control_conn(engine: Arc<Engine>, mut conn: UnixStream) {
             Ok(()) => status_response(&engine),
             Err(e) => Response::err(e),
         },
+        ControlRequest::StartLowDisk => match engine.ensure_running_low_disk() {
+            Ok(()) => status_response(&engine),
+            Err(e) => Response::err(e),
+        },
+        ControlRequest::DiskResume => disk_resume(&engine),
         ControlRequest::Stop => match engine.stop() {
             Ok(()) => status_response(&engine),
             Err(e) => Response::err(e),

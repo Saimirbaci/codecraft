@@ -21,6 +21,7 @@ use codecraft_engine_proto::wire::{self, AGENT_PORT, GUEST_DOCKER_SOCK, HOST_POR
 use codecraft_engine_proto::{ENGINE_VERSION, http};
 use codecraft_vmm::{Disk, Exec, FsShare, Network, Root, VmSpec, VsockPort};
 
+use crate::disk::{self, Container, DiskGuardShared, StartError};
 use crate::ports::Forwarder;
 use crate::{log, provision, sys};
 
@@ -53,6 +54,8 @@ pub struct Engine {
     pub forwards: Mutex<BTreeMap<(String, u16, String), Forwarder>>,
     /// Containers being stopped because a published port is taken on the host.
     pub clash_stops: Mutex<BTreeSet<String>>,
+    /// Free host disk space and the containers stopped for it (`disk`).
+    pub disk: DiskGuardShared,
 }
 
 /// Counts an open client connection; the VM is not idle while one exists.
@@ -73,7 +76,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Engine {
     pub fn new(paths: EnginePaths, config: EngineConfig) -> Arc<Self> {
+        let source = disk::host_source(&paths);
+        Self::with_free_source(paths, config, source)
+    }
+
+    /// An engine whose disk guard reads free space from `source` (tests).
+    pub fn with_free_source(paths: EnginePaths, config: EngineConfig, source: disk::FreeSource) -> Arc<Self> {
+        let disk = DiskGuardShared::new(&paths, &config, source);
         Arc::new(Self {
+            disk,
             paths,
             config,
             inner: Mutex::new(Inner {
@@ -144,6 +155,13 @@ impl Engine {
             memory_mib: self.config.memory_mib,
             idle_timeout_secs: self.config.idle_timeout_secs,
             last_error: inner.last_error.clone(),
+            disk_free_bytes: self.disk.free(),
+            disk_guard: self.disk.level(),
+            disk_stopped_containers: self.disk.stopped(),
+            disk_warn_free_bytes: self.disk.levels().map_or(0, |l| l.warn),
+            disk_stop_free_bytes: self.disk.levels().map_or(0, |l| l.stop),
+            disk_resume_free_bytes: self.disk.levels().map_or(0, |l| l.resume),
+            disk_guard_message: self.disk.message(),
         }
     }
 
@@ -164,9 +182,32 @@ impl Engine {
 
     /// One HTTP request to the Docker API in the guest.
     pub fn docker_request(&self, method: &str, path: &str) -> io::Result<http::Response> {
+        self.docker_request_timeout(method, path, Duration::from_secs(30))
+    }
+
+    /// [`Self::docker_request`] with a custom read timeout (a container stop waits for its
+    /// grace period).
+    pub fn docker_request_timeout(&self, method: &str, path: &str, timeout: Duration) -> io::Result<http::Response> {
         let s = self.agent_connect(Target::Unix(GUEST_DOCKER_SOCK.into()))?;
-        s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        s.set_read_timeout(Some(timeout))?;
         http::request(FramedIo::new(s), method, path, None)
+    }
+
+    /// Runs a command in the guest (no terminal, output dropped) and returns its exit code.
+    pub fn agent_exec(&self, argv: &[&str], timeout: Duration) -> io::Result<i32> {
+        let mut s = self.agent_raw()?;
+        s.set_read_timeout(Some(timeout))?;
+        let argv = argv.iter().map(|a| a.to_string()).collect();
+        wire::call(&mut s, &Request::Exec { argv, tty: false, rows: 0, cols: 0, env: Vec::new() })?;
+        let _ = wire::write_frame(&mut s, wire::FrameKind::Eof, &[]);
+        let mut payload = Vec::new();
+        loop {
+            match wire::read_frame(&mut s, &mut payload)? {
+                Some(wire::FrameKind::Exit) => return Ok(wire::parse_exit(&payload).unwrap_or(-1)),
+                Some(_) => {}
+                None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the command's stream ended")),
+            }
+        }
     }
 
     fn ping_agent(&self) -> io::Result<serde_json::Value> {
@@ -178,6 +219,16 @@ impl Engine {
     /// Makes sure the VM is running, starting (and provisioning) it if needed. Blocks until it
     /// is ready or failed. Concurrent callers wait for the same start.
     pub fn ensure_running(self: &Arc<Self>) -> Result<(), String> {
+        self.ensure_running_mode(false)
+    }
+
+    /// [`Self::ensure_running`] that boots even below the disk guard's stop level
+    /// (maintenance: the guard keeps containers stopped).
+    pub fn ensure_running_low_disk(self: &Arc<Self>) -> Result<(), String> {
+        self.ensure_running_mode(true)
+    }
+
+    fn ensure_running_mode(self: &Arc<Self>, low_disk: bool) -> Result<(), String> {
         let mut inner = lock(&self.inner);
         loop {
             match inner.state {
@@ -189,7 +240,7 @@ impl Engine {
                     inner.state = VmState::Starting;
                     inner.last_error = None;
                     drop(inner);
-                    let result = self.start();
+                    let result = self.start(low_disk);
                     let mut inner = lock(&self.inner);
                     match &result {
                         Ok(()) => inner.state = VmState::Running,
@@ -221,8 +272,11 @@ impl Engine {
         self.changed.notify_all();
     }
 
-    fn start(self: &Arc<Self>) -> Result<(), String> {
+    fn start(self: &Arc<Self>, low_disk: bool) -> Result<(), String> {
         let paths = &self.paths;
+        // A full host disk corrupts what the VM writes: do not boot (or build the image) below
+        // the disk guard's stop level.
+        self.disk.start_gate(low_disk, provision::needs_provisioning(paths))?;
         for dir in [paths.vm_dir(), paths.run_dir(), paths.logs_dir(), paths.guest_dir()] {
             fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
@@ -448,6 +502,87 @@ impl Engine {
     }
 }
 
+/// The disk guard's Docker calls, against dockerd in the VM.
+impl disk::Docker for Arc<Engine> {
+    fn vm_running(&self) -> bool {
+        self.state() == VmState::Running
+    }
+
+    fn running_containers(&self) -> Result<Vec<Container>, String> {
+        let resp = self.docker_request("GET", "/containers/json").map_err(|e| e.to_string())?;
+        if resp.head.status != 200 {
+            return Err(format!("/containers/json returned {}", resp.head.status));
+        }
+        let list: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+        Ok(running_from_list(&list))
+    }
+
+    fn stop_container(&self, id: &str) -> Result<(), String> {
+        if !disk::valid_ref(id) {
+            return Err(format!("unexpected container id {id:?}"));
+        }
+        let grace = disk::STOP_GRACE_SECS;
+        let path = format!("/containers/{id}/stop?t={grace}");
+        // dockerd answers after the container exited: the grace period plus the kill.
+        let resp = self
+            .docker_request_timeout("POST", &path, Duration::from_secs(u64::from(grace) + 60))
+            .map_err(|e| e.to_string())?;
+        match resp.head.status {
+            204 | 304 | 404 => Ok(()),
+            other => Err(format!("stop returned {other}: {}", String::from_utf8_lossy(&resp.body).trim())),
+        }
+    }
+
+    fn start_container(&self, name: &str) -> Result<(), StartError> {
+        if !disk::valid_ref(name) {
+            return Err(StartError::NotFound);
+        }
+        // Same host-port check as a start through the API proxy.
+        crate::ports::check_start(self, name).map_err(StartError::Other)?;
+        let resp = self
+            .docker_request("POST", &format!("/containers/{name}/start"))
+            .map_err(|e| StartError::Other(e.to_string()))?;
+        match resp.head.status {
+            204 | 304 => Ok(()),
+            404 => Err(StartError::NotFound),
+            other => {
+                let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+                let message = body.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                Err(StartError::Other(format!("start returned {other}: {message}")))
+            }
+        }
+    }
+
+    fn sync(&self) -> Result<(), String> {
+        match self.agent_exec(&["sync"], Duration::from_secs(120)) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(format!("sync exited with {code}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Running containers from a `/containers/json` body.
+pub fn running_from_list(list: &serde_json::Value) -> Vec<Container> {
+    let mut out = Vec::new();
+    for c in list.as_array().map(Vec::as_slice).unwrap_or_default() {
+        if c.get("State").and_then(|s| s.as_str()) != Some("running") {
+            continue;
+        }
+        let Some(id) = c.get("Id").and_then(|i| i.as_str()).filter(|i| disk::valid_ref(i)) else { continue };
+        let name = c
+            .get("Names")
+            .and_then(|n| n.as_array())
+            .and_then(|n| n.first())
+            .and_then(|n| n.as_str())
+            .map(|n| n.trim_start_matches('/'))
+            .filter(|n| disk::valid_ref(n))
+            .unwrap_or(id);
+        out.push(Container { id: id.to_string(), name: name.to_string() });
+    }
+    out
+}
+
 /// The runtime VM: system disk as root, data disk, guest dir + host shares over virtio-fs, vsock
 /// bridges for the agent and the host services, no TSI.
 pub fn runtime_spec(paths: &EnginePaths, config: &EngineConfig) -> VmSpec {
@@ -624,6 +759,40 @@ mod tests {
         assert_eq!(all, VMM_TUNING.to_vec());
         assert_eq!(all, vec![("KRUN_FS_NO_FLUSH", "1")]);
         assert!(vmm_env(|k| k == "KRUN_FS_NO_FLUSH").is_empty(), "an explicit setting wins");
+    }
+
+    #[test]
+    fn running_containers_from_a_list() {
+        let list = serde_json::json!([
+            {"Id": "abc", "Names": ["/db"], "State": "running"},
+            {"Id": "def", "Names": [], "State": "running"},
+            {"Id": "ghi", "Names": ["/old"], "State": "exited"},
+            {"Id": "../x", "Names": ["/evil"], "State": "running"},
+            {"Id": "jkl", "Names": ["/a b"], "State": "running"},
+            42
+        ]);
+        let got: Vec<(String, String)> = running_from_list(&list).into_iter().map(|c| (c.id, c.name)).collect();
+        let p = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(got, vec![p("abc", "db"), p("def", "def"), p("jkl", "jkl")]);
+        assert!(running_from_list(&serde_json::json!({"x": 1})).is_empty());
+    }
+
+    #[test]
+    fn a_start_below_the_disk_stop_level_is_refused_with_a_clear_error() {
+        let dir = std::env::temp_dir().join(format!("cc-engine-lowdisk-{}", std::process::id()));
+        fs::create_dir_all(EnginePaths::new(&dir).guest_dir()).unwrap();
+        fs::write(EnginePaths::new(&dir).guest_agent(), b"").unwrap();
+        let engine =
+            Engine::with_free_source(EnginePaths::new(&dir), EngineConfig::default(), Arc::new(|| Ok(1 << 30)));
+        let err = engine.ensure_running().unwrap_err();
+        assert!(err.contains("will not build the VM image: only 1.0 GiB free on disk"), "{err}");
+        let err = engine.ensure_running_low_disk().unwrap_err();
+        assert!(err.contains("will not build the VM image"), "maintenance never provisions: {err}");
+        let s = engine.status();
+        assert_eq!(s.state, VmState::Failed);
+        assert_eq!(s.disk_stop_free_bytes, 5 << 30);
+        assert_eq!(s.disk_resume_free_bytes, 6 << 30);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
