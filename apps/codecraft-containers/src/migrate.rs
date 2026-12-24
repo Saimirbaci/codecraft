@@ -47,8 +47,11 @@ pub struct Plan {
     pub items: Vec<PlanItem>,
     pub estimated_bytes: u64,
     pub host_free_bytes: Option<u64>,
+    pub guest_free_bytes: Option<u64>,
     pub ok: bool,
     pub refusal: Option<String>,
+    /// Running source containers `--stop-source` would stop (they block a volume copy).
+    pub to_stop: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +73,9 @@ pub struct Summary {
     pub bytes: u64,
     pub secs: f64,
     pub stopped_source_containers: Vec<String>,
+    pub dry_run: bool,
+    /// Restart policies put back (`--restore-restart-policies`).
+    pub restored: Option<u64>,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -78,6 +84,13 @@ fn s(v: &Value, k: &str) -> String {
 
 fn n(v: &Value, k: &str) -> Option<u64> {
     v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64)))
+}
+
+fn strings(v: &Value, k: &str) -> Vec<String> {
+    v.get(k)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).take(1000).map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 fn with_target(v: &Value, msg: String) -> String {
@@ -113,6 +126,8 @@ pub fn parse_line(line: &str) -> Option<Event> {
                 .unwrap_or_default(),
             estimated_bytes: n(&v, "estimated_bytes").unwrap_or(0),
             host_free_bytes: n(&v, "host_free_bytes"),
+            guest_free_bytes: n(&v, "guest_free_bytes"),
+            to_stop: strings(&v, "to_stop"),
             ok: v.get("ok").and_then(Value::as_bool).unwrap_or(false),
             refusal: v.get("refusal").and_then(Value::as_str).map(str::to_string),
         }),
@@ -139,11 +154,9 @@ pub fn parse_line(line: &str) -> Option<Event> {
             failed: n(&v, "failed").unwrap_or(0),
             bytes: n(&v, "bytes").unwrap_or(0),
             secs: v.get("secs").and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(0.0),
-            stopped_source_containers: v
-                .get("stopped_source_containers")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).take(1000).map(str::to_string).collect())
-                .unwrap_or_default(),
+            stopped_source_containers: strings(&v, "stopped_source_containers"),
+            dry_run: v.get("dry_run").and_then(Value::as_bool).unwrap_or(false),
+            restored: n(&v, "restored"),
         }),
         _ => return None,
     })
@@ -196,6 +209,10 @@ pub struct Migration {
     pub confirmed: bool,
     /// Pass `--stop-source` (stop, never remove, source containers blocking a volume copy).
     pub stop_source: bool,
+    /// Only this Compose project (`--project`; empty = everything).
+    pub project: String,
+    /// The options the shown plan was made with: a real run needs a plan for the same options.
+    pub planned_with: Option<(bool, String)>,
 }
 
 impl Migration {
@@ -211,6 +228,8 @@ impl Migration {
             messages: Ring::new(MAX_MESSAGES),
             confirmed: false,
             stop_source: false,
+            project: String::new(),
+            planned_with: None,
         }
     }
 
@@ -223,9 +242,28 @@ impl Migration {
         self.plan.as_ref().map(|p| p.items.iter().filter(|i| i.action == "copy" || i.action == "create").count()).unwrap_or(0)
     }
 
-    /// A real run may start: a plan that is fine, confirmed, nothing running.
+    /// The options as they are now (what a plan or run is made with).
+    pub fn options(&self) -> (bool, String) {
+        (self.stop_source, self.project.trim().to_string())
+    }
+
+    /// The plan was made with other options than the current ones: check again first.
+    pub fn plan_outdated(&self) -> bool {
+        self.planned_with.as_ref().is_some_and(|p| *p != self.options())
+    }
+
+    /// A real run may start: a plan that is fine for the current options, confirmed, nothing running.
     pub fn can_migrate(&self) -> bool {
-        !self.busy() && self.confirmed && self.plan.as_ref().is_some_and(|p| p.ok)
+        !self.busy() && self.confirmed && !self.plan_outdated() && self.plan.as_ref().is_some_and(|p| p.ok)
+    }
+
+    /// Start over for a new check, keeping the source and the options.
+    pub fn restart(&mut self) {
+        let (source, stop, project) = (self.source.clone(), self.stop_source, self.project.clone());
+        *self = Self::new(&source);
+        self.stop_source = stop;
+        self.project = project;
+        self.planned_with = Some(self.options());
     }
 
     pub fn apply(&mut self, ev: Event) {
@@ -264,7 +302,11 @@ impl Migration {
             Event::Error(m) => self.messages.push((true, format!("Error: {m}"))),
             Event::Done(sum) => {
                 self.current = None;
-                self.summary = Some(sum);
+                if let Some(n) = sum.restored {
+                    self.messages.push((!sum.ok, format!("Restored the restart policies of {n} container(s)")));
+                } else if !sum.dry_run && self.phase != Phase::Planning {
+                    self.summary = Some(sum);
+                }
             }
         }
     }
@@ -291,17 +333,22 @@ impl Migration {
     }
 }
 
-/// The `ccengine` arguments of a step.
-pub fn args(source: &str, step: Phase, stop_source: bool) -> Vec<String> {
+/// The `ccengine` arguments of a step (a dry run and the real run take the same options).
+pub fn args(source: &str, step: Phase, stop_source: bool, project: &str) -> Vec<String> {
+    if step == Phase::Restoring {
+        return vec!["migrate".into(), "--restore-restart-policies".into(), "--json".into()];
+    }
     let mut a: Vec<String> = vec!["migrate".into(), "--from".into(), source.into(), "--json".into()];
-    match step {
-        Phase::Planning => a.push("--dry-run".into()),
-        Phase::Restoring => a = vec!["migrate".into(), "--restore-restart-policies".into(), "--json".into()],
-        _ => {
-            if stop_source {
-                a.push("--stop-source".into());
-            }
-        }
+    if step == Phase::Planning {
+        a.push("--dry-run".into());
+    }
+    if stop_source {
+        a.push("--stop-source".into());
+    }
+    let project = project.trim();
+    if !project.is_empty() {
+        a.push("--project".into());
+        a.push(project.into());
     }
     a
 }
@@ -479,10 +526,32 @@ mod tests {
 
         let mut refused = Migration::new("orbstack");
         refused.phase = Phase::Planning;
-        refused.apply(Event::Plan(Plan { ok: false, refusal: Some("volume pgdata is in use".into()), ..Plan::default() }));
+        refused.apply(
+            parse_line(r#"{"event":"plan","ok":false,"refusal":"volume pgdata is in use","to_stop":["shop-db-1"],"guest_free_bytes":5}"#)
+                .unwrap(),
+        );
+        assert_eq!(refused.plan.as_ref().map(|p| p.to_stop.clone()), Some(vec!["shop-db-1".to_string()]));
         refused.exited(Some(1), "");
         refused.confirmed = true;
         assert!(!refused.can_migrate(), "a refused plan never runs");
+
+        // Changing an option after the check needs a new check.
+        let mut m2 = Migration::new("orbstack");
+        m2.restart();
+        m2.plan = Some(Plan { ok: true, ..Plan::default() });
+        m2.confirmed = true;
+        assert!(m2.can_migrate());
+        m2.stop_source = true;
+        assert!(m2.plan_outdated() && !m2.can_migrate());
+        m2.project = "shop".into();
+        m2.restart();
+        assert_eq!((m2.stop_source, m2.project.as_str(), m2.plan_outdated()), (true, "shop", false), "options survive a new check");
+        let Some(Event::Done(d)) = parse_line(r#"{"event":"done","ok":true,"restored":4,"dry_run":true}"#) else { panic!() };
+        assert_eq!((d.restored, d.dry_run), (Some(4), true));
+        let mut planning = Migration::new("orbstack");
+        planning.phase = Phase::Planning;
+        planning.apply(parse_line(r#"{"event":"done","ok":true,"dry_run":true}"#).unwrap());
+        assert!(planning.summary.is_none(), "a dry run's end is not a finished migration");
 
         let mut crashed = Migration::new("orbstack");
         crashed.phase = Phase::Planning;
@@ -493,10 +562,14 @@ mod tests {
 
     #[test]
     fn arguments() {
-        assert_eq!(args("orbstack", Phase::Planning, true), ["migrate", "--from", "orbstack", "--json", "--dry-run"]);
-        assert_eq!(args("orbstack", Phase::Migrating, false), ["migrate", "--from", "orbstack", "--json"]);
-        assert_eq!(args("orbstack", Phase::Migrating, true).last().map(String::as_str), Some("--stop-source"));
-        assert_eq!(args("x", Phase::Restoring, false), ["migrate", "--restore-restart-policies", "--json"]);
+        assert_eq!(args("orbstack", Phase::Planning, false, ""), ["migrate", "--from", "orbstack", "--json", "--dry-run"]);
+        assert_eq!(args("orbstack", Phase::Migrating, false, " "), ["migrate", "--from", "orbstack", "--json"]);
+        assert_eq!(
+            args("orbstack", Phase::Planning, true, "shop"),
+            ["migrate", "--from", "orbstack", "--json", "--dry-run", "--stop-source", "--project", "shop"]
+        );
+        assert_eq!(args("orbstack", Phase::Migrating, true, "").last().map(String::as_str), Some("--stop-source"));
+        assert_eq!(args("x", Phase::Restoring, true, "p"), ["migrate", "--restore-restart-policies", "--json"]);
     }
 
     #[cfg(unix)]
@@ -517,7 +590,7 @@ mod tests {
         let tx2 = tx.clone();
         let _r = Runner::start(
             &prog,
-            &args("orbstack", Phase::Planning, false),
+            &args("orbstack", Phase::Planning, false, ""),
             dir.path(),
             move |e| {
                 let _ = tx.send(Ok(e));

@@ -137,6 +137,17 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
                 Ok(json!({ "action": "stop" }))
             },
         ),
+        spec(
+            "docker.monitor.open",
+            "Open Containers Monitor",
+            None,
+            "{} — open Code Craft Containers, the container monitor window (containers, live stats, logs, images, \
+             volumes, networks, events, the CodeCraft engine and its disk guard, migration from OrbStack), on the \
+             selected Docker engine; each call opens a window → {program, args, pid}",
+            Context::Global,
+            always,
+            open_monitor,
+        ),
         spec("docker.container.start", "Docker: Start Container", None, ID, Context::Global, always, |s, p| {
             container_op(s, p, "start", "Starting")
         }),
@@ -468,6 +479,58 @@ fn engine_installed(s: &Session) -> Result<(), String> {
     if s.docker.local.installed() { Ok(()) } else { Err("The CodeCraft engine is not installed".into()) }
 }
 
+/// Arguments for the monitor: the selected engine's socket (or its connection name), the CodeCraft
+/// engine's home and the IDE's theme.
+fn monitor_args(s: &mut Session) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(c) = s.docker.client() {
+        args.push("--socket".to_string());
+        args.push(c.socket.display().to_string());
+    } else if let Some(name) = &s.docker.connection {
+        args.push("--endpoint".to_string());
+        args.push(name.clone());
+    }
+    if let Some(h) = &s.docker.local.home {
+        args.push("--engine-home".to_string());
+        args.push(h.root.display().to_string());
+    }
+    args.push("--theme".to_string());
+    args.push(crate::settings::canonical_theme(&s.ws.settings.theme).unwrap_or("Dark").to_string());
+    args
+}
+
+/// Open a monitor window. Every call opens another one (they are independent windows on the same
+/// engines; closing one never affects the IDE).
+fn open_monitor(s: &mut Session, _: &Value) -> CmdResult {
+    let program = match s.docker.monitor_program.clone() {
+        Some(p) => p,
+        None => {
+            let exe = std::env::current_exe().map_err(|e| CommandError::Failed(format!("the app's location: {e}")))?;
+            docker::find_monitor(&exe).ok_or_else(|| {
+                CommandError::Failed(format!(
+                    "Code Craft Containers is not installed next to the app (looked in {})",
+                    docker::monitor_candidates(&exe).iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                ))
+            })?
+        }
+    };
+    let args = monitor_args(s);
+    let mut child = std::process::Command::new(&program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| CommandError::Failed(format!("{}: {e}", program.display())))?;
+    let pid = child.id();
+    // Reap it when it exits (no zombie; never waited for on the UI thread).
+    let _ = std::thread::Builder::new().name("containers-monitor".into()).spawn(move || {
+        let _ = child.wait();
+    });
+    s.status = "Opened Code Craft Containers".into();
+    Ok(json!({ "program": program.display().to_string(), "args": args, "pid": pid }))
+}
+
 fn engine_status(s: &mut Session, _: &Value) -> CmdResult {
     docker::poll_engine_now(s, true);
     let d = &s.docker;
@@ -772,6 +835,58 @@ esac
 
     pub(super) fn idle(s: &Session) -> bool {
         !s.docker.busy() && !s.docker.loading
+    }
+
+    #[test]
+    fn the_containers_monitor_is_found_beside_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("{}{}", docker::MONITOR_BIN, std::env::consts::EXE_SUFFIX);
+        // macOS bundle: Contents/MacOS/codecraft → Contents/Helpers/<app>/Contents/MacOS/codecraft-containers
+        let macos = dir.path().join("CodeCraft.app/Contents/MacOS");
+        let helper = dir.path().join("CodeCraft.app/Contents/Helpers").join(docker::MONITOR_APP).join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&helper).unwrap();
+        let exe = macos.join("codecraft");
+        assert_eq!(docker::find_monitor(&exe), None);
+        std::fs::write(helper.join(&name), "").unwrap();
+        assert_eq!(docker::find_monitor(&exe), Some(macos.join("../Helpers").join(docker::MONITOR_APP).join("Contents/MacOS").join(&name)));
+        // cargo's target directory and Linux/Windows layouts: beside the executable.
+        let target = dir.path().join("target/debug");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join(&name), "").unwrap();
+        assert_eq!(docker::find_monitor(&target.join("codecraft")), Some(target.join(&name)));
+        // The Linux/Windows stable install runs bin/factory/codecraft with the monitor in bin/.
+        let factory = dir.path().join("bin/factory");
+        std::fs::create_dir_all(&factory).unwrap();
+        std::fs::write(dir.path().join("bin").join(&name), "").unwrap();
+        assert_eq!(docker::find_monitor(&factory.join("codecraft")), Some(factory.join("..").join(&name)));
+        assert!(docker::monitor_candidates(Path::new("/")).is_empty(), "no parent: nothing to look at");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_containers_monitor_opens_on_the_selected_engine() {
+        let (dir, _root, mut s) = session(&[]);
+        let prog = dir.path().join("monitor");
+        let out = dir.path().join("monitor-args");
+        std::fs::write(&prog, format!("#!/bin/sh\necho \"$@\" > '{}'\n", out.display())).unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = dir.path().join("engine.sock");
+        s.docker.api = docker::api::ApiMode::Socket(sock.clone());
+        s.docker.monitor_program = Some(prog.clone());
+        let v = s.execute("docker.monitor.open", &json!({})).unwrap();
+        assert_eq!(v["program"], prog.display().to_string());
+        assert!(v["pid"].as_u64().is_some());
+        let start = Instant::now();
+        while !out.is_file() || std::fs::read_to_string(&out).unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20), "the monitor did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let args = std::fs::read_to_string(&out).unwrap();
+        let home = dir.path().join("engine");
+        assert_eq!(args.trim(), format!("--socket {} --engine-home {} --theme Dark", sock.display(), home.display()));
+        s.docker.monitor_program = Some(dir.path().join("missing"));
+        assert!(s.execute("docker.monitor.open", &json!({})).is_err(), "a missing monitor is an error, not a crash");
     }
 
     #[test]

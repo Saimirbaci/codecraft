@@ -525,6 +525,8 @@ running containers (the first call starts sampling every 2 s for 30 s; CPU needs
 and switches the panel to it (connection `codecraft`, reached with `docker --host`);
 `docker.engine.status` → `{installed, status: {state, containers_running, cpus, memory_mib,
 ports, last_error, …}, action, error, connection, selected}`; `docker.engine.stop` shuts it down.
+`docker.monitor.open` opens Code Craft Containers (the container monitor window) on the selected
+engine → `{program, args, pid}`.
 
 Sandboxes are for running untrusted builds and tests. **`sandbox.exec {command}`** runs a shell
 command line in the **light** sandbox by default: on this machine, in the project, under the OS

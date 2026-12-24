@@ -183,6 +183,46 @@ fn xml_escape(s: &str) -> String {
 
 // ---------------------------------------------------------------- macOS
 
+/// Code Craft Containers, the container monitor (`apps/codecraft-containers`): its cargo package,
+/// executable, and the nested app it lives in on macOS (`Contents/Helpers/…` of the app that runs
+/// `codecraft`, so it has its own name and icon in the Dock). Elsewhere it sits beside the
+/// `codecraft` command (`bin/`, the Windows folder). The IDE finds it with
+/// `codecraft_engine::docker::find_monitor`.
+pub const MONITOR_PACKAGE: &str = "codecraft-containers-app";
+pub const MONITOR_EXECUTABLE: &str = "codecraft-containers";
+pub const MONITOR_APP: &str = "Code Craft Containers.app";
+const MONITOR_NAME: &str = "Code Craft Containers";
+
+/// `Info.plist` of the monitor's nested app.
+pub fn monitor_info_plist(version: &str) -> String {
+    info_plist(version)
+        .replace(&format!("<string>{EXECUTABLE}</string>"), &format!("<string>{MONITOR_EXECUTABLE}</string>"))
+        .replace(&format!("<string>{BUNDLE_ID}</string>"), &format!("<string>{BUNDLE_ID}.containers</string>"))
+        .replace(&format!("<string>{DISPLAY_NAME}</string>"), &format!("<string>{MONITOR_NAME}</string>"))
+}
+
+/// Lay out `Contents/Helpers/Code Craft Containers.app` inside `app` (replaced) with the built
+/// monitor (`None`: layout only) and the app's icon when it has one.
+pub fn write_monitor_app(app: &Path, binary: Option<&Path>) -> Result<PathBuf, String> {
+    let helper = app.join("Contents/Helpers").join(MONITOR_APP);
+    remove_dir(&helper)?;
+    let contents = helper.join("Contents");
+    create_dir(&contents.join("MacOS"))?;
+    create_dir(&contents.join("Resources"))?;
+    write(contents.join("Info.plist"), monitor_info_plist(version()))?;
+    write(contents.join("PkgInfo"), "APPL????")?;
+    let icns = app.join("Contents/Resources").join(format!("{APP_NAME}.icns"));
+    if icns.is_file() {
+        copy(&icns, &contents.join("Resources").join(format!("{APP_NAME}.icns")))?;
+    }
+    if let Some(bin) = binary {
+        let exe = contents.join("MacOS").join(MONITOR_EXECUTABLE);
+        copy(bin, &exe)?;
+        make_executable(&exe)?;
+    }
+    Ok(helper)
+}
+
 /// `Contents/Info.plist` for the bundle.
 pub fn info_plist(version: &str) -> String {
     let v = xml_escape(version);
@@ -326,7 +366,12 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     let binary = target.join(opts.profile()).join(EXECUTABLE);
     let launcher = target.join(opts.profile()).join("codecraft-launcher");
     let bundle_dir = opts.version_payload.clone().unwrap_or_else(|| target.join("bundle"));
-    let packages = if opts.version_payload.is_some() { vec!["codecraft"] } else { vec!["codecraft", "codecraft-launcher"] };
+    let monitor = target.join(opts.profile()).join(MONITOR_EXECUTABLE);
+    let packages = if opts.version_payload.is_some() {
+        vec!["codecraft", MONITOR_PACKAGE]
+    } else {
+        vec!["codecraft", "codecraft-launcher", MONITOR_PACKAGE]
+    };
     if !opts.layout_only { cargo_build(root, opts, &packages)?; }
     let payload_layout = AppLayout::new(&bundle_dir);
     if opts.dry_run {
@@ -351,11 +396,17 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     } else {
         write_launcher_bundle(&bundle_dir, bin, (!opts.layout_only).then_some(launcher.as_path()), None)?
     };
+    let running_app = if opts.version_payload.is_some() {
+        layout.app.clone()
+    } else {
+        layout.app.join("Contents/Resources/factory").join(format!("{APP_NAME}.app"))
+    };
+    // The container monitor, nested in the app that runs (signed with it, inside-out).
+    write_monitor_app(&running_app, (!opts.layout_only).then_some(monitor.as_path()))?;
     // codecraft-server for SSH hosts, inside the app that runs (the factory app of a release).
     if !opts.layout_only && std::env::var_os(crate::server::SKIP_ENV).is_none() {
         let builds = crate::server::build(root, opts)?;
-        let app = if opts.version_payload.is_some() { layout.app.clone() } else { layout.app.join("Contents/Resources/factory").join(format!("{APP_NAME}.app")) };
-        crate::server::install_into(&app, &builds)?;
+        crate::server::install_into(&running_app, &builds)?;
     }
     if !opts.layout_only && cfg!(target_os = "macos") {
         if opts.version_payload.is_none() {
@@ -489,6 +540,8 @@ fn write_unix_tree(prefix: &Path, bin_dir: Option<&Path>) -> Result<(), String> 
         make_executable(&bin.join("codecraft"))?;
         copy(&src.join("codecraft-cli"), &bin.join("codecraft-cli"))?;
         make_executable(&bin.join("codecraft-cli"))?;
+        copy(&src.join(MONITOR_EXECUTABLE), &bin.join(MONITOR_EXECUTABLE))?;
+        make_executable(&bin.join(MONITOR_EXECUTABLE))?;
     }
     Ok(())
 }
@@ -512,7 +565,7 @@ pub fn package_linux(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     let dir = out.join(&name);
     let build = cfg!(target_os = "linux") && !opts.layout_only;
     if build {
-        cargo_build(root, opts, &["codecraft", "codecraft-cli", "codecraft-launcher"])?;
+        cargo_build(root, opts, &["codecraft", "codecraft-cli", "codecraft-launcher", MONITOR_PACKAGE])?;
     } else {
         eprintln!("layout only (binaries are built on Linux)");
     }
@@ -652,7 +705,7 @@ pub fn package_deb(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     let dir = out.join("deb").join(&name);
     let build = cfg!(target_os = "linux") && !opts.layout_only;
     if build {
-        cargo_build(root, opts, &["codecraft", "codecraft-cli", "codecraft-launcher"])?;
+        cargo_build(root, opts, &["codecraft", "codecraft-cli", "codecraft-launcher", MONITOR_PACKAGE])?;
     } else {
         eprintln!("layout only (binaries are built on Linux)");
     }
@@ -688,6 +741,8 @@ pub fn write_windows_layout(dir: &Path, root: &Path, bin_dir: Option<&Path>) -> 
         copy(&src.join("codecraft.exe"), &dir.join("factory/codecraft.exe"))?;
         copy(&src.join("codecraft-launcher.exe"), &dir.join("codecraft.exe"))?;
         copy(&src.join("codecraft-cli.exe"), &dir.join("codecraft-cli.exe"))?;
+        let monitor = format!("{MONITOR_EXECUTABLE}.exe");
+        copy(&src.join(&monitor), &dir.join(&monitor))?;
     }
     icon::write_png(&dir.join("codecraft.png"), 256)?;
     icon::write_ico(&dir.join("codecraft.ico"))?;
@@ -704,7 +759,7 @@ pub fn package_windows(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     let dir = out.join(&name);
     let build = cfg!(windows) && !opts.layout_only;
     if build {
-        cargo_build(root, opts, &["codecraft", "codecraft-cli", "codecraft-launcher"])?;
+        cargo_build(root, opts, &["codecraft", "codecraft-cli", "codecraft-launcher", MONITOR_PACKAGE])?;
     } else {
         eprintln!("layout only (binaries are built on Windows)");
     }
@@ -980,6 +1035,43 @@ mod tests {
     }
 
     #[test]
+    fn the_container_monitor_is_a_nested_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("app");
+        std::fs::write(&bin, "app").unwrap();
+        let monitor = dir.path().join("monitor");
+        std::fs::write(&monitor, "monitor").unwrap();
+        let icon = dir.path().join("icon.icns");
+        std::fs::write(&icon, "icns").unwrap();
+        let layout = write_app_bundle(&dir.path().join("payload"), Some(&bin), Some(&icon)).unwrap();
+        let helper = write_monitor_app(&layout.app, Some(&monitor)).unwrap();
+        assert!(helper.ends_with("CodeCraft.app/Contents/Helpers/Code Craft Containers.app"));
+        let exe = helper.join("Contents/MacOS/codecraft-containers");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "monitor");
+        assert_eq!(std::fs::read_to_string(helper.join("Contents/Resources/CodeCraft.icns")).unwrap(), "icns");
+        let plist = std::fs::read_to_string(helper.join("Contents/Info.plist")).unwrap();
+        for needle in [
+            "<string>codecraft-containers</string>",
+            "<string>dev.codecraft.CodeCraft.containers</string>",
+            "<key>CFBundleName</key>\n\t<string>Code Craft Containers</string>",
+        ] {
+            assert!(plist.contains(needle), "{needle} in {plist}");
+        }
+        assert!(!plist.contains("<string>codecraft</string>"));
+        // Where the IDE looks for it, relative to Contents/MacOS/codecraft.
+        assert_eq!(
+            layout.executable.parent().unwrap().join("../Helpers").join(MONITOR_APP).join("Contents/MacOS").join(MONITOR_EXECUTABLE).canonicalize().unwrap(),
+            exe.canonicalize().unwrap()
+        );
+        // Layout only (no binary) still writes the bundle skeleton; re-laying out replaces it.
+        let again = write_monitor_app(&layout.app, None).unwrap();
+        assert!(!again.join("Contents/MacOS/codecraft-containers").exists() && again.join("Contents/Info.plist").is_file());
+        // The bundle builds the monitor in the same cargo invocation as the app.
+        let o = Options::default();
+        assert!(cargo_build_cmd(&o, &["codecraft", MONITOR_PACKAGE]).args.contains(&MONITOR_PACKAGE.to_string()));
+    }
+
+    #[test]
     fn app_bundle_layout() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("fake-binary");
@@ -1025,7 +1117,7 @@ mod tests {
         std::fs::write(root.join("README.md"), "# hi").unwrap();
         let bins = dir.path().join("bins");
         std::fs::create_dir_all(&bins).unwrap();
-        for b in ["codecraft", "codecraft-cli", "codecraft-launcher"] {
+        for b in ["codecraft", "codecraft-cli", "codecraft-launcher", MONITOR_EXECUTABLE] {
             std::fs::write(bins.join(b), "bin").unwrap();
         }
         let out = dir.path().join("pkg");
@@ -1037,6 +1129,7 @@ mod tests {
         assert!(out.join("share/icons/hicolor/256x256/apps/dev.codecraft.CodeCraft.png").is_file());
         assert!(out.join("bin/codecraft").is_file());
         assert!(out.join("bin/codecraft-cli").is_file());
+        assert!(out.join("bin/codecraft-containers").is_file(), "the monitor beside the codecraft command");
         assert!(out.join("README.md").is_file());
         assert!(out.join("README.txt").is_file());
         // Dry run: no binaries.
@@ -1050,13 +1143,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bins = dir.path().join("bins");
         std::fs::create_dir_all(&bins).unwrap();
-        for b in ["codecraft.exe", "codecraft-cli.exe", "codecraft-launcher.exe"] {
+        for b in ["codecraft.exe", "codecraft-cli.exe", "codecraft-launcher.exe", "codecraft-containers.exe"] {
             std::fs::write(bins.join(b), "exe").unwrap();
         }
         let out = dir.path().join("win");
         write_windows_layout(&out, dir.path(), Some(&bins)).unwrap();
         assert!(out.join("codecraft.exe").is_file());
         assert!(out.join("codecraft-cli.exe").is_file());
+        assert!(out.join("codecraft-containers.exe").is_file());
         assert!(out.join("codecraft.png").is_file());
         let ico = std::fs::read(out.join("codecraft.ico")).unwrap();
         assert_eq!(&ico[..4], &[0, 0, 1, 0], "an icon file");
@@ -1077,6 +1171,12 @@ mod tests {
         assert!(p.contains("<key>CFBundleName</key>\n\t<string>Code Craft</string>"));
         assert!(p.contains("<key>NSHumanReadableCopyright</key>\n\t<string>Copyright (c) 2026 The CodeCraft contributors. MIT License.</string>"));
         assert!(desktop_entry().contains("\nName=Code Craft\n"));
+        // The IDE looks for the container monitor under these names (engine/src/docker.rs).
+        let docker = include_str!("../../crates/engine/src/docker.rs");
+        assert!(docker.contains(&format!("pub const MONITOR_BIN: &str = \"{MONITOR_EXECUTABLE}\";")));
+        assert!(docker.contains(&format!("pub const MONITOR_APP: &str = \"{MONITOR_APP}\";")));
+        let manifest = include_str!("../../apps/codecraft-containers/Cargo.toml");
+        assert!(manifest.contains(&format!("name = \"{MONITOR_PACKAGE}\"")) && manifest.contains(&format!("name = \"{MONITOR_EXECUTABLE}\"")));
     }
 
     #[test]
@@ -1103,13 +1203,14 @@ mod tests {
         std::fs::write(root.join("LICENSE"), "MIT License\n\nCopyright (c) 2026 X\n\nPermission is hereby granted.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\".\n").unwrap();
         let bins = dir.path().join("bins");
         std::fs::create_dir_all(&bins).unwrap();
-        for b in ["codecraft", "codecraft-cli", "codecraft-launcher"] {
+        for b in ["codecraft", "codecraft-cli", "codecraft-launcher", MONITOR_EXECUTABLE] {
             std::fs::write(bins.join(b), vec![0u8; 4000]).unwrap();
         }
         let out = dir.path().join("deb");
         write_deb_layout(&out, &root, Some(&bins)).unwrap();
         assert!(out.join("usr/bin/codecraft").is_file());
         assert!(out.join("usr/bin/codecraft-cli").is_file());
+        assert!(out.join("usr/bin/codecraft-containers").is_file());
         assert!(out.join("usr/share/applications/dev.codecraft.CodeCraft.desktop").is_file());
         assert!(out.join("usr/share/icons/hicolor/512x512/apps/dev.codecraft.CodeCraft.png").is_file());
         let copyright = std::fs::read_to_string(out.join("usr/share/doc/codecraft/copyright")).unwrap();

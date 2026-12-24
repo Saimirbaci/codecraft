@@ -156,6 +156,13 @@ fn toolbar(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
         if ui.button("⟳").on_hover_text("Refresh").clicked() {
             cmds.push(("docker.refresh", Value::Null));
         }
+        if ui
+            .button("Monitor")
+            .on_hover_text("Open Code Craft Containers: live stats, logs, volumes, the engine's disk guard, migration")
+            .clicked()
+        {
+            cmds.push(("docker.monitor.open", Value::Null));
+        }
         ui.menu_button("Prune", |ui| {
             for k in PruneKind::ALL {
                 if ui.button(k.label()).clicked() {

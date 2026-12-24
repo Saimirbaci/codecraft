@@ -1510,10 +1510,11 @@ impl MonitorApp {
                 });
             });
             if ui.add_enabled(!busy, egui::Button::new("Check What Would Be Migrated")).on_hover_text("A dry run: reads the source, changes nothing").clicked() {
-                let src = self.migration.source.clone();
-                self.migration = Migration::new(&src);
+                self.migration.restart();
                 self.migration.phase = Phase::Planning;
-                if let Err(e) = self.backend.migrate(migrate::args(&src, Phase::Planning, false)) {
+                let (stop, project) = self.migration.options();
+                let src = self.migration.source.clone();
+                if let Err(e) = self.backend.migrate(migrate::args(&src, Phase::Planning, stop, &project)) {
                     self.migration.messages.push((true, e));
                     self.migration.phase = Phase::Failed;
                 }
@@ -1524,6 +1525,16 @@ impl MonitorApp {
                     self.backend.cancel_migration();
                 }
             }
+        });
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Only Compose project");
+                ui.add(egui::TextEdit::singleline(&mut self.migration.project).hint_text("all").desired_width(160.0));
+            });
+            ui.checkbox(
+                &mut self.migration.stop_source,
+                "Stop source containers that use a volume being copied (they are stopped, never removed)",
+            );
         });
         if let Some(plan) = self.migration.plan.clone() {
             ui.separator();
@@ -1539,6 +1550,23 @@ impl MonitorApp {
             });
             if let Some(r) = &plan.refusal {
                 ui.label(RichText::new(format!("Cannot migrate: {r}")).color(theme.error));
+            }
+            if !plan.to_stop.is_empty() {
+                let names = plan.to_stop.iter().take(30).cloned().collect::<Vec<_>>().join(", ");
+                let hint = if self.migration.stop_source {
+                    format!("These running containers in {} will be stopped (not removed) for the copy: {names}", self.migration.source)
+                } else {
+                    format!(
+                        "{} running container(s) in {} use volumes to copy: {names}. Tick \"Stop source containers…\" \
+                         (or narrow to one project) and check again.",
+                        plan.to_stop.len(),
+                        self.migration.source
+                    )
+                };
+                ui.label(RichText::new(hint).color(theme.warning));
+            }
+            if self.migration.plan_outdated() {
+                ui.label(RichText::new("The options changed: check again before migrating.").color(theme.warning));
             }
             egui::ScrollArea::vertical().id_salt("plan").max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("plan-grid").striped(true).num_columns(5).spacing([14.0, 2.0]).show(ui, |ui| {
@@ -1563,7 +1591,6 @@ impl MonitorApp {
                 });
             });
             if matches!(self.migration.phase, Phase::Planned | Phase::Finished | Phase::Failed) && plan.ok {
-                ui.checkbox(&mut self.migration.stop_source, "Stop source containers that block a volume copy (stopped, never removed)");
                 let label = format!(
                     "I want to copy {} item(s) ({}) into the CodeCraft engine",
                     self.migration.work_items(),
@@ -1572,12 +1599,12 @@ impl MonitorApp {
                 ui.checkbox(&mut self.migration.confirmed, label);
                 if ui.add_enabled(self.migration.can_migrate(), egui::Button::new(RichText::new("Migrate Now").strong())).clicked() {
                     let src = self.migration.source.clone();
-                    let stop = self.migration.stop_source;
+                    let (stop, project) = self.migration.options();
                     self.migration.phase = Phase::Migrating;
                     self.migration.summary = None;
                     self.migration.finished = 0;
                     self.migration.failed = 0;
-                    if let Err(e) = self.backend.migrate(migrate::args(&src, Phase::Migrating, stop)) {
+                    if let Err(e) = self.backend.migrate(migrate::args(&src, Phase::Migrating, stop, &project)) {
                         self.migration.messages.push((true, e));
                         self.migration.phase = Phase::Failed;
                     }
@@ -1624,7 +1651,7 @@ impl MonitorApp {
                 ui.label("After you stop the old engine, give migrated containers their restart policies back:");
                 if ui.add_enabled(!busy, egui::Button::new("Restore Restart Policies")).clicked() {
                     self.migration.phase = Phase::Restoring;
-                    if let Err(e) = self.backend.migrate(migrate::args("", Phase::Restoring, false)) {
+                    if let Err(e) = self.backend.migrate(migrate::args("", Phase::Restoring, false, "")) {
                         self.migration.messages.push((true, e));
                         self.migration.phase = Phase::Failed;
                     }

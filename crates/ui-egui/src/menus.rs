@@ -59,6 +59,8 @@ pub(crate) const EXTRA: &[(&str, &str)] = &[
     ("File › New", "file.newFromTemplate"),
     // CodeCraft's own: the feedback overlay (also on the toolbar).
     ("Tools", "feedback.toggle"),
+    // Code Craft Containers (our container monitor window).
+    ("Tools › Services", "docker.monitor.open"),
     ("Help", "version.list"),
     // CodeCraft's own: Terminal Mode (a window of terminal and web panes).
     ("View › Appearance", "view.terminalMode"),
