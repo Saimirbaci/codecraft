@@ -426,6 +426,8 @@ fn cmd_doctor(paths: &EnginePaths) -> Result<(), String> {
     };
     check("libkrun", paths.lib_dir().join(krun).exists(), "run vm/scripts/build-libkrun.sh");
     check("libkrunfw (guest kernel)", paths.lib_dir().join(krunfw).exists(), "run vm/scripts/build-libkrun.sh");
+    let kernel_config = fs::read_to_string(paths.lib_dir().join(KERNEL_CONFIG_FILE)).ok();
+    println!("[info] {}", kernel_note(kernel_config.as_deref()));
     let vmm = sibling("codecraft-vmm", paths);
     check("codecraft-vmm", vmm.exists(), "run vm/scripts/install.sh");
     check("codecraft-engined", daemon_binary(paths).exists(), "run vm/scripts/install.sh");
@@ -453,6 +455,36 @@ fn cmd_doctor(paths: &EnginePaths) -> Result<(), String> {
     if ok { Ok(()) } else { Err("some checks failed".into()) }
 }
 
+/// Written next to libkrunfw by `vm/scripts/build-kernel.sh`: the guest kernel's `.config`.
+const KERNEL_CONFIG_FILE: &str = "libkrunfw-kernel.config";
+
+/// Which guest kernel is installed, from the `.config` that `build-kernel.sh` leaves in `lib/`
+/// (absent: the stock libkrunfw kernel).
+fn kernel_note(config: Option<&str>) -> String {
+    let has = |opt: &str| config.is_some_and(|c| c.lines().any(|l| l.trim() == format!("{opt}=y")));
+    match config {
+        None => "guest kernel: stock libkrunfw (no iptables matches, policy routing or WireGuard: \
+                 gluetun and kind need vm/scripts/build-kernel.sh)"
+            .to_string(),
+        Some(_) => {
+            let features: Vec<&str> = [
+                ("CONFIG_NFT_COMPAT", "iptables matches"),
+                ("CONFIG_IP_MULTIPLE_TABLES", "policy routing"),
+                ("CONFIG_WIREGUARD", "WireGuard"),
+                ("CONFIG_NFT_NUMGEN", "nftables numgen"),
+            ]
+            .iter()
+            .filter(|(opt, _)| has(opt))
+            .map(|(_, name)| *name)
+            .collect();
+            format!(
+                "guest kernel: CodeCraft build ({})",
+                if features.is_empty() { "no extras".into() } else { features.join(", ") }
+            )
+        }
+    }
+}
+
 fn cmd_reset(paths: &EnginePaths, yes: bool) -> Result<(), String> {
     if !yes {
         return Err("this deletes all images, containers and volumes of the engine; rerun with --yes".into());
@@ -476,4 +508,21 @@ fn cmd_config(paths: &EnginePaths) -> Result<(), String> {
     println!("# {}", paths.config_file().display());
     println!("{}", serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_note_names_the_kernel_and_its_extras() {
+        assert!(kernel_note(None).starts_with("guest kernel: stock libkrunfw"));
+        let custom =
+            "CONFIG_NFT_COMPAT=y\nCONFIG_IP_MULTIPLE_TABLES=y\n# CONFIG_WIREGUARD is not set\nCONFIG_NFT_NUMGEN=y\n";
+        assert_eq!(
+            kernel_note(Some(custom)),
+            "guest kernel: CodeCraft build (iptables matches, policy routing, nftables numgen)"
+        );
+        assert_eq!(kernel_note(Some("garbage")), "guest kernel: CodeCraft build (no extras)");
+    }
 }

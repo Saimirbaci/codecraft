@@ -165,6 +165,45 @@ fn containers_send_udp_to_the_host() {
     assert!(ok, "{text}");
     assert_eq!(text.trim(), "echo:hello", "reply to the container");
     assert!(seen >= 1);
+
+    // DNS to the gateway address is the engine's resolver (kind points its nodes there).
+    let (ok, text) = docker(&env, &["run", "--rm", "alpine", "nslookup", "host.docker.internal", "10.200.0.1"], None);
+    assert!(ok, "{text}");
+    assert!(text.contains("10.200.0.1"), "{text}");
+}
+
+/// With the CodeCraft guest kernel (`vm/scripts/build-kernel.sh`): policy routing, iptables
+/// matches through nft_compat and WireGuard, which gluetun and kind need. Opt-in with
+/// `CODECRAFT_ENGINE_E2E_KERNEL=1`; the stock libkrunfw kernel has none of them.
+#[test]
+fn codecraft_kernel_has_vpn_and_kubernetes_features() {
+    let Some(env) = env() else { return };
+    if std::env::var("CODECRAFT_ENGINE_E2E_KERNEL").ok().as_deref() != Some("1") {
+        eprintln!("skipping: set CODECRAFT_ENGINE_E2E_KERNEL=1 when the engine runs the CodeCraft kernel");
+        return;
+    }
+    let out = Command::new(&env.ccengine).args(["start", "--json"]).output().unwrap();
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stderr));
+    let script = "ip rule add fwmark 0xca6c table 200 && ip rule del fwmark 0xca6c table 200 \
+        && iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED -m comment --comment e2e -j ACCEPT \
+        && iptables -D OUTPUT -m conntrack --ctstate ESTABLISHED -m comment --comment e2e -j ACCEPT \
+        && ip link add e2ewg type wireguard && ip link del e2ewg && echo kernel-ok";
+    let (ok, text) = docker(
+        &env,
+        &[
+            "run",
+            "--rm",
+            "--cap-add",
+            "NET_ADMIN",
+            "alpine",
+            "sh",
+            "-c",
+            &format!("apk add -q iptables >/dev/null && {script}"),
+        ],
+        None,
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("kernel-ok"), "{text}");
 }
 
 /// Direct DNS to a public resolver over UDP (bypassing the engine's resolver). Needs the

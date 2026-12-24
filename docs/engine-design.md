@@ -146,6 +146,63 @@ dockerd's `host-gateway` is 10.200.0.1 too.
 Firewall backend: the libkrunfw kernel has no `xt_addrtype`, which dockerd's iptables backend
 requires, so dockerd runs with `firewall-backend: nftables` (supported since Docker 28).
 
+### Guest kernel: stock libkrunfw, or our build for VPN and Kubernetes workloads
+
+The stock libkrunfw 5.6.4 kernel (Linux 6.12.115, `config-libkrunfw_aarch64`) runs Docker,
+compose and ordinary images, but lacks what VPN and Kubernetes containers need (checked against
+its published config, then with the workloads, 2026-12-24):
+
+| Missing in the stock kernel | Who needs it | What happens |
+|---|---|---|
+| `NETFILTER_XTABLES`, `NFT_COMPAT` and the `xt_*` matches (conntrack, comment, mark, statistic, addrtype, multiport, …); legacy `IP_NF_IPTABLES`/`IP6_NF_IPTABLES` | gluetun's firewall; kube-proxy in iptables mode; any image that runs `iptables -m …` | gluetun exits at start: `iptables --append OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT: Extension conntrack revision 0 not supported`. kind's kube-proxy cannot program Services: CoreDNS never gets ready |
+| `IP_ADVANCED_ROUTER`/`IP_MULTIPLE_TABLES` (`ip rule`) | gluetun and wg-quick (fwmark routing), some CNIs | `ip rule`: `RTNETLINK answers: Not supported` |
+| `NFT_NUMGEN` | kube-proxy in nftables mode (`kubeProxyMode: nftables`) | `numgen random mod 1` rejected; Services do not work |
+| `WIREGUARD` | kernel WireGuard (gluetun falls back to wireguard-go on `/dev/net/tun`) | slower userspace tunnel |
+| `NF_CONNTRACK_MARK`, `NFT_TPROXY`, `NFT_SOCKET`, `NETFILTER_NETLINK_QUEUE`, `IP_SET`, `VXLAN`/`MACVLAN`/`IPVLAN` | `ct mark` rules, transparent proxies, kindnet's network policies (nfqueue), Calico/Flannel-style CNIs, macvlan networks | rule load or network create fails |
+
+Present and enough: `TUN` (`/dev/net/tun`), nftables with NAT/masquerade/redirect/fib/reject,
+`NF_CT_NETLINK`, cgroup v2 with cpu/cpuset/io/memory/pids (kind's systemd and kubelet run fine),
+`/dev/kmsg`, overlayfs, IPv6, bridge + `br_netfilter`, veth, user namespaces, seccomp, BPF.
+
+`vm/scripts/build-kernel.sh` builds libkrunfw with the same kernel tree and config plus
+`vm/scripts/kernel/libkrunfw-5.6.4-codecraft.config` (everything in the table), and installs it
+into `lib/` (keeping the stock library as `libkrunfw.5.dylib.stock`). It compiles the kernel in
+an Alpine container on the engine itself (or any Docker): 11.5 min on 2 vCPUs under heavy host
+load, a ~1.6 GB build volume removed afterwards, ~40 s to re-run with `KEEP_BUILD=1`; libkrunfw's
+`bin2cbundle.py` turns the Image into `kernel.c`, which the host compiler links into the
+library, as `build-libkrun.sh` does with the release's pre-built bundle. The result is the same
+size (24.6 MB vs 25.0 MB), boots as fast (0.39–0.70 s to Docker ready) and needs no engine
+change: the agent and system image are the same for both kernels. Licensing is unchanged
+(GPL-2.0 kernel in an LGPL-2.1 library): shipping it means shipping the libkrun kernel tarball
+URL, libkrunfw's config and our additions file, which are all in this repository or public.
+`ccengine doctor` says which kernel is installed (`lib/libkrunfw-kernel.config` is the built
+kernel's `.config`). Making it the default would mean publishing the built library (or
+`kernel.c`) with the engine rather than building it on each machine.
+
+Verified with our kernel (2026-12-24, 2 vCPU / 2 GiB guest):
+- **gluetun** (`qmcgaw/gluetun`, `--cap-add NET_ADMIN --device /dev/net/tun`, custom WireGuard
+  provider) against a WireGuard server in another container whose UDP port was published on the
+  host, with gluetun's endpoint at `host.docker.internal` (10.200.0.1): so the tunnel ran over
+  UDP egress → host → UDP port forward → container. Firewall enabled, kernel WireGuard, MTU
+  discovery (1440), DNS over TLS, public-IP check and health check `healthy`; a container in
+  `--network container:glu` reached the internet through the tunnel (50 MB download in ~3 s,
+  ~2 s without the tunnel). With the stock kernel gluetun stops at its firewall setup.
+- **kind** v0.33.0 with `kindest/node:v1.36.1` (`DOCKER_HOST` pointing at the engine): cluster
+  ready in 15–16 s, all kube-system pods ready, both kube-proxy modes (iptables, nftables), a
+  pod pulling `nginx:alpine`, a ClusterIP Service reached by name from another pod, pod egress
+  over TCP and direct UDP DNS. With the stock kernel the control plane comes up but kube-proxy
+  fails in both modes (CoreDNS never ready).
+
+Two engine fixes this needed, independent of the kernel: dockerd refuses `docker network create
+--ipv6` (kind's network) without IPv6 forwarding, so the agent sets
+`net.ipv6.conf.{all,default}.forwarding=1`; and kind points its nodes' `resolv.conf` at the
+gateway (10.200.0.1) expecting Docker's embedded DNS behind it, which it looks for only in
+iptables rules (dockerd's nftables backend puts them in nftables), so the agent's ruleset sends
+DNS to 10.200.0.1:53 (UDP and TCP) to its own resolver. The agent also raises
+`fs.inotify.max_user_instances` (128 → 8192), `max_user_watches` (→ 524288) and
+`vm.max_map_count` (65530 → 262144), as Docker Desktop and OrbStack do, for Kubernetes nodes,
+file watchers and Elasticsearch.
+
 ### The vsock protocol and half-close
 
 libkrun bridges a guest vsock port to a host unix socket. Finding: when the host side
@@ -435,6 +492,10 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
 - The keychain credential helper installed by `install-cli` is a new binary: macOS asks once for
   keychain access to credentials saved by OrbStack's/Docker's helper (a pull through it blocks
   until that dialog is answered).
-- No GUI; no Kubernetes; no Linux "machines".
+- No GUI; no built-in Kubernetes (kind works with our kernel, see "Guest kernel"); no Linux
+  "machines".
+- gluetun, kind and other iptables/policy-routing workloads need `vm/scripts/build-kernel.sh`;
+  the stock libkrunfw kernel cannot run them. Not tested: OpenVPN in gluetun (same TUN + UDP
+  path as WireGuard), multi-node kind.
 - Proxies (`HTTP_PROXY`) of the host are not applied to the guest (corporate proxy setups).
 - Signing/notarization of `codecraft-vmm` for distribution (ad-hoc signing works locally).

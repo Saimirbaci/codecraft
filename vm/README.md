@@ -36,6 +36,21 @@ ccengine install-cli --register-plugins  # adds ~/.codecraft/engine/cli-plugins 
 
 `docker-compose` (standalone, in `bin/`) works without registering plugins.
 
+### VPN containers and Kubernetes (gluetun, kind)
+
+The stock guest kernel has no iptables matches, policy routing or WireGuard, which gluetun and
+kind's kube-proxy need. Build the engine's own kernel once (~12 min, uses the running engine to
+compile it; the stock library is kept as `lib/libkrunfw.5.dylib.stock`):
+
+```sh
+ccengine start && vm/scripts/build-kernel.sh && ccengine shutdown && ccengine start
+ccengine doctor        # [info] guest kernel: CodeCraft build (iptables matches, policy routing, WireGuard, ...)
+```
+
+Then `docker run --cap-add NET_ADMIN --device /dev/net/tun qmcgaw/gluetun …` and
+`kind create cluster` work against the engine. What is missing and why: `../docs/engine-design.md`,
+"Guest kernel".
+
 ## Linux
 
 Same engine on KVM. Install libkrun and libkrunfw from your distribution (Fedora:
@@ -136,6 +151,9 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
   CARGO_TARGET_DIR=target cargo clippy --target aarch64-unknown-linux-musl --all-targets  # Linux code paths
 scripts/install.sh && CODECRAFT_ENGINE_E2E=1 CARGO_TARGET_DIR=target cargo test -p ccengine --test e2e
 ```
+
+E2E extras: `CODECRAFT_ENGINE_E2E_INTERNET=1` (direct DNS to 1.1.1.1 over UDP),
+`CODECRAFT_ENGINE_E2E_KERNEL=1` (the engine runs the kernel from `scripts/build-kernel.sh`).
 
 Rules as in the IDE (`../AGENTS.md`): no `unwrap`/`expect`/`panic` outside tests; `unsafe` only in
 `vmm/src/ffi.rs`, `guest/src/sys.rs` and `daemon/src/sys.rs`, each block with a `SAFETY` comment;
