@@ -147,7 +147,7 @@ fn connect_udp(mut conn: UnixStream, addr: &str) {
     match socket {
         Ok(socket) => {
             if wire::write_json(&mut conn, &Response::ok()).is_ok() {
-                let _ = udp::relay_guest(conn, socket);
+                let _ = udp::relay_connected(conn, socket);
             }
         }
         Err(e) => {
@@ -334,6 +334,15 @@ fn info(agent: &Agent) -> serde_json::Value {
         "data_disk_used_kib": disk.map(|d| d.1),
         "dockerd_pid": agent.dockerd_pid.load(Ordering::Relaxed),
         "dockerd_restarts": agent.dockerd_restarts.load(Ordering::Relaxed),
+        "udp_egress": crate::egress::udp_stats().map(|s| serde_json::json!({
+            "flows": s.flows,
+            "flows_opened": s.flows_opened,
+            "flows_refused": s.flows_refused,
+            "flows_evicted": s.flows_evicted,
+            "datagrams_out": s.datagrams_out,
+            "datagrams_in": s.datagrams_in,
+            "dropped": s.dropped,
+        })),
     })
 }
 

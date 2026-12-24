@@ -1,21 +1,101 @@
 //! Outbound networking for the guest and its containers, carried to the host over vsock:
 //! - a transparent TCP proxy (nftables redirects outbound TCP to it; it recovers the original
 //!   destination with `SO_ORIGINAL_DST` and asks the host daemon to connect there);
-//! - a DNS server on `GUEST_IP:53` (UDP and TCP) that forwards each query to the host daemon.
+//! - a DNS server on `GUEST_IP:53` (UDP and TCP) that forwards each query to the host daemon;
+//! - outbound UDP: the uplink is a TUN device; the datagrams routed to it are carried to the host
+//!   one flow per vsock connection ([`codecraft_engine_proto::udp_egress`]).
 
+use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use codecraft_engine_proto::splice::splice;
+use codecraft_engine_proto::udp_egress::{self, Limits, UdpEgress};
 use codecraft_engine_proto::wire::{self, EGRESS_PROXY_PORT, GUEST_IP, HOST_PORT, Request, Target};
 
 use crate::sys;
 
 const MAX_DNS_IN_FLIGHT: usize = 256;
+
+type Connector = fn(SocketAddrV4) -> std::io::Result<UnixStream>;
+type Egress = UdpEgress<UnixStream, Connector, File>;
+
+/// The UDP flow table, once the TUN uplink is up (for `info`).
+static UDP: OnceLock<Arc<Egress>> = OnceLock::new();
+
+/// Creates the TUN uplink. `None` (logged) if the kernel or `/dev/net/tun` does not allow it; the
+/// uplink is then a dummy interface and UDP other than DNS stays inside the VM.
+pub fn open_uplink() -> Option<File> {
+    match sys::tun_open(crate::setup::UPLINK) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("codecraft-guest: no TUN uplink ({e}); outbound UDP other than DNS is disabled");
+            None
+        }
+    }
+}
+
+/// Serves outbound UDP from the TUN uplink on background threads: one reads packets, one sweeps
+/// idle flows every second.
+pub fn start_udp(tun: File) -> Result<(), String> {
+    let reader = tun.try_clone().map_err(|e| format!("tun: {e}"))?;
+    let egress: Arc<Egress> = Arc::new(UdpEgress::new(connect_udp as Connector, Arc::new(tun), Limits::default()));
+    let _ = UDP.set(Arc::clone(&egress));
+    let sweeper = Arc::clone(&egress);
+    spawn("udp-egress-sweep", move || {
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            sweeper.sweep();
+        }
+    });
+    spawn("udp-egress", move || read_uplink(reader, &egress));
+    Ok(())
+}
+
+fn read_uplink(mut tun: File, egress: &Egress) {
+    let mut buf = vec![0u8; 65_536];
+    let mut errors = 0u32;
+    loop {
+        match tun.read(&mut buf) {
+            Ok(n) => {
+                errors = 0;
+                if let Some(packet) = buf.get(..n) {
+                    egress.handle_packet(packet);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                // Not expected while the agent holds the device; back off instead of spinning.
+                errors = errors.saturating_add(1);
+                if errors == 1 {
+                    eprintln!("codecraft-guest: udp egress: {e}");
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Opens one UDP flow to `dst` through the host daemon.
+fn connect_udp(dst: SocketAddrV4) -> std::io::Result<UnixStream> {
+    let mut v = sys::vsock_connect_host(HOST_PORT)?;
+    // The uplink reader writes on this connection: a stalled host must not stall every flow.
+    v.set_write_timeout(Some(Duration::from_secs(1)))?;
+    v.set_read_timeout(Some(Duration::from_secs(5)))?;
+    wire::call(&mut v, &Request::Connect { target: Target::Udp(dst.to_string()) })?;
+    v.set_read_timeout(None)?;
+    Ok(v)
+}
+
+/// Counters of the UDP egress, if it runs.
+pub fn udp_stats() -> Option<udp_egress::Stats> {
+    UDP.get().map(|e| e.stats())
+}
 
 /// Starts the egress proxy and the DNS server on background threads.
 pub fn start() -> Result<(), String> {

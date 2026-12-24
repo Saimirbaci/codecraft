@@ -20,7 +20,7 @@ tests pass on Linux, but the VM has not been booted on a KVM host yet. Windows b
         └──────────────┬──────────────────────┘
                  codecraft-engined  (daemon, 4 MB RSS, 0 % CPU idle)
                  │  starts on demand / idle-stops        ▲ run/host.sock
-                 │  run/agent.sock (vsock 1024)          │ (vsock 1025: guest egress TCP + DNS)
+                 │  run/agent.sock (vsock 1024)          │ (vsock 1025: guest egress TCP, UDP + DNS)
                  ▼                                       │
             codecraft-vmm  ── libkrun (HVF on macOS, KVM on Linux), one process = the VM
                  │ virtio-blk: system.img (/), data.img (/var/lib/docker)
@@ -96,13 +96,44 @@ container-to-container traffic (`172.17.x`) went to the host and timed out, and 
 listening on `:80` was exposed on the host's `*:80` on all interfaces. Connected-UDP DNS
 (Go, busybox `nslookup`) also failed through TSI.
 
-So the runtime VM has no TSI and no virtio-net. The guest has a dummy uplink `cc0` (10.200.0.2/24,
-default route via 10.200.0.1). nftables redirects outbound TCP (from the guest and, via
-`fib daddr oif "cc0"`, from containers) to the agent's transparent proxy on :15001, which reads
-the original destination (`SO_ORIGINAL_DST`) and asks the daemon over vsock to connect there.
-Non-TCP traffic to the uplink is rejected so it fails fast. Container bridge networking, ICC and
-compose service DNS stay entirely inside the guest kernel. A user-space TCP/IP stack (gvproxy,
-passt, slirp) was not needed: the guest kernel terminates TCP and we only splice streams.
+So the runtime VM has no TSI and no virtio-net. The guest's uplink `cc0` (10.200.0.2/24, default
+route via 10.200.0.1) is a TUN device the agent holds open. nftables redirects outbound TCP (from
+the guest and, via `fib daddr oif "cc0"`, from containers) to the agent's transparent proxy on
+:15001 before it reaches `cc0`; the proxy reads the original destination (`SO_ORIGINAL_DST`) and
+asks the daemon over vsock to connect there. ICMP to the uplink is rejected so it fails fast.
+Container bridge networking, ICC and compose service DNS stay entirely inside the guest kernel. A
+user-space TCP/IP stack (gvproxy, passt, slirp) was not needed: the guest kernel terminates TCP
+and we only splice streams.
+
+Outbound UDP (2026-12-24; before, only DNS left the VM): the UDP datagrams the guest kernel routes
+to `cc0` (after Docker's masquerade, so their source is 10.200.0.2) are read by the agent from the
+TUN device as IPv4 packets (`proto/src/packet.rs`, `proto/src/udp_egress.rs`). Each flow (source
+address:port, destination address:port) gets one vsock connection to the daemon opened with
+`connect udp <dst>`, carrying one datagram per `Data` frame both ways, the same framing as a
+published UDP port in the other direction (`proto/src/udp.rs`). The daemon sends from a host UDP
+socket connected to the destination (256 KiB buffers: macOS otherwise refuses datagrams over
+9216 bytes) and returns the replies; the agent writes each reply into the TUN device as an IPv4
+packet from the destination to the flow's source (checksums computed), conntrack reverses the
+masquerade and the kernel delivers it to the container. The TUN MTU is 65535, so datagrams up to
+64 KiB reach the agent whole. Why TUN and not nftables TPROXY: the libkrunfw 5.6.4 kernel has
+neither `NFT_TPROXY`/`NF_TPROXY_IPV4` nor `NFT_SOCKET`, and a UDP `redirect` loses the original
+destination (`SO_ORIGINAL_DST` is TCP/SCTP only); `CONFIG_TUN=y` is there. If `/dev/net/tun`
+cannot be opened the agent falls back to a dummy uplink and rejects UDP as before.
+Bounds and policy: at most 1024 flows in the guest (the least recently used is closed to make
+room) and 2048 on the host; a flow is closed after 30 s without traffic, or 180 s once it carried
+two or more datagrams each way (VPN tunnels with a 25 s keepalive keep theirs). A destination the
+daemon refuses (`network_egress: false`; 10.200.0.1 with `host_loopback_access: false`) is
+answered by the agent with ICMP "administratively prohibited" for 5 s, so the application gets
+`EHOSTUNREACH` at once (0.6 ms) instead of a timeout. Broadcast and multicast are not forwarded.
+A flow's host socket is connected, so only the destination's replies come back (like a
+port-restricted NAT); peer-to-peer protocols that expect replies from other addresses (STUN
+hole punching) do not work. Counters are in `ccengine info` (`udp_egress`).
+Measured (M2 Max, host load average 45–57, 2 vCPU guest; `python:3-alpine` client in a
+container to a Python echo server on the host's loopback via `host.docker.internal`): round trip
+of a 64-byte datagram p50 104–119 µs, p90 137–173 µs; 20 000 × 1200-byte datagrams echoed with 64
+in flight: 510–560 Mbit/s each way (175 Mbit/s in a run while the host was busier); a 60 000-byte
+datagram round-trips whole. Internet: DNS to 1.1.1.1:53 directly 19–25 ms (18–21 ms from the
+host itself), an NTP query to time.cloudflare.com 52 ms.
 
 DNS: the guest's resolver is the agent on 10.200.0.2:53 (UDP and TCP); every query goes to the
 daemon, which answers A queries with the host's own resolver (`getaddrinfo`: VPN split DNS,
@@ -251,8 +282,8 @@ asynchronous RELEASE) inside libkrun; see Known gaps.
 
 ### Sandbox policy
 
-`network_egress: false` makes the VM offline: outbound TCP is refused by the daemon and DNS only
-resolves the host names (image pulls fail too; pre-pull first). `host_loopback_access: false`
+`network_egress: false` makes the VM offline: outbound TCP and UDP are refused by the daemon and
+DNS only resolves the host names (image pulls fail too; pre-pull first). `host_loopback_access: false`
 stops containers from reaching host services through `host.docker.internal`. Both are enforced on
 the host side, where the guest cannot change them. Shares can be narrowed or made read-only.
 
@@ -384,7 +415,10 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
 
 ## 7. Known gaps
 
-- IPv6 egress; UDP egress other than DNS (QUIC falls back to TCP). (UDP *publishing* works.)
+- IPv6 egress (the uplink is IPv4 only; IPv6 *inside* the VM works: `docker network create
+  --ipv6`). ICMP egress (`ping` to the internet fails at once). UDP egress works per flow through
+  a connected host socket, so replies from other addresses than the destination (STUN hole
+  punching, some P2P) are not delivered.
 - Small-file I/O on bind mounts is still 2–3× slower than OrbStack (see File sharing): libkrun's
   virtio-fs answers every request synchronously on one thread per share, and waking an idle vCPU
   costs a host thread wakeup. The FLUSH round trip is gone (patch); halt polling helps but costs

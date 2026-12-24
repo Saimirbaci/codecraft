@@ -2,6 +2,9 @@
 //! [`HOST_PORT`](codecraft_engine_proto::wire::HOST_PORT)):
 //! - `connect tcp`: outbound TCP of the guest and its containers. The gateway address
 //!   (`host.docker.internal`) maps to the host's loopback.
+//! - `connect udp`: one outbound UDP flow of the guest or a container (the guest side is
+//!   [`codecraft_engine_proto::udp_egress`]): datagrams go out of a host socket connected to the
+//!   destination, replies come back as frames. Same address mapping and policy as TCP.
 //! - `dns`: A queries resolved with the host's resolver (`getaddrinfo`: VPN split DNS,
 //!   `/etc/hosts`, mDNS all work like for host apps), AAAA answered empty (IPv4-only uplink),
 //!   anything else forwarded to the host's upstream nameservers.
@@ -10,15 +13,23 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use codecraft_engine_proto::dns::{self, DnsError};
 use codecraft_engine_proto::splice::splice;
+use codecraft_engine_proto::udp;
 use codecraft_engine_proto::wire::{self, GATEWAY_IP, Request, Response, Target};
 
 use crate::engine::Engine;
 use crate::log;
+
+/// Outbound UDP flows served at once (the guest keeps at most 1024; this guards the host if a
+/// guest misbehaves).
+pub const MAX_UDP_FLOWS: usize = 2048;
+/// Socket buffers of an outbound UDP flow: room for a 64 KiB datagram and a burst behind it.
+const UDP_SOCKET_BUFFER: usize = 256 * 1024;
 
 /// Names that resolve to the host.
 const HOST_NAMES: &[&str] = &["host.docker.internal", "gateway.docker.internal", "host.codecraft.internal"];
@@ -32,6 +43,7 @@ pub fn start(engine: Arc<Engine>) -> io::Result<()> {
         upstreams: upstream_nameservers(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default()),
         egress: engine.config.network_egress,
         host_loopback: engine.config.host_loopback_access,
+        udp_flows: AtomicUsize::new(0),
     });
     thread::Builder::new().name("host-services".into()).spawn(move || {
         for conn in listener.incoming() {
@@ -50,6 +62,8 @@ pub struct Policy {
     pub egress: bool,
     /// The host's loopback through the gateway address.
     pub host_loopback: bool,
+    /// Outbound UDP flows open now.
+    pub udp_flows: AtomicUsize,
 }
 
 impl Policy {
@@ -77,6 +91,22 @@ fn handle(mut conn: UnixStream, policy: &Policy) {
                 let _ = wire::write_json(&mut conn, &Response::err(format!("{addr}: {e}")));
             }
         },
+        Request::Connect { target: Target::Udp(addr) } => {
+            let Some(_slot) = FlowSlot::take(&policy.udp_flows) else {
+                let _ = wire::write_json(&mut conn, &Response::err(format!("{addr}: too many UDP flows")));
+                return;
+            };
+            match udp_out(&addr, policy) {
+                Ok(socket) => {
+                    if wire::write_json(&mut conn, &Response::ok()).is_ok() {
+                        let _ = udp::relay_connected(conn, socket);
+                    }
+                }
+                Err(e) => {
+                    let _ = wire::write_json(&mut conn, &Response::err(format!("{addr}: {e}")));
+                }
+            }
+        }
         Request::Dns { query } => {
             let answer = wire::hex_decode(&query)
                 .and_then(|q| {
@@ -117,6 +147,44 @@ fn connect_out(addr: &str, policy: &Policy) -> io::Result<TcpStream> {
     let s = TcpStream::connect_timeout(&dst, Duration::from_secs(15))?;
     let _ = s.set_nodelay(true);
     Ok(s)
+}
+
+/// A UDP socket connected to the mapped destination, if the policy allows it.
+pub fn udp_out(addr: &str, policy: &Policy) -> io::Result<UdpSocket> {
+    let dst = map_destination(addr)?;
+    if !policy.allows(&dst) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "blocked by the engine's network policy"));
+    }
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    if let Err(e) = crate::sys::set_socket_buffers(&socket, UDP_SOCKET_BUFFER) {
+        log!("udp egress: cannot raise socket buffers: {e}");
+    }
+    socket.connect(dst)?;
+    Ok(socket)
+}
+
+/// One of [`MAX_UDP_FLOWS`]; given back on drop.
+struct FlowSlot<'a>(&'a AtomicUsize);
+
+impl<'a> FlowSlot<'a> {
+    fn take(count: &'a AtomicUsize) -> Option<Self> {
+        let mut n = count.load(Ordering::SeqCst);
+        loop {
+            if n >= MAX_UDP_FLOWS {
+                return None;
+            }
+            match count.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(count)),
+                Err(current) => n = current,
+            }
+        }
+    }
+}
+
+impl Drop for FlowSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn system_lookup(name: &str) -> io::Result<Vec<Ipv4Addr>> {
@@ -261,10 +329,10 @@ mod tests {
 
     #[test]
     fn offline_policy_blocks_egress_but_keeps_host_names() {
-        let p = Policy { upstreams: vec![], egress: false, host_loopback: true };
+        let p = Policy { upstreams: vec![], egress: false, host_loopback: true, udp_flows: AtomicUsize::new(0) };
         assert!(p.allows(&"127.0.0.1:80".parse().unwrap()));
         assert!(!p.allows(&"1.2.3.4:443".parse().unwrap()));
-        let closed = Policy { upstreams: vec![], egress: true, host_loopback: false };
+        let closed = Policy { upstreams: vec![], egress: true, host_loopback: false, udp_flows: AtomicUsize::new(0) };
         assert!(!closed.allows(&map_destination("10.200.0.1:5432").unwrap()));
         assert!(closed.allows(&"1.2.3.4:443".parse().unwrap()));
         let q = dns::build_query(1, "host.docker.internal", dns::TYPE_A);
@@ -273,6 +341,46 @@ mod tests {
         assert_eq!(dns::rcode_of(&resolve_offline(&q).unwrap()), Some(dns::RCODE_NXDOMAIN));
         let mx = dns::build_query(3, "example.com", 15);
         assert_eq!(dns::rcode_of(&resolve_offline(&mx).unwrap()), Some(dns::RCODE_REFUSED));
+    }
+
+    #[test]
+    fn udp_flows_follow_the_policy_and_relay_datagrams() {
+        use codecraft_engine_proto::wire::FrameKind;
+        let offline = Policy { upstreams: vec![], egress: false, host_loopback: false, udp_flows: AtomicUsize::new(0) };
+        let e = udp_out("1.2.3.4:53", &offline).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(udp_out("10.200.0.1:53", &offline).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(udp_out("nonsense", &offline).is_err());
+
+        // A host service on loopback, reached through the gateway address.
+        let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = echo.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = echo.recv_from(&mut buf) {
+                let _ = echo.send_to(&buf[..n], from);
+            }
+        });
+        let open = Policy { upstreams: vec![], egress: false, host_loopback: true, udp_flows: AtomicUsize::new(0) };
+        let socket = udp_out(&format!("10.200.0.1:{port}"), &open).unwrap();
+        let (mut guest, host) = UnixStream::pair().unwrap();
+        let relay = thread::spawn(move || udp::relay_connected(host, socket));
+        wire::write_frame(&mut guest, FrameKind::Data, b"ping").unwrap();
+        let mut payload = Vec::new();
+        assert_eq!(wire::read_frame(&mut guest, &mut payload).unwrap(), Some(FrameKind::Data));
+        assert_eq!(payload, b"ping");
+        drop(guest);
+        assert_eq!(relay.join().unwrap().unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn udp_flow_slots_are_bounded() {
+        let count = AtomicUsize::new(MAX_UDP_FLOWS - 1);
+        let slot = FlowSlot::take(&count).unwrap();
+        assert!(FlowSlot::take(&count).is_none());
+        drop(slot);
+        assert_eq!(count.load(Ordering::SeqCst), MAX_UDP_FLOWS - 1);
+        assert!(FlowSlot::take(&count).is_some());
     }
 
     #[test]

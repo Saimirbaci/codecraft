@@ -1,5 +1,5 @@
 //! The guest agent's only `unsafe` code: Linux syscalls std does not wrap (vsock sockets,
-//! `SO_ORIGINAL_DST`, pseudo-terminals, signals, `SO_LINGER`).
+//! `SO_ORIGINAL_DST`, pseudo-terminals, signals, `SO_LINGER`, the TUN uplink).
 //!
 //! vsock connections are returned as `UnixStream`: std's `UnixStream` only uses generic socket
 //! syscalls (`read`, `write`, `shutdown`, `dup`) on its fd, which behave the same for `AF_VSOCK`.
@@ -15,6 +15,19 @@ use std::os::unix::net::UnixStream;
 pub const VMADDR_CID_HOST: u32 = 2;
 const VMADDR_CID_ANY: u32 = u32::MAX;
 const SO_ORIGINAL_DST: libc::c_int = 80;
+/// `_IOW('T', 202, int)` from `<linux/if_tun.h>`.
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const IFF_TUN: libc::c_short = 0x0001;
+const IFF_NO_PI: libc::c_short = 0x1000;
+
+/// `struct ifreq` as `TUNSETIFF` reads it: the name, then the flags at the start of the union
+/// (40 bytes in all on 64-bit Linux).
+#[repr(C)]
+struct IfReqFlags {
+    name: [u8; 16],
+    flags: libc::c_short,
+    _pad: [u8; 22],
+}
 
 fn cvt(rc: libc::c_int) -> io::Result<libc::c_int> {
     if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc) }
@@ -101,6 +114,22 @@ pub fn original_dst(stream: &TcpStream) -> io::Result<SocketAddrV4> {
     })?;
     let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
     Ok(SocketAddrV4::new(ip, u16::from_be(addr.sin_port)))
+}
+
+/// Creates the TUN interface `name` (layer 3, no packet-info header) and returns its queue: each
+/// `read` is one IPv4/IPv6 packet routed to the interface, each `write` one packet received from
+/// it. The interface exists as long as the file is open.
+pub fn tun_open(name: &str) -> io::Result<std::fs::File> {
+    let mut req = IfReqFlags { name: [0; 16], flags: IFF_TUN | IFF_NO_PI, _pad: [0; 22] };
+    let bytes = name.as_bytes();
+    // Leave room for the terminating NUL.
+    let slot = req.name.get_mut(..bytes.len()).filter(|_| bytes.len() < 16);
+    let Some(slot) = slot else { return Err(io::Error::from(io::ErrorKind::InvalidInput)) };
+    slot.copy_from_slice(bytes);
+    let file = std::fs::OpenOptions::new().read(true).write(true).open("/dev/net/tun")?;
+    // SAFETY: TUNSETIFF reads (and may update) a `struct ifreq`; `req` has its layout and size.
+    cvt(unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &raw mut req) })?;
+    Ok(file)
 }
 
 /// Makes `close()` send a RST, so a refused upstream looks refused to the client.

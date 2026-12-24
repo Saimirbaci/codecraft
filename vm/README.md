@@ -97,7 +97,10 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
   host port already used by another program (OrbStack, Docker Desktop, a dev server) fails the
   start like Docker: `Bind for 127.0.0.1:8080 failed: port is already allocated`.
 - Bind mounts work for paths under the shares, at the same paths as on the host.
-- `host.docker.internal` reaches services on the host's loopback.
+- `host.docker.internal` reaches services on the host's loopback (TCP and UDP).
+- Outbound TCP and UDP (DNS to any resolver, NTP, QUIC, WireGuard/OpenVPN over UDP) leave
+  through the host, so the host's VPN and firewall apply. IPv4 only; no ICMP (`ping`) to the
+  outside.
 - Sandboxing agents: `"network_egress": false` makes the VM offline (pre-pull images first);
   `"host_loopback_access": false` hides host services; narrow `shares` or make them read-only.
 - `dockerd` is merged into dockerd's `daemon.json`.
@@ -107,13 +110,14 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
 ```text
 docker / compose / IDE ──► docker.sock ─┐
 ccengine ────────────────► engine.sock ─┤ codecraft-engined ──vsock──► codecraft-guest ─► dockerd
-                                        │   ports, egress, DNS, idle stop      (in the VM)
+                                        │   ports, TCP/UDP egress, DNS,        (in the VM)
+                                        │   idle stop
                                         └─► codecraft-vmm (libkrun: HVF/KVM) = the VM
 ```
 
 | Crate | Binary | |
 |---|---|---|
-| `crates/proto` | — | paths, config, wire/control protocols, splice, DNS, HTTP |
+| `crates/proto` | — | paths, config, wire/control protocols, splice, UDP forwarding and egress, DNS, HTTP |
 | `crates/vmm` | `codecraft-vmm` | `Hypervisor` trait, libkrun backend (dlopen) |
 | `crates/daemon` | `codecraft-engined` | sockets, VM lifecycle, provisioning, ports, egress/DNS |
 | `crates/guest` | `codecraft-guest` | in-VM agent (static musl) |

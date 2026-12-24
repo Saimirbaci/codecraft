@@ -10,7 +10,8 @@
 //!   host over vsock.
 //!
 //! This crate holds what they share: [`paths`], [`config`], the host/guest [`wire`] protocol,
-//! the daemon [`control`] protocol, which [`host`]s are supported, the stream [`splice`], [`udp`] port forwarding, a tiny [`dns`] codec and a tiny
+//! the daemon [`control`] protocol, which [`host`]s are supported, the stream [`splice`], [`udp`] port forwarding and
+//! outbound UDP ([`udp_egress`], [`packet`]), a tiny [`dns`] codec and a tiny
 //! [`http`] client for the Docker Engine API. Everything here is plain `std` and is unit tested
 //! without a VM.
 
@@ -20,9 +21,11 @@ pub mod control;
 pub mod dns;
 pub mod host;
 pub mod http;
+pub mod packet;
 pub mod paths;
 pub mod splice;
 pub mod udp;
+pub mod udp_egress;
 pub mod wire;
 
 /// Version of the engine (all binaries share it).

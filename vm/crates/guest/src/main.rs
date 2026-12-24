@@ -3,7 +3,7 @@
 //! The VM boots `/sbin/codecraft-boot` (from the system image), which mounts the engine's guest
 //! directory at `/opt/codecraft` and execs `codecraft-guest init`. The agent then:
 //! 1. mounts tmpfs, the data disk (`/var/lib/docker`) and the host shares;
-//! 2. brings up the uplink, the nftables egress redirect and DNS;
+//! 2. brings up the uplink (a TUN device for outbound UDP), the nftables egress redirect and DNS;
 //! 3. serves the host on vsock port 1024 (Docker API, port forwards, exec, shutdown);
 //! 4. runs dockerd and restarts it if it dies.
 //!
@@ -80,11 +80,17 @@ fn init() -> ExitCode {
     let setup = std::thread::Builder::new().name("setup".into()).spawn(move || {
         let t = std::time::Instant::now();
         let shares = std::thread::spawn(move || setup::shares(&boot));
-        if let Err(e) = setup::network() {
+        let tun = egress::open_uplink();
+        if let Err(e) = setup::network(tun.is_some()) {
             eprintln!("codecraft-guest: network: {e}");
         }
         if let Err(e) = egress::start() {
             eprintln!("codecraft-guest: egress: {e}");
+        }
+        if let Some(tun) = tun
+            && let Err(e) = egress::start_udp(tun)
+        {
+            eprintln!("codecraft-guest: udp egress: {e}");
         }
         let _ = shares.join();
         eprintln!("codecraft-guest: shares and network ready in {} ms", t.elapsed().as_millis());

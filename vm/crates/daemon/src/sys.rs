@@ -1,8 +1,10 @@
-//! The daemon's only `unsafe` code: process liveness/signals and waiting for SIGTERM/SIGINT.
+//! The daemon's only `unsafe` code: process liveness/signals, waiting for SIGTERM/SIGINT and a
+//! socket buffer size.
 #![allow(unsafe_code)]
 
 use std::io;
 use std::mem;
+use std::os::fd::AsRawFd;
 
 /// Whether a process with `pid` exists (it may belong to another user).
 pub fn process_alive(pid: u32) -> bool {
@@ -60,5 +62,45 @@ pub fn wait_for_termination() -> libc::c_int {
         if rc == 0 && sig != libc::SIGHUP {
             return sig;
         }
+    }
+}
+
+/// Sets `SO_SNDBUF` and `SO_RCVBUF` of a socket. On macOS a UDP socket cannot send a datagram
+/// larger than its send buffer (9216 bytes by default), while a guest may send up to 64 KiB.
+pub fn set_socket_buffers(socket: &impl AsRawFd, bytes: usize) -> io::Result<()> {
+    let value = libc::c_int::try_from(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+        // SAFETY: `value` is a valid c_int and the length matches it.
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const value).cast(),
+                mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_datagrams_can_be_sent_after_raising_the_buffers() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_socket_buffers(&rx, 256 * 1024).unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        set_socket_buffers(&tx, 256 * 1024).unwrap();
+        let big = vec![5u8; 65_507];
+        tx.send_to(&big, rx.local_addr().unwrap()).unwrap();
+        let mut buf = vec![0u8; 70_000];
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(rx.recv(&mut buf).unwrap(), big.len());
     }
 }

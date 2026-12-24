@@ -1,11 +1,12 @@
 //! End-to-end test against the installed engine (`~/.codecraft/engine`). Boots the VM, so it is
 //! opt-in: it skips unless `CODECRAFT_ENGINE_E2E=1` and the engine and a docker CLI are
 //! installed (`vm/scripts/install.sh`, `ccengine install-cli`). Pulls `alpine` and
-//! `nginx:alpine` on first run.
+//! `nginx:alpine` on first run. `CODECRAFT_ENGINE_E2E_INTERNET=1` adds checks that need a
+//! public UDP resolver (direct DNS to 1.1.1.1), which some networks block.
 #![allow(clippy::unwrap_used)] // test helpers
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -129,4 +130,66 @@ fn taken_host_port_fails_the_start() {
         assert_eq!(state.trim(), "created", "{name}");
         drop(held);
     }
+}
+
+/// Outbound UDP from a container (not DNS through the engine's resolver): a datagram to a UDP
+/// echo server on the host's loopback through `host.docker.internal`, and its reply.
+#[test]
+fn containers_send_udp_to_the_host() {
+    let Some(env) = env() else { return };
+    let out = Command::new(&env.ccengine).args(["start", "--json"]).output().unwrap();
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    server.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = std::sync::Arc::clone(&stop);
+    let echo = std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        let mut seen = 0;
+        while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok((n, from)) = server.recv_from(&mut buf) {
+                let mut reply = b"echo:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = server.send_to(&reply, from);
+                seen += 1;
+            }
+        }
+        seen
+    });
+    let script = format!("echo hello | nc -u -w 2 host.docker.internal {port}");
+    let (ok, text) = docker(&env, &["run", "--rm", "alpine", "sh", "-c", &script], None);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let seen = echo.join().unwrap();
+    assert!(ok, "{text}");
+    assert_eq!(text.trim(), "echo:hello", "reply to the container");
+    assert!(seen >= 1);
+}
+
+/// Direct DNS to a public resolver over UDP (bypassing the engine's resolver). Needs the
+/// internet and a network that lets UDP 53 out: opt-in with `CODECRAFT_ENGINE_E2E_INTERNET=1`.
+#[test]
+fn containers_reach_a_public_resolver_over_udp() {
+    let Some(env) = env() else { return };
+    if std::env::var("CODECRAFT_ENGINE_E2E_INTERNET").ok().as_deref() != Some("1") {
+        eprintln!("skipping: set CODECRAFT_ENGINE_E2E_INTERNET=1 for checks against public servers");
+        return;
+    }
+    let (ok, text) = docker(&env, &["run", "--rm", "alpine", "nslookup", "-type=a", "example.com", "1.1.1.1"], None);
+    assert!(ok, "{text}");
+    assert!(text.contains("Address:"), "{text}");
+}
+
+/// `docker network create --ipv6` (kind creates its network this way) needs IPv6 forwarding in
+/// the guest.
+#[test]
+fn ipv6_networks_can_be_created() {
+    let Some(env) = env() else { return };
+    let out = Command::new(&env.ccengine).args(["start", "--json"]).output().unwrap();
+    assert!(out.status.success(), "start failed: {}", String::from_utf8_lossy(&out.stderr));
+    let name = format!("ccengine-e2e-v6-{}", free_port());
+    let (ok, text) = docker(&env, &["network", "create", "--ipv6", "--subnet", "fd00:cce2:e:1::/64", &name], None);
+    let _ = docker(&env, &["network", "rm", &name], None);
+    assert!(ok, "{text}");
 }
