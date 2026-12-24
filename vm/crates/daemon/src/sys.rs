@@ -1,8 +1,28 @@
-//! The daemon's only `unsafe` code: process liveness/signals and waiting for SIGTERM/SIGINT.
+//! The daemon's only `unsafe` code: process liveness/signals, waiting for SIGTERM/SIGINT, and
+//! free disk space.
 #![allow(unsafe_code)]
 
+use std::ffi::CString;
 use std::io;
 use std::mem;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+/// Bytes available to an unprivileged user on the filesystem holding `path` (`statvfs`:
+/// `f_bavail * f_frsize`). On macOS this does not count purgeable space, so it can read lower
+/// than Finder: the guard errs on the safe side.
+pub fn free_bytes(path: &Path) -> io::Result<u64> {
+    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: statvfs is plain data; zeroed is a valid initial value and statvfs fills it.
+    let mut st: libc::statvfs = unsafe { mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)] // the field widths differ between macOS and Linux
+    let (avail, frsize) = (st.f_bavail as u64, st.f_frsize as u64);
+    Ok(avail.saturating_mul(frsize))
+}
 
 /// Whether a process with `pid` exists (it may belong to another user).
 pub fn process_alive(pid: u32) -> bool {
@@ -60,5 +80,18 @@ pub fn wait_for_termination() -> libc::c_int {
         if rc == 0 && sig != libc::SIGHUP {
             return sig;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_bytes_of_a_real_and_a_missing_path() {
+        let free = free_bytes(&std::env::temp_dir()).unwrap();
+        assert!(free > 0);
+        assert!(free_bytes(Path::new("/definitely/not/here")).is_err());
+        assert!(free_bytes(Path::new("/tmp/nul\0in/path")).is_err());
     }
 }

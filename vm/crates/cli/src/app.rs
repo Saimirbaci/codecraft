@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use codecraft_engine_proto::ENGINE_VERSION;
 use codecraft_engine_proto::config::EngineConfig;
-use codecraft_engine_proto::control::{ControlRequest, Status};
+use codecraft_engine_proto::control::{ControlRequest, DiskGuard, Status};
 use codecraft_engine_proto::paths::EnginePaths;
 use codecraft_engine_proto::splice;
 use codecraft_engine_proto::wire::{self, FrameKind, Request, Response};
@@ -25,8 +25,12 @@ ccengine: the CodeCraft container engine (a Docker-compatible engine in a lightw
 
 USAGE: ccengine <command> [options]
 
-  start [--json]          start the daemon and the VM; wait until Docker answers
+  start [--json] [--low-disk]
+                          start the daemon and the VM; wait until Docker answers
+                          (--low-disk: boot below the disk guard's stop level, containers
+                          stay stopped, so images and volumes can be pruned)
   stop                    stop the VM (the daemon stays up and restarts it on demand)
+  resume-disk             restart the containers the disk guard stopped for low disk space
   shutdown                stop the VM and the daemon
   status [--json]         daemon/VM state, boot time, published ports
   env                     print shell exports (DOCKER_HOST, PATH)
@@ -54,7 +58,8 @@ pub fn main() -> ExitCode {
     let rest = args.get(1..).unwrap_or_default();
     let flag = |f: &str| rest.iter().any(|a| a == f);
     let result = match cmd {
-        "start" => cmd_start(&paths, flag("--json")),
+        "start" => cmd_start(&paths, flag("--json"), flag("--low-disk")),
+        "resume-disk" => cmd_resume_disk(&paths),
         "stop" => control(&paths, &ControlRequest::Stop).map(|_| println!("stopped")),
         "shutdown" => cmd_shutdown(&paths),
         "status" => cmd_status(&paths, flag("--json")),
@@ -173,18 +178,47 @@ fn print_status(s: &Status) {
     for p in &s.ports {
         println!("port:        {}:{} -> {} ({})", p.host_ip, p.host_port, p.container, p.protocol);
     }
+    if let Some(free) = s.disk_free_bytes {
+        let levels = if s.disk_stop_free_bytes > 0 {
+            format!(", containers stop below {}", gib(s.disk_stop_free_bytes))
+        } else {
+            String::new()
+        };
+        println!("disk:        {} free, guard {}{levels}", gib(free), s.disk_guard.as_str());
+    }
+    if !s.disk_stopped_containers.is_empty() {
+        println!("disk stops:  {} (restart: `ccengine resume-disk`)", s.disk_stopped_containers.join(", "));
+    }
+    if let Some(m) = &s.disk_guard_message {
+        println!("disk guard:  {m}");
+    }
     if let Some(e) = &s.last_error {
         println!("last error:  {e}");
     }
 }
 
-fn cmd_start(paths: &EnginePaths, json: bool) -> Result<(), String> {
+/// `4.2 GiB`.
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn cmd_resume_disk(paths: &EnginePaths) -> Result<(), String> {
+    let status = parse_status(control(paths, &ControlRequest::DiskResume)?)?;
+    if status.disk_stopped_containers.is_empty() {
+        println!("no containers are waiting for disk space");
+    }
+    print_status(&status);
+    Ok(())
+}
+
+fn cmd_start(paths: &EnginePaths, json: bool, low_disk: bool) -> Result<(), String> {
     let t = Instant::now();
     ensure_daemon(paths)?;
     if !json && !paths.system_img().exists() {
         eprintln!("starting the engine; the first start builds the VM image (~15-60 s)...");
     }
-    let status = parse_status(control(paths, &ControlRequest::Start)?)?;
+    let req = if low_disk { ControlRequest::StartLowDisk } else { ControlRequest::Start };
+    let status = parse_status(control(paths, &req)?)?;
     if json {
         println!("{}", serde_json::to_string(&status).map_err(|e| e.to_string())?);
     } else {
@@ -449,7 +483,17 @@ fn cmd_doctor(paths: &EnginePaths) -> Result<(), String> {
     }
     check("docker CLI", which_docker(paths).is_some(), "run `ccengine install-cli`");
     check("config.json", EngineConfig::load(&paths.config_file()).is_ok(), "fix or delete config.json");
-    check("daemon running", daemon_running(paths), "`ccengine start`");
+    let running = daemon_running(paths);
+    check("daemon running", running, "`ccengine start`");
+    if running && let Ok(status) = control(paths, &ControlRequest::Status).and_then(parse_status) {
+        let guard = status.disk_guard;
+        let detail = status.disk_guard_message.clone().unwrap_or_else(|| guard.as_str().to_string());
+        check(
+            &format!("disk space{}", status.disk_free_bytes.map(|f| format!(": {} free", gib(f))).unwrap_or_default()),
+            guard == DiskGuard::Ok && status.disk_stopped_containers.is_empty(),
+            &detail,
+        );
+    }
     if ok { Ok(()) } else { Err("some checks failed".into()) }
 }
 

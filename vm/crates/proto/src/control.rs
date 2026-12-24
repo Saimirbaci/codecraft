@@ -23,6 +23,37 @@ pub enum ControlRequest {
     Shutdown,
     /// Splice this connection to the guest agent (see module docs).
     Tunnel,
+    /// Restart exactly the containers the disk guard stopped (refused while free space is
+    /// still below the resume level). Answers a [`Status`].
+    DiskResume,
+    /// Like `Start`, but boots the VM even when free disk space is below the disk guard's stop
+    /// level ("maintenance": containers stay stopped, only requests that free space or read
+    /// are served), so images and volumes can be pruned. Answers a [`Status`].
+    StartLowDisk,
+}
+
+/// The disk guard's state (see `disk_guard` in [`Status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskGuard {
+    /// Enough free space (or the guard is off).
+    #[default]
+    Ok,
+    /// Below the warning level: the user was notified.
+    Low,
+    /// Below the stop level: containers were stopped and requests that grow the data disk are
+    /// refused until free space is back above the resume level.
+    Critical,
+}
+
+impl DiskGuard {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Low => "low",
+            Self::Critical => "critical",
+        }
+    }
 }
 
 /// VM lifecycle state.
@@ -89,6 +120,25 @@ pub struct Status {
     pub idle_timeout_secs: u64,
     #[serde(default)]
     pub last_error: Option<String>,
+    /// Free bytes on the disk holding the engine home (`data.img`); `None` when unknown or
+    /// the disk guard is off.
+    #[serde(default)]
+    pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_guard: DiskGuard,
+    /// Names of the containers the disk guard stopped; `disk_resume` restarts them.
+    #[serde(default)]
+    pub disk_stopped_containers: Vec<String>,
+    /// The guard's levels in bytes (0 when the guard is off).
+    #[serde(default)]
+    pub disk_warn_free_bytes: u64,
+    #[serde(default)]
+    pub disk_stop_free_bytes: u64,
+    #[serde(default)]
+    pub disk_resume_free_bytes: u64,
+    /// A sentence describing the disk guard's state when it is not `ok`.
+    #[serde(default)]
+    pub disk_guard_message: Option<String>,
 }
 
 #[cfg(test)]
@@ -124,7 +174,17 @@ mod tests {
             memory_mib: 4096,
             idle_timeout_secs: 600,
             last_error: None,
+            disk_free_bytes: Some(12 << 30),
+            disk_guard: DiskGuard::Critical,
+            disk_stopped_containers: vec!["db".into()],
+            disk_warn_free_bytes: 10 << 30,
+            disk_stop_free_bytes: 5 << 30,
+            disk_resume_free_bytes: 6 << 30,
+            disk_guard_message: Some("x".into()),
         };
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains(r#""disk_guard":"critical""#), "{text}");
+        assert!(text.contains(r#""disk_stopped_containers":["db"]"#), "{text}");
         let back: Status = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         let minimal: Status = serde_json::from_str(
@@ -133,5 +193,11 @@ mod tests {
         .unwrap();
         assert_eq!(minimal.state, VmState::Stopped);
         assert!(minimal.ports.is_empty());
+        assert_eq!(minimal.disk_guard, DiskGuard::Ok);
+        assert_eq!(minimal.disk_free_bytes, None);
+        assert!(minimal.disk_stopped_containers.is_empty());
+        let r: ControlRequest = serde_json::from_str(r#"{"op":"disk_resume"}"#).unwrap();
+        assert_eq!(r, ControlRequest::DiskResume);
+        assert_eq!(serde_json::to_string(&ControlRequest::StartLowDisk).unwrap(), r#"{"op":"start_low_disk"}"#);
     }
 }

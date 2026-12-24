@@ -61,6 +61,20 @@ pub struct EngineConfig {
     pub network_egress: bool,
     /// Let containers reach services on the host's loopback through `host.docker.internal`.
     pub host_loopback_access: bool,
+    /// Disk guard: below this much free space (GiB) on the disk holding the engine (and its
+    /// sparse `data.img`), the user is warned.
+    pub disk_warn_free_gib: u64,
+    /// Disk guard: below this much free space (GiB) every container is stopped cleanly and
+    /// requests that grow the data disk are refused, so a full host disk cannot corrupt
+    /// volumes. 0 turns the disk guard off.
+    pub disk_stop_free_gib: u64,
+    /// Disk guard: free space (GiB) at which the guard leaves the critical state; default
+    /// `disk_stop_free_gib + 1` (hysteresis).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_resume_free_gib: Option<u64>,
+    /// Restart the containers the guard stopped as soon as the disk has recovered. Off by
+    /// default: `ccengine resume-disk` restarts them.
+    pub disk_restart_after_recovery: bool,
 }
 
 impl Default for EngineConfig {
@@ -77,6 +91,10 @@ impl Default for EngineConfig {
             vmm_log_level: 1,
             network_egress: true,
             host_loopback_access: true,
+            disk_warn_free_gib: 10,
+            disk_stop_free_gib: 5,
+            disk_resume_free_gib: None,
+            disk_restart_after_recovery: false,
         }
     }
 }
@@ -97,6 +115,34 @@ pub fn default_shares(home: Option<&str>) -> Vec<Share> {
         shares.push(Share::new("/tmp"));
     }
     shares
+}
+
+/// The disk guard's levels in bytes (see [`EngineConfig::disk_levels`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskLevels {
+    pub warn: u64,
+    pub stop: u64,
+    pub resume: u64,
+}
+
+const GIB: u64 = 1 << 30;
+
+impl EngineConfig {
+    /// The disk guard's levels in bytes; `None` when the guard is off (`disk_stop_free_gib`
+    /// 0). Always `stop <= resume` and `stop <= warn`.
+    pub fn disk_levels(&self) -> Option<DiskLevels> {
+        if self.disk_stop_free_gib == 0 {
+            return None;
+        }
+        let stop = self.disk_stop_free_gib.saturating_mul(GIB);
+        let warn = self.disk_warn_free_gib.saturating_mul(GIB).max(stop);
+        let resume = self
+            .disk_resume_free_gib
+            .unwrap_or_else(|| self.disk_stop_free_gib.saturating_add(1))
+            .saturating_mul(GIB)
+            .max(stop);
+        Some(DiskLevels { warn, stop, resume })
+    }
 }
 
 /// A config problem.
@@ -149,6 +195,17 @@ impl EngineConfig {
         }
         if self.data_disk_gib < 4 {
             return Err(ConfigError("data_disk_gib must be at least 4".into()));
+        }
+        if self.disk_stop_free_gib > 0 {
+            if self.disk_warn_free_gib < self.disk_stop_free_gib {
+                return Err(ConfigError("disk_warn_free_gib must be at least disk_stop_free_gib".into()));
+            }
+            if self.disk_resume_free_gib.is_some_and(|r| r < self.disk_stop_free_gib) {
+                return Err(ConfigError("disk_resume_free_gib must be at least disk_stop_free_gib".into()));
+            }
+        }
+        if self.disk_warn_free_gib > 1 << 20 || self.disk_resume_free_gib.is_some_and(|r| r > 1 << 20) {
+            return Err(ConfigError("disk guard levels must be at most 1048576 GiB".into()));
         }
         let mut seen: Vec<&str> = Vec::new();
         for share in &self.shares {
@@ -232,6 +289,22 @@ mod tests {
             .is_err()
         );
         assert!(EngineConfig::parse("not json").is_err());
+    }
+
+    #[test]
+    fn disk_guard_levels() {
+        let c = EngineConfig::default();
+        assert_eq!(c.disk_levels(), Some(DiskLevels { warn: 10 * GIB, stop: 5 * GIB, resume: 6 * GIB }));
+        let c =
+            EngineConfig::parse(r#"{"disk_warn_free_gib": 20, "disk_stop_free_gib": 2, "disk_resume_free_gib": 8}"#)
+                .unwrap();
+        assert_eq!(c.disk_levels(), Some(DiskLevels { warn: 20 * GIB, stop: 2 * GIB, resume: 8 * GIB }));
+        assert_eq!(EngineConfig::parse(r#"{"disk_stop_free_gib": 0}"#).unwrap().disk_levels(), None);
+        assert!(EngineConfig::parse(r#"{"disk_warn_free_gib": 3}"#).is_err(), "warn below stop");
+        assert!(EngineConfig::parse(r#"{"disk_resume_free_gib": 4}"#).is_err(), "resume below stop");
+        assert!(EngineConfig::parse(r#"{"disk_warn_free_gib": 18446744073709551615}"#).is_err());
+        // Off: the other levels are not checked against it.
+        assert!(EngineConfig::parse(r#"{"disk_stop_free_gib": 0, "disk_warn_free_gib": 0}"#).is_ok());
     }
 
     #[test]

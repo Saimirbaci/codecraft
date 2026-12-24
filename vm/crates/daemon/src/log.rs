@@ -28,17 +28,40 @@ pub fn now() -> String {
     rfc3339_millis(ms)
 }
 
+/// Writes one log line to stderr. A failed write (disk full, log file gone) is dropped:
+/// `eprintln!` would panic and take the daemon, and every container, down with it.
+pub fn write_line(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let line = format!("{} {args}\n", now());
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
+
+/// Like `eprintln!`, but a failed write is dropped instead of panicking.
+#[macro_export]
+macro_rules! elog {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 /// Logs a line: `log!("vm started in {} ms", ms)`.
 #[macro_export]
 macro_rules! log {
     ($($arg:tt)*) => {
-        eprintln!("{} {}", $crate::log::now(), format_args!($($arg)*))
+        $crate::log::write_line(format_args!($($arg)*))
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logging_never_panics() {
+        crate::log!("a log line {}", 1);
+        crate::elog!("a plain line {}", 2);
+    }
 
     #[test]
     fn formats_known_instants() {
