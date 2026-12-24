@@ -249,6 +249,45 @@ asynchronous RELEASE) inside libkrun; see Known gaps.
 - `data.img` is sparse; ext4 is mounted with `discard` and the agent runs `fstrim` every 10 min and
   at shutdown, which punches freed blocks out of the host file.
 
+### Disk guard (low host disk space)
+
+`data.img` only grows on write, so a full host disk is discovered by the guest as I/O errors on
+`/var/lib/docker`, which can leave ext4 or a database inside a container (Postgres, MySQL)
+corrupted. The daemon's disk guard (`daemon/src/disk.rs`) prevents that:
+
+- A thread samples `statvfs` (`f_bavail × f_frsize`) of the filesystem holding `vm/` every 5 s,
+  every second below the warning level. On macOS this excludes purgeable space, so it may read
+  lower than Finder (the safe side). Levels in `config.json`: `disk_warn_free_gib` (10),
+  `disk_stop_free_gib` (5; 0 turns the guard off), `disk_resume_free_gib` (stop + 1),
+  `disk_restart_after_recovery` (false).
+- **Low** (below warn): one desktop notification (`osascript` on macOS with the text passed as
+  `argv`, never as script source; `notify-send` on Linux when installed; on its own thread,
+  killed after 10 s), repeated at most every 30 min.
+- **Critical** (below stop): every running container is stopped like `docker stop -t 30`, all at
+  once (16 in parallel), then the guest runs `sync`. Each name is recorded in
+  `run/disk-guard.json` (written atomically) *before* its stop, so a daemon restart still knows
+  what to resume. The VM keeps running, so `docker ps`, `logs`, `inspect`, `rm`, `rmi`, `prune`
+  and `volume rm` work (pruning frees host space: ext4 `discard` plus `fstrim`). The API proxy
+  answers requests that grow the data disk with HTTP 507 and a Docker-style message: container
+  create/start/restart/unpause, exec create/start, archive `PUT`, image pull/load/commit, build
+  (including BuildKit's `/session` and `/grpc`), volume create, plugin pull. A container started
+  behind the proxy's back (a restart policy, a raw stream) is stopped again on the next sample
+  (≤ 1 s later, then its 30 s grace).
+- **VM boot while critical**: refused with a clear error (and so is building the VM image), since
+  dockerd would start `--restart always` containers on boot. `ccengine start --low-disk`
+  (`{"op":"start_low_disk"}`) boots anyway for cleaning up; the guard stops those containers as
+  above.
+- **Recovery** (at or above resume; the gap to stop is the hysteresis): a notification; the
+  containers stay stopped unless `disk_restart_after_recovery`. `ccengine resume-disk`
+  (`{"op":"disk_resume"}`) restarts exactly the recorded set (refused while still critical; a
+  container removed meanwhile is forgotten; one that fails to start, for example its host port is
+  now taken, stays listed and the error names it).
+- The daemon itself survives a full disk: log writes that fail are dropped (`eprintln!` would
+  panic), state files are replaced atomically.
+- Test hook: `CODECRAFT_ENGINE_TEST_FAKE_FREE_FILE=<file>` in the daemon's environment makes the
+  guard read free bytes from that file (logged as TEST MODE, notifications marked "test"). Only
+  the e2e test sets it. Never set it for a real engine: it turns off the real measurement.
+
 ### Sandbox policy
 
 `network_egress: false` makes the VM offline: outbound TCP is refused by the daemon and DNS only
@@ -330,7 +369,13 @@ e2e` (3.2 s).
   `state` (`stopped|provisioning|starting|running|stopping|failed`), `daemon_pid`, `vm_pid`,
   `uptime_secs`, `last_boot_ms`, `docker_host`, `containers_running`, `active_connections`,
   `ports[] {host_ip, host_port, protocol, container}`, `cpus`, `memory_mib`, `idle_timeout_secs`,
-  `last_error`. Fields are only ever added.
+  `last_error`, disk guard: `disk_free_bytes` (null if unknown), `disk_guard`
+  (`ok|low|critical`), `disk_stopped_containers[]` (names), `disk_warn_free_bytes`,
+  `disk_stop_free_bytes`, `disk_resume_free_bytes` (0 when the guard is off),
+  `disk_guard_message`. Fields are only ever added. Disk guard ops: `{"op":"disk_resume"}`
+  (restart the containers it stopped; answers a `Status`) and `{"op":"start_low_disk"}`. While the
+  guard is critical, data-growing Docker requests answer `HTTP 507` `{"message": "CodeCraft
+  engine: only 4.2 GiB free on disk …"}`, and a VM boot fails with a message.
 - **Is it installed?** `~/.codecraft/engine/bin/ccengine` exists; `ccengine doctor` prints a
   checklist (non-zero exit if something is missing).
 - **CLI tools**: `~/.codecraft/engine/bin/docker`, `bin/docker-compose` (standalone), plugins in
@@ -404,3 +449,9 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
 - No GUI; no Kubernetes; no Linux "machines".
 - Proxies (`HTTP_PROXY`) of the host are not applied to the guest (corporate proxy setups).
 - Signing/notarization of `codecraft-vmm` for distribution (ad-hoc signing works locally).
+- Disk guard: it watches the host filesystem, not the guest's ext4 (a full `data.img`, at
+  `data_disk_gib`, is still a plain ENOSPC inside the VM). A stop that takes longer than the
+  1 s sample cannot outrun a write burst that fills the last 5 GiB faster. The system disk
+  (`system.img`, rewritten only on provisioning) is not guarded separately. An idle VM in the
+  critical state still idle-stops after `idle_timeout_secs`; the next Docker request then gets the
+  low-disk boot error.

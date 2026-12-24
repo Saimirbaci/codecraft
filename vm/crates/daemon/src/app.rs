@@ -112,7 +112,7 @@ pub fn main() -> ExitCode {
         );
         let e3 = Arc::clone(&engine);
         let _ = thread::Builder::new().name("disk-guard".into()).spawn(move || {
-            let notifier = disk::DesktopNotifier;
+            let notifier = disk::DesktopNotifier::from_env();
             loop {
                 e3.disk.tick(&e3, &notifier, std::time::Instant::now());
                 thread::sleep(e3.disk.poll_interval());

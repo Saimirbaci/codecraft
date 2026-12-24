@@ -559,7 +559,17 @@ fn file_source(file: PathBuf) -> FreeSource {
 
 /// Desktop notifications: `osascript` on macOS, `notify-send` on Linux when installed. Runs the
 /// command on its own thread and kills it after [`NOTIFY_TIMEOUT`]; never blocks the caller.
-pub struct DesktopNotifier;
+pub struct DesktopNotifier {
+    /// Marks notifications of a daemon in test mode ([`FAKE_FREE_ENV`]), so nobody mistakes
+    /// them for the real engine's.
+    pub test_mode: bool,
+}
+
+impl DesktopNotifier {
+    pub fn from_env() -> Self {
+        Self { test_mode: std::env::var_os(FAKE_FREE_ENV).is_some_and(|v| !v.is_empty()) }
+    }
+}
 
 /// The notifier command for this host. The text travels as arguments, never as script source,
 /// so it cannot inject AppleScript or shell.
@@ -589,7 +599,8 @@ pub fn notify_command(title: &str, body: &str) -> Option<Command> {
 
 impl Notifier for DesktopNotifier {
     fn notify(&self, title: &str, body: &str) {
-        let Some(mut cmd) = notify_command(title, body) else { return };
+        let title = if self.test_mode { format!("{title} (test, simulated disk space)") } else { title.to_string() };
+        let Some(mut cmd) = notify_command(&title, body) else { return };
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let _ = thread::Builder::new().name("notify".into()).spawn(move || {
             let mut child = match cmd.spawn() {

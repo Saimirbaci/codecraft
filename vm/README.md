@@ -58,6 +58,8 @@ pipe, or a Hyper-V backend) is in the design doc, "Linux and Windows".
 | `ccengine start [--json]` | Start the daemon (detached) and the VM; waits until Docker answers. |
 | `ccengine status [--json]` | State, last boot time, running containers, published ports. |
 | `ccengine stop` | Stop the VM. The daemon stays and boots it again on the next Docker request. |
+| `ccengine resume-disk` | Restart the containers the disk guard stopped (see "Low disk space"). |
+| `ccengine start --low-disk` | Boot below the disk guard's stop level to prune (containers stay stopped). |
 | `ccengine shutdown` | Stop the VM and the daemon. |
 | `ccengine shell [-- cmd …]` | A shell (or one command) inside the VM. |
 | `ccengine logs [console\|daemon\|provision\|vmm] [-f]` | Logs (`console` = guest agent + dockerd). |
@@ -81,6 +83,8 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
   "publish_on_all_interfaces": false,
   "network_egress": true,
   "host_loopback_access": true,
+  "disk_warn_free_gib": 10,
+  "disk_stop_free_gib": 5,
   "shares": [
     { "host_path": "/Users/me" },
     { "host_path": "/private/tmp", "aliases": ["/tmp"] },
@@ -101,6 +105,28 @@ You rarely need `start`: the first `docker` command after a stop boots the VM (~
 - Sandboxing agents: `"network_egress": false` makes the VM offline (pre-pull images first);
   `"host_loopback_access": false` hides host services; narrow `shares` or make them read-only.
 - `dockerd` is merged into dockerd's `daemon.json`.
+- Disk guard levels: `disk_warn_free_gib` (10), `disk_stop_free_gib` (5; 0 = off),
+  `disk_resume_free_gib` (stop + 1), `disk_restart_after_recovery` (false). See below.
+
+## Low disk space
+
+The VM's disk (`vm/data.img`) grows on the host as containers write. If the host disk filled
+up, writes inside the VM would fail and could corrupt volumes (a Postgres database, for one). So
+the daemon watches free space on the disk holding `~/.codecraft/engine`:
+
+- below **10 GiB** you get a desktop notification (again at most every 30 minutes);
+- below **5 GiB** it stops every running container cleanly (like `docker stop`, 30 s grace),
+  flushes the VM's disk, and notifies you. Until space is back, `docker run`/`start`/`pull`/
+  `build`/`volume create`/`exec` fail with "only X GiB free on disk …"; `docker ps`, `logs`,
+  `rm`, `rmi`, `system prune` and `volume rm` keep working, so you can free space from Docker
+  itself. A stopped VM does not boot in this state (`ccengine start --low-disk` boots it for
+  cleaning up, containers stay stopped);
+- at **6 GiB** free again you are notified; run `ccengine resume-disk` to restart exactly the
+  containers that were stopped (or set `"disk_restart_after_recovery": true`).
+
+`ccengine status` shows free space, the guard state and the stopped containers; `ccengine doctor`
+flags it. Free space is measured like `df` (`statvfs`), which on macOS does not count purgeable
+space, so it can read lower than Finder.
 
 ## How it works
 
