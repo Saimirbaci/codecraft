@@ -201,6 +201,15 @@ pub fn kill(pid: u32, signal: libc::c_int) -> io::Result<()> {
     cvt(unsafe { libc::kill(pid, signal) }).map(drop)
 }
 
+/// Sets the open-file limit of the agent, inherited by dockerd, containerd and so containers:
+/// hard `hard`, soft `soft` (the kernel default of 1024/4096 caps containers at 4096 descriptors,
+/// and the agent itself holds two per UDP flow).
+pub fn set_open_files(soft: u64, hard: u64) -> io::Result<()> {
+    let lim = libc::rlimit { rlim_cur: soft.min(hard) as libc::rlim_t, rlim_max: hard as libc::rlim_t };
+    // SAFETY: `lim` is a valid rlimit; raising the hard limit is allowed for root.
+    cvt(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }).map(drop)
+}
+
 /// Flushes filesystem buffers.
 pub fn sync() {
     // SAFETY: sync has no preconditions.

@@ -133,7 +133,14 @@ container to a Python echo server on the host's loopback via `host.docker.intern
 of a 64-byte datagram p50 104–119 µs, p90 137–173 µs; 20 000 × 1200-byte datagrams echoed with 64
 in flight: 510–560 Mbit/s each way (175 Mbit/s in a run while the host was busier); a 60 000-byte
 datagram round-trips whole. Internet: DNS to 1.1.1.1:53 directly 19–25 ms (18–21 ms from the
-host itself), an NTP query to time.cloudflare.com 52 ms.
+host itself), an NTP query to time.cloudflare.com 52 ms. 1500 one-shot flows from one container
+(new socket per query) in 1.1 s: all answered, the table stayed at 1024 flows (442 evicted), the
+daemon at 2062 threads and 4120 descriptors, back to idle levels 30 s later.
+Descriptor limits: that test first failed at ~500 flows because the agent ran with the kernel's
+default 1024 open files (two per flow). The agent now sets 65536 soft / 1048576 hard, inherited by
+dockerd and containers (they had 1024/4096 before, too few for databases and Elasticsearch),
+and the daemon raises its soft limit to 65536 (a daemon started from a GUI app on macOS gets
+256), inherited by the VM process.
 
 DNS: the guest's resolver is the agent on 10.200.0.2:53 (UDP and TCP); every query goes to the
 daemon, which answers A queries with the host's own resolver (`getaddrinfo`: VPN split DNS,

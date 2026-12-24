@@ -1,5 +1,5 @@
-//! The daemon's only `unsafe` code: process liveness/signals, waiting for SIGTERM/SIGINT and a
-//! socket buffer size.
+//! The daemon's only `unsafe` code: process liveness/signals, waiting for SIGTERM/SIGINT, a
+//! socket buffer size and the open-file limit.
 #![allow(unsafe_code)]
 
 use std::io;
@@ -87,9 +87,54 @@ pub fn set_socket_buffers(socket: &impl AsRawFd, bytes: usize) -> io::Result<()>
     Ok(())
 }
 
+/// The soft limit to ask for: `want`, but never above `hard` and never below `soft`.
+pub fn open_files_target(soft: u64, hard: u64, want: u64) -> u64 {
+    want.min(hard).max(soft)
+}
+
+/// Raises the soft open-file limit to `want` (bounded by the hard limit). Every published port,
+/// proxied connection and UDP flow holds descriptors, and a daemon started from a GUI app on
+/// macOS gets a soft limit of 256. macOS refuses more than `OPEN_MAX` (10240) for some hard
+/// limits, so that is the fallback. The VM process inherits the limit. Returns the soft limit
+/// now in effect.
+pub fn raise_open_files(want: u64) -> io::Result<u64> {
+    // SAFETY: rlimit is plain data; getrlimit fills it.
+    let mut lim: libc::rlimit = unsafe { mem::zeroed() };
+    // SAFETY: `lim` is a valid out-pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (soft, hard) = (lim.rlim_cur as u64, lim.rlim_max as u64);
+    let target = open_files_target(soft, hard, want);
+    if target == soft {
+        return Ok(soft);
+    }
+    for t in [target, open_files_target(soft, hard, 10_240)] {
+        lim.rlim_cur = t as libc::rlim_t;
+        // SAFETY: `lim` is initialised; only the soft limit changed, within the hard limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) } == 0 {
+            return Ok(t);
+        }
+    }
+    Err(io::Error::last_os_error())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_file_target_is_bounded_by_the_hard_limit_and_never_lowers() {
+        assert_eq!(open_files_target(256, u64::MAX, 65_536), 65_536);
+        assert_eq!(open_files_target(256, 4096, 65_536), 4096);
+        assert_eq!(open_files_target(100_000, u64::MAX, 65_536), 100_000);
+    }
+
+    #[test]
+    fn raising_the_open_file_limit_works_or_reports() {
+        let now = raise_open_files(4096).unwrap();
+        assert!(now >= 256);
+    }
 
     #[test]
     fn large_datagrams_can_be_sent_after_raising_the_buffers() {

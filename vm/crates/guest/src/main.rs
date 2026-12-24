@@ -59,6 +59,11 @@ fn init() -> ExitCode {
         }
     };
     eprintln!("codecraft-guest {} starting", codecraft_engine_proto::ENGINE_VERSION);
+    // Like Docker Desktop: hard limit at the kernel's maximum (`fs.nr_open`), a soft limit that
+    // programs which close every descriptor up to it at start do not choke on.
+    if let Err(e) = sys::set_open_files(65_536, 1_048_576) {
+        eprintln!("codecraft-guest: cannot raise the open-file limit: {e}");
+    }
     let agent = server::Agent::new();
     // Serve the host first so it can see progress and errors early.
     if let Err(e) = server::start(std::sync::Arc::clone(&agent)) {
