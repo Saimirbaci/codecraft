@@ -22,6 +22,10 @@ pub const DATA_MOUNT: &str = "/data";
 pub const TUN_MTU: u32 = 65_535;
 
 /// The nftables ruleset of the engine:
+/// - DNS to the gateway (`10.200.0.1:53`, UDP and TCP) goes to the agent's resolver on
+///   `GUEST_IP`. kind points its nodes' resolv.conf at the gateway and expects Docker's embedded
+///   DNS behind it, which it finds only in iptables rules; with dockerd's nftables backend it
+///   finds none, and without this the nodes cannot resolve anything (image pulls fail);
 /// - outbound TCP (from the guest itself and from containers) is redirected to the egress proxy,
 ///   which carries it to the host over vsock;
 /// - outbound UDP goes to the uplink when it is the agent's TUN device (`udp_uplink`);
@@ -36,10 +40,14 @@ delete table ip codecraft
 table ip codecraft {{
 	chain prerouting {{
 		type nat hook prerouting priority dstnat - 10; policy accept;
+		ip daddr {GATEWAY_IP} udp dport 53 dnat to {GUEST_IP}:53
+		ip daddr {GATEWAY_IP} tcp dport 53 dnat to {GUEST_IP}:53
 		meta l4proto tcp fib daddr oif "{UPLINK}" redirect to :{EGRESS_PROXY_PORT}
 	}}
 	chain output {{
 		type nat hook output priority dstnat - 10; policy accept;
+		ip daddr {GATEWAY_IP} udp dport 53 dnat to {GUEST_IP}:53
+		ip daddr {GATEWAY_IP} tcp dport 53 dnat to {GUEST_IP}:53
 		meta l4proto tcp oifname "{UPLINK}" redirect to :{EGRESS_PROXY_PORT}
 	}}
 	chain forward {{
@@ -333,6 +341,19 @@ mod tests {
         assert!(r.contains("oifname \"cc0\" meta l4proto != { tcp, udp } reject"));
         assert!(!r.contains("meta l4proto != tcp reject"));
         assert!(r.contains("fib daddr oif \"cc0\" redirect to :15001"), "TCP is still redirected");
+    }
+
+    #[test]
+    fn dns_to_the_gateway_reaches_the_agent_before_the_tcp_redirect() {
+        let r = nft_ruleset(true);
+        for chain in ["chain prerouting", "chain output"] {
+            let body = &r[r.find(chain).unwrap()..];
+            let body = &body[..body.find('}').unwrap()];
+            let udp = body.find("ip daddr 10.200.0.1 udp dport 53 dnat to 10.200.0.2:53").unwrap();
+            let tcp = body.find("ip daddr 10.200.0.1 tcp dport 53 dnat to 10.200.0.2:53").unwrap();
+            let redirect = body.find("redirect to :15001").unwrap();
+            assert!(udp < redirect && tcp < redirect, "{chain}");
+        }
     }
 
     #[test]
