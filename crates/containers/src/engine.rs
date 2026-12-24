@@ -49,6 +49,18 @@ pub struct Status {
     pub memory_mib: u64,
     pub idle_timeout_secs: u64,
     pub last_error: Option<String>,
+    /// Free bytes on the disk that holds the engine's data (`None`: unknown or the guard is off).
+    pub disk_free_bytes: Option<u64>,
+    /// The disk guard: `ok`, `low` (warning) or `critical` (containers stopped to protect volumes).
+    pub disk_guard: String,
+    /// Containers (names) the disk guard stopped; `disk_resume` restarts exactly these.
+    pub disk_stopped_containers: Vec<String>,
+    /// Thresholds of the disk guard in bytes (0 when unknown).
+    pub disk_warn_free_bytes: u64,
+    pub disk_stop_free_bytes: u64,
+    pub disk_resume_free_bytes: u64,
+    /// A sentence for the disk guard's current state.
+    pub disk_guard_message: Option<String>,
 }
 
 impl Status {
@@ -59,6 +71,11 @@ impl Status {
 
     pub fn running(&self) -> bool {
         self.state == "running"
+    }
+
+    /// The disk guard needs attention: space is low or it stopped containers.
+    pub fn disk_alert(&self) -> bool {
+        matches!(self.disk_guard.as_str(), "low" | "critical") || !self.disk_stopped_containers.is_empty()
     }
 
     /// The Docker API socket the engine reported.
@@ -137,6 +154,33 @@ impl Home {
             Ok(_) | Err(Error::Connect(..)) => Ok(Status::down()),
             Err(e) => Err(e),
         }
+    }
+}
+
+impl Home {
+    /// Send one control op (`stop`, `disk_resume`, `start_low_disk`, …) and return the status it
+    /// answers with. Unlike [`Home::status`], a daemon that is not running is an error.
+    pub fn request(&self, op: &str) -> Result<Status, Error> {
+        if !op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') || op.is_empty() || op.len() > 64 {
+            return Err(Error::Invalid(format!("bad control op {op:?}")));
+        }
+        control(&self.control_sock(), op, CONTROL_TIMEOUT)
+    }
+
+    /// Stop the VM; the daemon stays and boots it again on the next Docker connection.
+    pub fn stop(&self) -> Result<Status, Error> {
+        self.request("stop")
+    }
+
+    /// Restart the containers the disk guard stopped (refused while space is still short).
+    pub fn disk_resume(&self) -> Result<Status, Error> {
+        self.request("disk_resume")
+    }
+
+    /// Boot in maintenance mode below the disk guard's stop level (container starts stay refused),
+    /// so images and the build cache can be pruned.
+    pub fn start_low_disk(&self) -> Result<Status, Error> {
+        self.request("start_low_disk")
     }
 }
 
@@ -273,6 +317,54 @@ mod tests {
         let started = parse_status("starting…\n{\"state\":\"running\",\"docker_host\":\"unix:///s\"}\n").unwrap();
         assert!(started.running());
         assert!(parse_status("boom").is_err());
+    }
+
+    #[test]
+    fn disk_guard_fields_are_optional() {
+        let old = parse_reply(r#"{"ok":true,"data":{"state":"running"}}"#).unwrap();
+        assert!(!old.disk_alert() && old.disk_free_bytes.is_none());
+        let s = parse_reply(
+            r#"{"ok":true,"data":{"state":"running","disk_free_bytes":4000000000,"disk_guard":"critical","disk_stopped_containers":["db","web"],"disk_stop_free_bytes":5000000000,"disk_guard_message":"only 4 GB free"}}"#,
+        )
+        .unwrap();
+        assert!(s.disk_alert());
+        assert_eq!(s.disk_stopped_containers, ["db", "web"]);
+        assert_eq!(s.disk_stop_free_bytes, 5_000_000_000);
+        let low = parse_reply(r#"{"ok":true,"data":{"disk_guard":"low"}}"#).unwrap();
+        assert!(low.disk_alert());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_ops_go_over_the_socket() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path());
+        assert!(home.request("disk_resume").is_err(), "no daemon: an error, not a fake status");
+        assert!(home.request("bad op\n").is_err());
+        let listener = UnixListener::bind(home.control_sock()).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut ops = Vec::new();
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let op = v["op"].as_str().unwrap().to_string();
+                let reply = if op == "disk_resume" {
+                    r#"{"ok":false,"error":"only 3 GB free"}"#
+                } else {
+                    r#"{"ok":true,"data":{"state":"stopped"}}"#
+                };
+                (&s).write_all(format!("{reply}\n").as_bytes()).unwrap();
+                ops.push(op);
+            }
+            ops
+        });
+        assert_eq!(home.stop().unwrap().state, "stopped");
+        let e = home.disk_resume().unwrap_err();
+        assert!(e.to_string().contains("only 3 GB free"), "{e}");
+        assert_eq!(server.join().unwrap(), ["stop", "disk_resume"]);
     }
 
     #[test]
