@@ -18,7 +18,7 @@ pub mod http;
 pub mod sandbox;
 pub mod stream;
 
-pub use api::{Client, ContainerSummary, CreateSpec, EngineInfo, Event, ExecOutput, Sample, Stats};
+pub use api::{Client, ContainerSummary, CreateSpec, DiskUsage, EngineInfo, Event, ExecOutput, Sample, Stats};
 pub use endpoint::{Endpoint, Env};
 
 #[derive(Debug, thiserror::Error)]

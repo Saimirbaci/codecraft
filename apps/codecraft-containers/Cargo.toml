@@ -1,0 +1,33 @@
+[package]
+name = "codecraft-containers-app"
+description = "Code Craft Containers: a native monitor for the CodeCraft container engine and any Docker engine (containers, images, volumes, networks, events, migration)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "codecraft-containers"
+path = "src/main.rs"
+
+[lib]
+name = "codecraft_containers_app"
+path = "src/lib.rs"
+
+[dependencies]
+codecraft-containers.workspace = true
+# design tokens (`theme::Theme`) and the app icon: the monitor looks like the IDE (AGENTS.md rule 6)
+codecraft-ui-egui.workspace = true
+egui.workspace = true
+eframe.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[dev-dependencies]
+egui_kittest = "0.36"
+tempfile.workspace = true
+
+[lints]
+workspace = true

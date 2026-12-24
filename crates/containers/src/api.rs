@@ -87,6 +87,12 @@ pub struct ContainerSummary {
     pub status: String,
     pub ports: Vec<Port>,
     pub labels: Vec<(String, String)>,
+    /// The image's id (`sha256:…`; `image` is the name it was started from).
+    #[serde(default)]
+    pub image_id: String,
+    /// Names of the named volumes it mounts.
+    #[serde(default)]
+    pub volumes: Vec<String>,
 }
 
 fn labels(v: &Value) -> Vec<(String, String)> {
@@ -132,6 +138,19 @@ pub fn parse_containers(v: &Value) -> Vec<ContainerSummary> {
                 })
                 .unwrap_or_default(),
             labels: c.get("Labels").map(labels).unwrap_or_default(),
+            image_id: s(c, "ImageID"),
+            volumes: c
+                .get("Mounts")
+                .and_then(Value::as_array)
+                .map(|ms| {
+                    ms.iter()
+                        .filter(|m| m.get("Type").and_then(Value::as_str) == Some("volume"))
+                        .map(|m| s(m, "Name"))
+                        .filter(|n| !n.is_empty())
+                        .take(256)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
         .collect()
 }
@@ -220,6 +239,11 @@ pub struct Sample {
     pub net_rx: u64,
     pub net_tx: u64,
     pub pids: u64,
+    /// Bytes read from and written to block devices (cumulative).
+    #[serde(default)]
+    pub blk_read: u64,
+    #[serde(default)]
+    pub blk_write: u64,
 }
 
 impl Sample {
@@ -244,7 +268,20 @@ impl Sample {
                 tx = tx.saturating_add(u(n, "tx_bytes"));
             }
         }
+        let (mut blk_read, mut blk_write) = (0u64, 0u64);
+        if let Some(ios) = v.pointer("/blkio_stats/io_service_bytes_recursive").and_then(Value::as_array) {
+            for io in ios.iter().take(1024) {
+                let n = u(io, "value");
+                match io.get("op").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref() {
+                    Some("read") => blk_read = blk_read.saturating_add(n),
+                    Some("write") => blk_write = blk_write.saturating_add(n),
+                    _ => {}
+                }
+            }
+        }
         Self {
+            blk_read,
+            blk_write,
             cpu_total: u(&usage, "total_usage"),
             system_total: u(&cpu, "system_cpu_usage"),
             online_cpus: online.max(1),
@@ -267,6 +304,10 @@ pub struct Stats {
     pub net_rx: u64,
     pub net_tx: u64,
     pub pids: u64,
+    #[serde(default)]
+    pub blk_read: u64,
+    #[serde(default)]
+    pub blk_write: u64,
 }
 
 impl Stats {
@@ -286,11 +327,73 @@ impl Stats {
             net_rx: cur.net_rx,
             net_tx: cur.net_tx,
             pids: cur.pids,
+            blk_read: cur.blk_read,
+            blk_write: cur.blk_write,
         }
     }
 
     pub fn mem_percent(&self) -> f64 {
         if self.mem_limit == 0 { 0.0 } else { self.mem_used as f64 / self.mem_limit as f64 * 100.0 }
+    }
+}
+
+/// `GET /system/df`: what images, containers, volumes and the build cache take on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskUsage {
+    /// Sum of the image layers (shared layers counted once).
+    pub layers_size: u64,
+    pub images: Vec<ImageUsage>,
+    pub volumes: Vec<VolumeUsage>,
+    /// Container id → writable layer size.
+    pub containers: Vec<(String, u64)>,
+    pub build_cache: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUsage {
+    pub id: String,
+    pub size: u64,
+    pub shared_size: u64,
+    /// Containers using it (`-1` from the engine = unknown, kept as `None`).
+    pub containers: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeUsage {
+    pub name: String,
+    /// Bytes (`None` when the engine did not compute it).
+    pub size: Option<u64>,
+    /// Containers mounting it (`None` = unknown).
+    pub ref_count: Option<u64>,
+}
+
+/// A non-negative count, `None` for the engine's `-1` (not computed) or a missing field.
+fn known(v: &Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(Value::as_i64).and_then(|n| u64::try_from(n).ok())
+}
+
+pub fn parse_disk_usage(v: &Value) -> DiskUsage {
+    let list = |key: &str| v.get(key).and_then(Value::as_array).map(|a| a.iter().take(MAX_ITEMS).collect::<Vec<_>>()).unwrap_or_default();
+    DiskUsage {
+        layers_size: u(v, "LayersSize"),
+        images: list("Images")
+            .into_iter()
+            .map(|im| ImageUsage {
+                id: s(im, "Id"),
+                size: u(im, "Size"),
+                shared_size: known(im, "SharedSize").unwrap_or(0),
+                containers: known(im, "Containers"),
+            })
+            .collect(),
+        volumes: list("Volumes")
+            .into_iter()
+            .map(|vol| {
+                let usage = vol.get("UsageData").cloned().unwrap_or(Value::Null);
+                VolumeUsage { name: s(vol, "Name"), size: known(&usage, "Size"), ref_count: known(&usage, "RefCount") }
+            })
+            .collect(),
+        containers: list("Containers").into_iter().map(|c| (s(c, "Id"), u(c, "SizeRw"))).collect(),
+        build_cache: list("BuildCache").into_iter().fold(0u64, |acc, b| acc.saturating_add(u(b, "Size"))),
     }
 }
 
@@ -588,6 +691,18 @@ impl Client {
         Ok(Sample::parse(&v))
     }
 
+    /// Stats every second until closed: one JSON sample per line (parse with [`Sample::parse`]).
+    pub fn stats_stream(&self, id: &str) -> Result<Stream, Error> {
+        let mut s = self.stream("GET", &format!("/containers/{}/stats?stream=1", seg(id)?), None)?;
+        s.demux = s.demux.raw();
+        Ok(s)
+    }
+
+    /// `GET /system/df` (the engine walks every volume: can take seconds on big ones).
+    pub fn disk_usage(&self) -> Result<DiskUsage, Error> {
+        Ok(parse_disk_usage(&self.get_json("/system/df")?))
+    }
+
     /// Follow a container's log (`tail` lines first).
     pub fn logs(&self, id: &str, tail: usize, follow: bool) -> Result<Stream, Error> {
         let path = format!(
@@ -780,6 +895,9 @@ mod tests {
         assert_eq!(c[0].ports[0].display(), "0.0.0.0:8080->80/tcp");
         assert_eq!(c[0].ports[1].display(), "443/tcp");
         assert_eq!(c[0].labels, [("com.docker.compose.project".to_string(), "site".to_string())]);
+        let m = parse_containers(&json!([{"Id":"a","ImageID":"sha256:9","Mounts":[
+            {"Type":"volume","Name":"pgdata"},{"Type":"bind","Source":"/x"},{"Type":"volume"}]}]));
+        assert_eq!((m[0].image_id.as_str(), m[0].volumes.as_slice()), ("sha256:9", ["pgdata".to_string()].as_slice()));
         assert!(parse_containers(&json!({"not": "a list"})).is_empty());
 
         let im = parse_images(&json!([{"Id":"sha256:1","RepoTags":["rust:1","<none>:<none>"],"Size":10,"Created":5}]));
@@ -806,6 +924,29 @@ mod tests {
         assert_eq!(Stats::between(None, &b).cpu_percent, 0.0);
         assert_eq!(Stats::between(Some(&b), &a).cpu_percent, 0.0, "counters going back are not negative");
         assert_eq!(Sample::parse(&Value::Null).online_cpus, 1);
+        let io = Sample::parse(&json!({"blkio_stats": {"io_service_bytes_recursive": [
+            {"major":8,"op":"read","value":10},{"op":"Read","value":5},{"op":"write","value":7},{"op":"total","value":99}]}}));
+        assert_eq!((io.blk_read, io.blk_write), (15, 7));
+        assert_eq!(Sample::parse(&json!({"blkio_stats": {"io_service_bytes_recursive": null}})).blk_read, 0);
+    }
+
+    #[test]
+    fn disk_usage_parses_and_unknowns_stay_unknown() {
+        let d = parse_disk_usage(&json!({
+            "LayersSize": 1000,
+            "Images": [{"Id":"sha256:1","Size":600,"SharedSize":100,"Containers":2},{"Id":"sha256:2","Size":5,"SharedSize":-1,"Containers":-1}],
+            "Volumes": [{"Name":"pg","UsageData":{"Size":4096,"RefCount":1}},{"Name":"x","UsageData":{"Size":-1,"RefCount":-1}},{"Name":"y"}],
+            "Containers": [{"Id":"c1","SizeRw":12}],
+            "BuildCache": [{"Size":3},{"Size":4}]
+        }));
+        assert_eq!(d.layers_size, 1000);
+        assert_eq!(d.images[0].containers, Some(2));
+        assert_eq!((d.images[1].containers, d.images[1].shared_size), (None, 0));
+        assert_eq!((d.volumes[0].size, d.volumes[0].ref_count), (Some(4096), Some(1)));
+        assert_eq!((d.volumes[1].size, d.volumes[2].size), (None, None));
+        assert_eq!(d.containers, [("c1".to_string(), 12)]);
+        assert_eq!(d.build_cache, 7);
+        assert_eq!(parse_disk_usage(&json!("nonsense")), DiskUsage::default());
     }
 
     #[test]

@@ -451,6 +451,11 @@ e2e` (3.2 s).
   `cliPluginsExtraDirs`, added by `ccengine install-cli --register-plugins` on request).
 - **Logs**: `~/.codecraft/engine/logs/{daemon,console,provision,vmm}.log` (`console` = agent +
   dockerd).
+- **Monitor**: Code Craft Containers (`apps/codecraft-containers`, `docs/containers-monitor.md`)
+  reads `status` over the control socket every 5 s (this never boots the VM), uses `docker.sock`
+  only while `state` is `running`, holds its events stream only while containers run (so it does
+  not defeat the idle stop), shows the disk-guard fields and sends `disk_resume` /
+  `start_low_disk`.
 - **Agents/sandboxes**: an IDE-driven agent sandbox can use the same engine with
   `network_egress: false`, narrowed `shares` and read-only mounts, or run its own engine home
   (`CODECRAFT_ENGINE_HOME`) with its own VM.
@@ -518,7 +523,7 @@ supported yet and exit 1; `codecraft-vmm --check` reports no backend. Plan, in o
 - The keychain credential helper installed by `install-cli` is a new binary: macOS asks once for
   keychain access to credentials saved by OrbStack's/Docker's helper (a pull through it blocks
   until that dialog is answered).
-- No GUI; no Kubernetes; no Linux "machines".
+- No Kubernetes; no Linux "machines". (The GUI is Code Craft Containers, `docs/containers-monitor.md`.)
 - Proxies (`HTTP_PROXY`) of the host are not applied to the guest (corporate proxy setups).
 - Signing/notarization of `codecraft-vmm` for distribution (ad-hoc signing works locally).
 - Disk guard: it watches the host filesystem, not the guest's ext4 (a full `data.img`, at

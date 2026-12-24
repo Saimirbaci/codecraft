@@ -426,6 +426,9 @@ pub struct DockerState {
     connection_gen: u64,
     /// The CodeCraft engine: start, stop, status.
     pub local: LocalEngine,
+    /// The Code Craft Containers monitor (`codecraft-containers`); `None` = found next to the app.
+    /// Tests point it at a fake.
+    pub monitor_program: Option<PathBuf>,
     /// Connections added from discovered sockets that have no Docker context (the CodeCraft
     /// engine); reached with `docker --host`.
     added_contexts: Vec<String>,
@@ -470,6 +473,7 @@ impl Default for DockerState {
             endpoints_loaded: false,
             connection_gen: 0,
             local: LocalEngine { home: EngineHome::current(), ..LocalEngine::default() },
+            monitor_program: None,
             added_contexts: Vec::new(),
             last_refresh: None,
             generation: 0,
@@ -608,6 +612,32 @@ impl DockerState {
 }
 
 /// A program name resolved on `PATH` (plus the usual tool directories); a path is kept.
+/// The Code Craft Containers executable's file name.
+pub const MONITOR_BIN: &str = "codecraft-containers";
+/// The nested app that holds it in the macOS bundle (`Contents/Helpers/…`), so it has its own
+/// name and icon in the Dock.
+pub const MONITOR_APP: &str = "Code Craft Containers.app";
+
+/// Where the monitor is, relative to the running app's executable `exe`: the macOS bundle's
+/// `Contents/Helpers/Code Craft Containers.app/Contents/MacOS/`, then beside the executable
+/// (cargo's target directory, the Linux `bin/`, Windows), then `../Resources/bin`, then the
+/// stable install's `bin/` above a Linux/Windows `factory/` payload.
+pub fn monitor_candidates(exe: &Path) -> Vec<PathBuf> {
+    let name = format!("{MONITOR_BIN}{}", std::env::consts::EXE_SUFFIX);
+    let Some(dir) = exe.parent() else { return Vec::new() };
+    vec![
+        dir.join("../Helpers").join(MONITOR_APP).join("Contents/MacOS").join(&name),
+        dir.join(&name),
+        dir.join("../Resources/bin").join(&name),
+        dir.join("..").join(&name),
+    ]
+}
+
+/// The monitor next to `exe`, if it is installed.
+pub fn find_monitor(exe: &Path) -> Option<PathBuf> {
+    monitor_candidates(exe).into_iter().find(|p| p.is_file())
+}
+
 pub fn resolve_program(program: &str) -> PathBuf {
     let p = PathBuf::from(program);
     if p.components().count() > 1 {

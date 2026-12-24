@@ -16,6 +16,7 @@
 | app | `codecraft` | Desktop binary (eframe). |
 | app | `codecraft-launcher` | Stable, background boot supervisor; release entry point with an independent factory payload. |
 | app | `codecraft-cli` | Headless binary over the same engine. |
+| app | `codecraft-containers` | Code Craft Containers: native container monitor window (package `codecraft-containers-app`; `docs/containers-monitor.md`). Standalone or opened by `docker.monitor.open`. |
 | app | `codecraft-server` | Runs on SSH hosts for Remote Development: serves the project's tree, files, search and changes over ssh stdio (see `docs/remote-server.md`). |
 
 `cargo xtask layers` fails if a crate depends on its own layer or a higher one, or if anything

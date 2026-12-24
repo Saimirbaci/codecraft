@@ -37,6 +37,7 @@ crates/
 apps/
   codecraft                  desktop app (eframe)
   codecraft-cli              headless CLI (commands, check, diagnostics)
+  codecraft-containers       Code Craft Containers: the container monitor window (docs/containers-monitor.md)
 xtask/                       cargo xtask layers | catalog | parity
 tools/observe/               observation scripts (Accessibility menu dump), dev-only
 ```

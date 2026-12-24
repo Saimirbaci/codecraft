@@ -1002,7 +1002,7 @@ impl eframe::App for App {
 }
 
 /// The app icon (the same artwork as the bundle's `.icns`, see `xtask/src/icon.rs`).
-fn app_icon() -> Option<egui::IconData> {
+pub fn app_icon() -> Option<egui::IconData> {
     let png = include_bytes!("../assets/app-icon.png");
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
     Some(egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() })
