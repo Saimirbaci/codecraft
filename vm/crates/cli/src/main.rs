@@ -7,6 +7,8 @@
 #[cfg(unix)]
 mod app;
 #[cfg(unix)]
+mod migrate;
+#[cfg(unix)]
 mod tools;
 
 use std::process::ExitCode;

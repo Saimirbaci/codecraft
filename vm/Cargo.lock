@@ -16,6 +16,7 @@ name = "ccengine"
 version = "0.1.0"
 dependencies = [
  "codecraft-engine-proto",
+ "serde",
  "serde_json",
  "sha2",
 ]
