@@ -509,8 +509,13 @@ e2e` (3.2 s).
 `codecraft-engined`, `codecraft-vmm`, the static guest agent) and lays them out with libkrun, the
 CodeCraft kernel and their license texts in the running app's `Contents/Resources/engine/`
 (`bin/`, `guest/`, `lib/`, `SOURCES.md`, `manifest.json` with every file's size and SHA-256 and an
-`id` over all of them). `codecraft-vmm` is signed with `vm/hvf-entitlements.plist`
-(Hypervisor.framework) when the app is signed inside-out. libkrun and the kernel are staged
+`id` over all of them). The Mach-O files are signed when they are laid out, before the
+manifest records them (the app's inside-out signing skips this folder, and its seal still covers
+it): `codecraft-vmm` with `vm/hvf-entitlements.plist` (Hypervisor.framework), or, for ad-hoc
+builds, `vm/hvf-entitlements-adhoc.plist`, which adds `disable-library-validation`. Without a Team
+ID the hardened runtime refuses to load libkrun/libkrunfw ("mapping process and mapped file have
+different Team IDs"); a Developer ID build shares one team and needs only the hypervisor
+entitlement. libkrun and the kernel are staged
 beforehand, once per version bump, in `vm/dist/lib` (git-ignored; `CODECRAFT_ENGINE_LIBS` points
 elsewhere):
 

@@ -37,6 +37,9 @@ pub const LIB_FILES: [&str; 6] = [
 pub const LIB_LINKS: [(&str, &str); 2] = [("libkrun.dylib", "libkrun.1.dylib"), ("libkrunfw.dylib", "libkrunfw.5.dylib")];
 /// What `codecraft-vmm` is signed with: the Hypervisor.framework entitlement.
 pub const VMM_ENTITLEMENTS: &str = "vm/hvf-entitlements.plist";
+/// The same plus `disable-library-validation`, for ad-hoc signing: without a Team ID the hardened
+/// runtime refuses to load libkrun/libkrunfw ("different Team IDs").
+pub const VMM_ENTITLEMENTS_AD_HOC: &str = "vm/hvf-entitlements-adhoc.plist";
 /// The kernel config additions that make it the CodeCraft kernel.
 const KERNEL_ADDITIONS: &str = "vm/scripts/kernel/libkrunfw-5.6.4-codecraft.config";
 
@@ -180,8 +183,12 @@ source: https://github.com/containers/libkrunfw/archive/refs/tags/v5.6.4.tar.gz.
 On request we provide the complete corresponding source (GPL-2.0 section 3); see the release\n  \
 assets or open an issue on the repository.\n";
 
-/// Lay out `<app>/Contents/Resources/engine/` from the builds and the staged libraries.
-pub fn install_into(root: &Path, app: &Path) -> Result<PathBuf, String> {
+/// Lay out `<app>/Contents/Resources/engine/` from the builds and the staged libraries. With a
+/// `signer` (macOS), the Mach-O files are signed here, `codecraft-vmm` with the hypervisor
+/// entitlement, before the manifest records their sizes and hashes: the app's inside-out signing
+/// leaves this folder alone (`sign::nested_code`), so the manifest stays true, and the app's seal
+/// still covers every file.
+pub fn install_into(root: &Path, app: &Path, signer: Option<(&crate::sign::Runner, &crate::sign::Signer)>) -> Result<PathBuf, String> {
     let libs = libs_dir(root);
     check_kernel(root, &libs)?;
     let dir = app.join(BUNDLE_DIR);
@@ -198,6 +205,13 @@ pub fn install_into(root: &Path, app: &Path) -> Result<PathBuf, String> {
         let executable = !rel.ends_with(".config") && !rel.contains("LICENSE");
         if executable {
             package::make_executable(&dest)?;
+        }
+        if let Some((runner, signer)) = signer
+            && crate::sign::is_mach_o(&dest)
+        {
+            let file = if signer.is_ad_hoc() { VMM_ENTITLEMENTS_AD_HOC } else { VMM_ENTITLEMENTS };
+            let entitlements = rel.ends_with("/codecraft-vmm").then(|| root.join(file));
+            runner.run(&signer.sign_code(&dest, entitlements.as_deref()))?;
         }
         let size = std::fs::metadata(&dest).map_err(|e| format!("{}: {e}", dest.display()))?.len();
         let sha256 = codecraft_update::sha256_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
@@ -253,7 +267,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = fake_root(dir.path(), "CONFIG_X=y\nCONFIG_WIREGUARD=y\nCONFIG_IP_MULTIPLE_TABLES=y\n");
         let app = dir.path().join("CodeCraft.app");
-        let engine = install_into(&root, &app).unwrap();
+        let engine = install_into(&root, &app, None).unwrap();
         assert_eq!(engine, app.join(BUNDLE_DIR));
         for f in ["bin/ccengine", "bin/codecraft-engined", "bin/codecraft-vmm", "guest/codecraft-guest", "lib/libkrunfw.5.dylib", "SOURCES.md"] {
             assert!(engine.join(f).is_file(), "{f}");
@@ -269,11 +283,11 @@ mod tests {
         assert_eq!(vmm["sha256"].as_str().unwrap(), codecraft_update::sha256_file(&engine.join("bin/codecraft-vmm")).unwrap());
         // Same inputs, same id; a changed file, a new id.
         let first = m["id"].clone();
-        install_into(&root, &app).unwrap();
+        install_into(&root, &app, None).unwrap();
         let again: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(engine.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(again["id"], first);
         std::fs::write(target_dir(&root).join("release/ccengine"), "new").unwrap();
-        install_into(&root, &app).unwrap();
+        install_into(&root, &app, None).unwrap();
         let changed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(engine.join("manifest.json")).unwrap()).unwrap();
         assert_ne!(changed["id"], first);
     }
@@ -285,11 +299,20 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let root = fake_root(dir.path(), "CONFIG_X=y\nCONFIG_WIREGUARD=y\n");
-        let err = install_into(&root, &dir.path().join("CodeCraft.app")).unwrap_err();
+        let err = install_into(&root, &dir.path().join("CodeCraft.app"), None).unwrap_err();
         assert!(err.contains("CONFIG_IP_MULTIPLE_TABLES"), "{err}");
         std::fs::remove_file(libs_dir(&root).join("libkrunfw-kernel.config")).unwrap();
         let err = check_kernel(&root, &libs_dir(&root)).unwrap_err();
         assert!(err.contains("build-kernel.sh"), "{err}");
+    }
+
+    #[test]
+    fn both_vmm_entitlement_files_grant_the_hypervisor() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let release = std::fs::read_to_string(root.join(VMM_ENTITLEMENTS)).unwrap();
+        let ad_hoc = std::fs::read_to_string(root.join(VMM_ENTITLEMENTS_AD_HOC)).unwrap();
+        assert!(release.contains("com.apple.security.hypervisor") && !release.contains("disable-library-validation"));
+        assert!(ad_hoc.contains("com.apple.security.hypervisor") && ad_hoc.contains("disable-library-validation"));
     }
 
     #[test]

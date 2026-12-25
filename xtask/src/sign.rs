@@ -247,6 +247,9 @@ pub fn nested_code(app: &Path, main_executable: &Path) -> Result<Vec<PathBuf>, S
     Ok(found)
 }
 
+/// The engine's folder inside an app (`engine::BUNDLE_DIR`), signed by `engine::install_into`.
+const ENGINE_DIR: &str = "Contents/Resources/engine";
+
 const BUNDLE_EXTENSIONS: &[&str] = &["framework", "app", "xpc", "appex", "bundle", "plugin"];
 
 fn walk(dir: &Path, main_executable: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -259,6 +262,11 @@ fn walk(dir: &Path, main_executable: &Path, found: &mut Vec<PathBuf>) -> Result<
             continue;
         }
         if meta.is_dir() {
+            // The container engine is signed when it is laid out (its manifest records the signed
+            // files' hashes); re-signing it here would change them.
+            if p.ends_with(ENGINE_DIR) {
+                continue;
+            }
             walk(&p, main_executable, found)?;
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
             if BUNDLE_EXTENSIONS.contains(&ext) {
@@ -532,6 +540,22 @@ mod tests {
 
     fn strings(c: &Cmd) -> Vec<&str> {
         std::iter::once(c.program.as_str()).chain(c.args.iter().map(String::as_str)).collect()
+    }
+
+    #[test]
+    fn inside_out_signing_leaves_the_pre_signed_engine_alone() {
+        assert_eq!(ENGINE_DIR, crate::engine::BUNDLE_DIR);
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("CodeCraft.app");
+        let macho = [0xcfu8, 0xfa, 0xed, 0xfe, 0, 0, 0, 0];
+        for rel in ["Contents/Resources/engine/bin/ccengine", "Contents/Resources/engine/lib/libkrun.1.dylib", "Contents/Resources/bin/tool"] {
+            let p = app.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, macho).unwrap();
+        }
+        let main = app.join("Contents/MacOS/codecraft");
+        let nested = nested_code(&app, &main).unwrap();
+        assert_eq!(nested, vec![app.join("Contents/Resources/bin/tool")]);
     }
 
     #[test]

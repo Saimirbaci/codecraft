@@ -416,7 +416,9 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
     // ~/.codecraft/engine. Signed with the app (codecraft-vmm with the hypervisor entitlement).
     if bundles_engine(opts) {
         crate::engine::build(root, opts)?;
-        crate::engine::install_into(root, &running_app)?;
+        let (runner, signer) = (opts.runner(), opts.signer());
+        let sign = cfg!(target_os = "macos").then_some((&runner, &signer));
+        crate::engine::install_into(root, &running_app, sign)?;
     }
     if !opts.layout_only && cfg!(target_os = "macos") {
         if opts.version_payload.is_none() {
