@@ -217,12 +217,10 @@ pub fn install_into(root: &Path, app: &Path, signer: Option<(&crate::sign::Runne
         let sha256 = codecraft_update::sha256_file(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         files.push(ManifestFile { path: rel, size, sha256, executable });
     }
-    let mut links = Vec::new();
-    for (name, target) in LIB_LINKS {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, dir.join("lib").join(name)).map_err(|e| format!("lib/{name}: {e}"))?;
-        links.push(ManifestLink { path: format!("lib/{name}"), target: target.into() });
-    }
+    // The links are only listed: Install creates them in the engine's home. The app itself holds
+    // no links (self-update payloads must be plain files and folders).
+    let links: Vec<ManifestLink> =
+        LIB_LINKS.iter().map(|(name, target)| ManifestLink { path: format!("lib/{name}"), target: (*target).into() }).collect();
     std::fs::write(dir.join("SOURCES.md"), SOURCES_MD).map_err(|e| format!("SOURCES.md: {e}"))?;
     let id_input: String = files.iter().map(|f| format!("{} {}\n", f.path, f.sha256)).collect();
     let id_file = dir.join(".id-input");
@@ -272,12 +270,23 @@ mod tests {
         for f in ["bin/ccengine", "bin/codecraft-engined", "bin/codecraft-vmm", "guest/codecraft-guest", "lib/libkrunfw.5.dylib", "SOURCES.md"] {
             assert!(engine.join(f).is_file(), "{f}");
         }
-        assert_eq!(std::fs::read_link(engine.join("lib/libkrun.dylib")).unwrap(), PathBuf::from("libkrun.1.dylib"));
+        // No links in the app (update payloads refuse them); the manifest lists them for Install.
+        let mut stack = vec![engine.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let ft = std::fs::symlink_metadata(e.path()).unwrap().file_type();
+                assert!(!ft.is_symlink(), "{} is a link", e.path().display());
+                if ft.is_dir() {
+                    stack.push(e.path());
+                }
+            }
+        }
         let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(engine.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(m["engine_version"], "0.2.0");
         assert_eq!(m["kernel"], "codecraft");
         assert_eq!(m["files"].as_array().unwrap().len(), HOST_BINARIES.len() + 1 + LIB_FILES.len());
         assert_eq!(m["id"].as_str().unwrap().len(), 64);
+        assert_eq!(m["links"][0], serde_json::json!({ "path": "lib/libkrun.dylib", "target": "libkrun.1.dylib" }));
         let vmm = m["files"].as_array().unwrap().iter().find(|f| f["path"] == "bin/codecraft-vmm").unwrap();
         assert_eq!(vmm["executable"], true);
         assert_eq!(vmm["sha256"].as_str().unwrap(), codecraft_update::sha256_file(&engine.join("bin/codecraft-vmm")).unwrap());
