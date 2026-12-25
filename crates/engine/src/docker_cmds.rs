@@ -107,7 +107,9 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "{} — the CodeCraft container engine (its own VM; `~/.codecraft/engine`): whether it is installed and \
              its last status (read in the background; call again for a fresh one) → {installed, home, status: \
              {state, engine_version, uptime_secs, last_boot_ms, containers_running, cpus, memory_mib, ports, \
-             last_error, …}|null, action: \"start\"|\"stop\"|null, error, connection, selected}",
+             last_error, …}|null, action: \"start\"|\"stop\"|\"install\"|\"restart\"|null, error, connection, selected, \
+             bundle: {state: notInstalled|unknown|updateAvailable|upToDate, engineVersion, appVersion, kernel}|null, \
+             restartNeeded}",
             Context::Global,
             always,
             engine_status,
@@ -135,6 +137,35 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             |s, _| {
                 docker::stop_engine(s).map_err(CommandError::Failed)?;
                 Ok(json!({ "action": "stop" }))
+            },
+        ),
+        spec(
+            "docker.engine.install",
+            "Docker: Install or Update CodeCraft Engine",
+            None,
+            "{} — install the CodeCraft container engine shipped inside this app into `~/.codecraft/engine`, or \
+             update it. Only the engine's own programs, guest agent and libraries change; its disks (images, \
+             containers, volumes), config.json and the docker CLI are never touched. A running engine keeps \
+             running and uses the new files after `docker.engine.restart`; asynchronous: poll \
+             `docker.engine.status` (bundle.state, restartNeeded)",
+            Context::Global,
+            bundle_available,
+            |s, _| {
+                docker::install_engine(s).map_err(CommandError::Failed)?;
+                Ok(json!({ "action": "install" }))
+            },
+        ),
+        spec(
+            "docker.engine.restart",
+            "Docker: Restart CodeCraft Engine",
+            None,
+            "{} — shut the CodeCraft engine down (its containers stop cleanly) and start it again, e.g. to \
+             use an updated engine; asynchronous",
+            Context::Global,
+            engine_installed,
+            |s, _| {
+                docker::restart_engine(s).map_err(CommandError::Failed)?;
+                Ok(json!({ "action": "restart" }))
             },
         ),
         spec(
@@ -475,6 +506,10 @@ fn stats(s: &mut Session, _: &Value) -> CmdResult {
     Ok(json!({ "stats": stats, "api": api }))
 }
 
+fn bundle_available(s: &Session) -> Result<(), String> {
+    if s.docker.local.bundle.is_some() { Ok(()) } else { Err("This build of CodeCraft has no bundled engine".into()) }
+}
+
 fn engine_installed(s: &Session) -> Result<(), String> {
     if s.docker.local.installed() { Ok(()) } else { Err("The CodeCraft engine is not installed".into()) }
 }
@@ -542,6 +577,13 @@ fn engine_status(s: &mut Session, _: &Value) -> CmdResult {
         "error": d.local.error,
         "connection": docker::engine_connection(d),
         "selected": docker::showing_engine(d),
+        "bundle": d.local.bundle.as_ref().map(|b| json!({
+            "state": d.local.bundle_state,
+            "engineVersion": b.manifest.engine_version,
+            "appVersion": b.manifest.app_version,
+            "kernel": b.manifest.kernel,
+        })),
+        "restartNeeded": d.local.restart_needed,
     }))
 }
 

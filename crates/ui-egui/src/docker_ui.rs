@@ -66,10 +66,28 @@ pub fn show_services(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
     }
 }
 
-/// The CodeCraft engine (when installed): its state, Start/Stop, and switching the panel to it.
+/// The CodeCraft engine (when installed or bundled with the app): its state, Start/Stop,
+/// Install/Update from the app's copy, and switching the panel to it.
 fn engine_strip(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) {
     let l = &s.docker.local;
     if !l.installed() {
+        if l.bundle.is_some() {
+            ui.horizontal(|ui| {
+                let busy = l.action.is_some();
+                let text = if busy { "installing…" } else { "not installed" };
+                ui.label(RichText::new("●").color(theme.text_disabled));
+                ui.label(RichText::new(format!("CodeCraft Engine: {text}")).color(theme.text_muted)).on_hover_text(
+                    "CodeCraft's own container engine (a small VM running Docker; no OrbStack or Docker Desktop needed). \
+                     It comes with this app; installing puts it in ~/.codecraft/engine.",
+                );
+                if ui.add_enabled(!busy, egui::Button::new("Install").small()).clicked() {
+                    cmds.push(("docker.engine.install", Value::Null));
+                }
+                if let Some(e) = &l.error {
+                    ui.label(RichText::new(e).color(theme.error));
+                }
+            });
+        }
         return;
     }
     ui.horizontal(|ui| {
@@ -77,6 +95,8 @@ fn engine_strip(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) 
         let (dot, text) = match l.action {
             Some(docker::LocalAction::Start) => (theme.warning, "starting…".to_string()),
             Some(docker::LocalAction::Stop) => (theme.warning, "stopping…".to_string()),
+            Some(docker::LocalAction::Install) => (theme.warning, "updating…".to_string()),
+            Some(docker::LocalAction::Restart) => (theme.warning, "restarting…".to_string()),
             None => match l.status.as_ref() {
                 Some(st) if st.running() => {
                     let n = st.containers_running;
@@ -101,6 +121,26 @@ fn engine_strip(ui: &mut egui::Ui, s: &Session, theme: &Theme, cmds: &mut Cmds) 
         }
         ui.label(RichText::new(format!("CodeCraft Engine: {text}")).color(theme.text_muted)).on_hover_text(hover);
         let busy = l.action.is_some();
+        if l.restart_needed
+            && ui
+                .add_enabled(!busy, egui::Button::new(RichText::new("Restart to Update").color(theme.warning)).small())
+                .on_hover_text("The engine was updated while it ran. Restarting stops its containers cleanly and starts it again on the new version.")
+                .clicked()
+        {
+            cmds.push(("docker.engine.restart", Value::Null));
+        }
+        if !l.restart_needed
+            && l.can_install()
+            && ui
+                .add_enabled(!busy, egui::Button::new("Update").small())
+                .on_hover_text(
+                    "Install the engine that comes with this version of CodeCraft. Only the engine's programs change; \
+                     images, containers, volumes and settings are kept.",
+                )
+                .clicked()
+        {
+            cmds.push(("docker.engine.install", Value::Null));
+        }
         if l.running() {
             if !docker::showing_engine(&s.docker)
                 && ui

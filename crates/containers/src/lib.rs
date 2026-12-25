@@ -10,8 +10,10 @@
 //! - [`api`]: the calls and their data ([`api::Client`]).
 //! - [`stream`]: multiplexed log streams and line splitting.
 //! - [`engine`]: the CodeCraft engine's status, start and stop.
+//! - [`bundle`]: the engine shipped inside the app, and installing or updating it.
 
 pub mod api;
+pub mod bundle;
 pub mod endpoint;
 pub mod engine;
 pub mod http;

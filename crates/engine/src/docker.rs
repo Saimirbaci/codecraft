@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use codecraft_cargo::{RunEvent, RunHandle};
+use codecraft_containers::bundle::{Bundle as EngineBundle, State as BundleState};
 use codecraft_containers::engine::{Home as EngineHome, Status as EngineStatus};
 use codecraft_containers::http::Closer;
 use codecraft_containers::{Client, Endpoint, EngineInfo, Sample, Stats};
@@ -331,6 +332,10 @@ enum Msg {
 pub enum LocalAction {
     Start,
     Stop,
+    /// Install or update the engine from the one bundled with the app.
+    Install,
+    /// Shut down and start again (to run updated engine files).
+    Restart,
 }
 
 impl LocalAction {
@@ -338,6 +343,8 @@ impl LocalAction {
         match self {
             Self::Start => "Starting the CodeCraft engine",
             Self::Stop => "Stopping the CodeCraft engine",
+            Self::Install => "Installing the CodeCraft engine",
+            Self::Restart => "Restarting the CodeCraft engine",
         }
     }
 }
@@ -361,6 +368,13 @@ pub struct LocalEngine {
     /// Bumped by every start and stop.
     #[serde(skip)]
     epoch: u64,
+    /// The engine shipped inside this app (`Contents/Resources/engine`), if any.
+    #[serde(skip)]
+    pub bundle: Option<EngineBundle>,
+    /// How the installed engine compares with the bundled one (`None`: no bundle).
+    pub bundle_state: Option<BundleState>,
+    /// The engine files were updated while it ran: it uses them after a restart.
+    pub restart_needed: bool,
 }
 
 impl LocalEngine {
@@ -370,6 +384,25 @@ impl LocalEngine {
 
     pub fn running(&self) -> bool {
         self.status.as_ref().is_some_and(EngineStatus::running)
+    }
+
+    /// The engine bundled with the app whose executable is `exe`.
+    pub fn with_bundle_of(mut self, exe: Option<&Path>) -> Self {
+        self.bundle = exe.and_then(EngineBundle::for_executable);
+        self.refresh_bundle_state();
+        self
+    }
+
+    pub fn refresh_bundle_state(&mut self) {
+        self.bundle_state = match (&self.bundle, &self.home) {
+            (Some(b), Some(h)) => Some(b.state(h)),
+            _ => None,
+        };
+    }
+
+    /// Install/Update Engine applies: a bundle that differs from what is installed.
+    pub fn can_install(&self) -> bool {
+        matches!(self.bundle_state, Some(BundleState::NotInstalled | BundleState::UpdateAvailable | BundleState::Unknown))
     }
 }
 
@@ -472,7 +505,8 @@ impl Default for DockerState {
             dirty: None,
             endpoints_loaded: false,
             connection_gen: 0,
-            local: LocalEngine { home: EngineHome::current(), ..LocalEngine::default() },
+            local: LocalEngine { home: EngineHome::current(), ..LocalEngine::default() }
+                .with_bundle_of(std::env::current_exe().ok().as_deref()),
             monitor_program: None,
             added_contexts: Vec::new(),
             last_refresh: None,
@@ -718,6 +752,54 @@ pub fn stop_engine(s: &mut Session) -> Result<(), String> {
     Ok(())
 }
 
+/// Install or update the CodeCraft engine from the copy inside the app. Only the engine's own
+/// files change (`codecraft_containers::bundle`); a running engine keeps running and uses them
+/// after a restart ([`restart_engine`]).
+pub fn install_engine(s: &mut Session) -> Result<(), String> {
+    let l = &s.docker.local;
+    let bundle = l.bundle.clone().ok_or_else(|| "This build of CodeCraft has no bundled engine".to_string())?;
+    let home = l.home.clone().ok_or_else(|| "no home directory".to_string())?;
+    if l.action.is_some() {
+        return Ok(());
+    }
+    s.docker.local.action = Some(LocalAction::Install);
+    s.docker.local.error = None;
+    s.docker.local.epoch = s.docker.local.epoch.wrapping_add(1);
+    let epoch = s.docker.local.epoch;
+    s.status = format!("{}…", LocalAction::Install.label());
+    s.docker.spawn(move || {
+        let running = home.status().is_ok_and(|st| st.running());
+        let result = bundle
+            .install(&home, running)
+            .map_err(|e| e.to_string())
+            .and_then(|_| home.status().map_err(|e| e.to_string()));
+        Msg::Local { action: Some(LocalAction::Install), epoch, result }
+    });
+    Ok(())
+}
+
+/// Shut the CodeCraft engine down (its containers stop cleanly) and start it again.
+pub fn restart_engine(s: &mut Session) -> Result<(), String> {
+    let home = s.docker.local.home.clone().filter(EngineHome::installed).ok_or_else(|| "The CodeCraft engine is not installed".to_string())?;
+    if s.docker.local.action.is_some() {
+        return Ok(());
+    }
+    if showing_engine(&s.docker) {
+        select_connection(s, None);
+    }
+    s.docker.local.action = Some(LocalAction::Restart);
+    s.docker.local.error = None;
+    s.docker.local.epoch = s.docker.local.epoch.wrapping_add(1);
+    let epoch = s.docker.local.epoch;
+    s.status = format!("{}…", LocalAction::Restart.label());
+    s.docker.spawn(move || Msg::Local {
+        action: Some(LocalAction::Restart),
+        epoch,
+        result: home.shutdown().and_then(|_| home.start()).map_err(|e| e.to_string()),
+    });
+    Ok(())
+}
+
 /// The name of the connection that reaches the CodeCraft engine, when it is known.
 pub fn engine_connection(d: &DockerState) -> Option<String> {
     let sock = d.engine_socket()?;
@@ -764,13 +846,29 @@ fn local_done(s: &mut Session, action: Option<LocalAction>, epoch: u64, result: 
                 d.merge_engine_contexts();
             }
             match action {
-                Some(LocalAction::Start) => {
+                Some(LocalAction::Start | LocalAction::Restart) => {
+                    if action == Some(LocalAction::Restart) {
+                        s.docker.local.restart_needed = false;
+                    }
                     s.status = "The CodeCraft engine is running".into();
                     if let Some(name) = engine_connection(&s.docker) {
                         select_connection(s, Some(name));
                     }
                 }
-                Some(LocalAction::Stop) => s.status = "The CodeCraft engine stopped".into(),
+                Some(LocalAction::Stop) => {
+                    s.docker.local.restart_needed = false;
+                    s.status = "The CodeCraft engine stopped".into();
+                }
+                Some(LocalAction::Install) => {
+                    let l = &mut s.docker.local;
+                    l.refresh_bundle_state();
+                    l.restart_needed = l.running();
+                    s.status = if l.restart_needed {
+                        "The CodeCraft engine was updated; restart it to use the new version".into()
+                    } else {
+                        "The CodeCraft engine is installed".into()
+                    };
+                }
                 None => {}
             }
         }

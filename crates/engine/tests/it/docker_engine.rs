@@ -154,3 +154,77 @@ fn live_engine_start_list_stop() {
     assert_eq!(s.docker.local.error, None);
     assert!(!s.docker.local.running());
 }
+
+/// A fake engine bundle like `cargo xtask bundle` lays out (`manifest.json` plus its files).
+fn fake_bundle(dir: &Path, id: &str, body: &str) -> codecraft_containers::bundle::Bundle {
+    let root = dir.join(format!("bundle-{id}"));
+    let mut files = Vec::new();
+    for rel in ["bin/ccengine", "bin/codecraft-engined", "bin/codecraft-vmm", "guest/codecraft-guest", "lib/libkrunfw.5.dylib"] {
+        let text = if rel == "bin/ccengine" { body.to_string() } else { format!("{rel} {id}") };
+        std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(rel), &text).unwrap();
+        files.push(json!({ "path": rel, "size": text.len(), "sha256": "x", "executable": true }));
+    }
+    let manifest = json!({ "engine_version": id, "app_version": "0.5.31", "id": id, "kernel": "codecraft", "files": files,
+        "links": [{ "path": "lib/libkrunfw.dylib", "target": "libkrunfw.5.dylib" }] });
+    std::fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+    codecraft_containers::bundle::Bundle::open(&root).unwrap()
+}
+
+/// Install from the app's bundled engine, then an update while it runs: the engine's data and
+/// settings are kept, and the panel asks for a restart, which shuts down and starts it again.
+#[test]
+fn the_bundled_engine_installs_updates_and_restarts() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let home = tmp.path().join("h");
+    let mut s = Session::new();
+    s.lsp_enabled = false;
+    s.isolate_home(&home);
+    let engine = home.join("engine-isolated");
+    assert!(s.execute("docker.engine.install", &Value::Null).is_err(), "no bundle: disabled");
+    let calls = engine.join("calls");
+    // The bundled ccengine answers like the real one.
+    let ccengine = format!(
+        "echo \"$@\" >> '{}'\necho '{{\"state\":\"running\",\"docker_host\":\"unix:///x\"}}'",
+        calls.display()
+    );
+    s.docker.local.bundle = Some(fake_bundle(tmp.path(), "v1", &ccengine));
+    s.docker.local.refresh_bundle_state();
+    let st = s.execute("docker.engine.status", &Value::Null).unwrap();
+    assert_eq!(st["installed"], false);
+    assert_eq!(st["bundle"]["state"], "notInstalled");
+    assert_eq!(st["bundle"]["kernel"], "codecraft");
+
+    s.execute("docker.engine.install", &Value::Null).unwrap();
+    pump_until(&mut s, "the install", |s| s.docker.local.action.is_none());
+    assert_eq!(s.docker.local.error, None);
+    assert!(s.docker.local.installed());
+    let st = s.execute("docker.engine.status", &Value::Null).unwrap();
+    assert_eq!(st["bundle"]["state"], "upToDate");
+    assert_eq!(st["restartNeeded"], false, "not running: nothing to restart");
+
+    // Data the engine owns, then it runs (its control socket answers).
+    std::fs::create_dir_all(engine.join("vm")).unwrap();
+    std::fs::write(engine.join("vm/data.img"), "volumes").unwrap();
+    std::fs::write(engine.join("config.json"), "{\"cpus\":8}").unwrap();
+    let ops = Arc::new(Mutex::new(Vec::new()));
+    control_socket(&engine.join("engine.sock"), ops.clone());
+    s.docker.local.bundle = Some(fake_bundle(tmp.path(), "v2", &ccengine));
+    s.docker.local.refresh_bundle_state();
+    assert!(s.docker.local.can_install());
+    s.execute("docker.engine.install", &Value::Null).unwrap();
+    pump_until(&mut s, "the update", |s| s.docker.local.action.is_none());
+    assert_eq!(s.docker.local.error, None);
+    assert_eq!(std::fs::read_to_string(engine.join("guest/codecraft-guest")).unwrap(), "guest/codecraft-guest v2");
+    assert_eq!(std::fs::read_to_string(engine.join("vm/data.img")).unwrap(), "volumes");
+    assert_eq!(std::fs::read_to_string(engine.join("config.json")).unwrap(), "{\"cpus\":8}");
+    let st = s.execute("docker.engine.status", &Value::Null).unwrap();
+    assert_eq!((st["bundle"]["state"].as_str(), st["restartNeeded"].as_bool()), (Some("upToDate"), Some(true)));
+
+    s.execute("docker.engine.restart", &Value::Null).unwrap();
+    pump_until(&mut s, "the restart", |s| s.docker.local.action.is_none());
+    assert_eq!(s.docker.local.error, None);
+    assert!(!s.docker.local.restart_needed);
+    assert!(ops.lock().unwrap().iter().any(|o| o == "shutdown"));
+    assert!(std::fs::read_to_string(&calls).unwrap().contains("start --json"));
+}
