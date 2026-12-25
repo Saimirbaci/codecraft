@@ -399,6 +399,12 @@ The stable entry point accepts `--factory`, `--version-id <id>`, `--status`, and
 `/Applications/CodeCraft.app/Contents/MacOS/codecraft-launcher --factory`.
 See [m18-plan.md](m18-plan.md) for health deadlines, rollback, tests and manual GUI checks.
 
+The macOS bundle carries the container engine with the CodeCraft guest kernel
+(`Contents/Resources/engine`; docs/engine-design.md, "Shipped with the app"). Stage libkrun and
+the kernel in `vm/dist/lib` once per engine change (the commands are there), or set
+`CODECRAFT_SKIP_ENGINE=1`; `bundle` refuses a stock kernel. Attach the libkrun kernel source
+tarball named in the engine's `SOURCES.md` to the GitHub release (GPL-2.0).
+
 Self-update payload builds use `cargo xtask bundle --profile selfupdate --version-payload <dir>`.
 The stable launcher additionally accepts `--wait-pid <pid> --version-id <id> --wait-lock` for
 handoff: wait for the prior app, acquire supervision, then boot the requested version. The wait

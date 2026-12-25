@@ -20,6 +20,7 @@
 //!   keeping what the current build uses (`clean.rs`).
 
 mod clean;
+mod engine;
 mod icon;
 mod package;
 mod server;

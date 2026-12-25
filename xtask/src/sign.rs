@@ -186,12 +186,24 @@ impl Signer {
     pub fn app_commands(&self, app: &Path, nested: &[PathBuf], entitlements: &Path) -> Vec<Cmd> {
         let mut nested = nested.to_vec();
         nested.sort_by(|a, b| depth(b).cmp(&depth(a)).then_with(|| a.cmp(b)));
-        let mut cmds: Vec<Cmd> = nested.iter().map(|p| self.sign_code(p, None)).collect();
+        let mut cmds: Vec<Cmd> =
+            nested.iter().map(|p| self.sign_code(p, nested_entitlements(p, entitlements).as_deref())).collect();
         cmds.push(self.sign_code(app, Some(entitlements)));
         cmds.push(verify_app(app));
         cmds.push(display(app));
         cmds
     }
+}
+
+/// Nested code with entitlements of its own: the container engine's `codecraft-vmm` runs the VM
+/// (Hypervisor.framework). Its file sits in the workspace root that holds the app's
+/// entitlements (`<root>/apps/codecraft/macos/CodeCraft.entitlements`).
+fn nested_entitlements(code: &Path, app_entitlements: &Path) -> Option<PathBuf> {
+    if code.file_name()? != "codecraft-vmm" {
+        return None;
+    }
+    let root = app_entitlements.ancestors().nth(ENTITLEMENTS.split('/').count())?;
+    Some(root.join(crate::engine::VMM_ENTITLEMENTS))
 }
 
 fn depth(p: &Path) -> usize {
@@ -520,6 +532,20 @@ mod tests {
 
     fn strings(c: &Cmd) -> Vec<&str> {
         std::iter::once(c.program.as_str()).chain(c.args.iter().map(String::as_str)).collect()
+    }
+
+    #[test]
+    fn the_engine_vmm_is_signed_with_the_hypervisor_entitlement() {
+        let root = Path::new("/repo");
+        let app_ent = root.join(ENTITLEMENTS);
+        let vmm = Path::new("/b/CodeCraft.app/Contents/Resources/engine/bin/codecraft-vmm");
+        assert_eq!(nested_entitlements(vmm, &app_ent), Some(root.join("vm/hvf-entitlements.plist")));
+        assert_eq!(nested_entitlements(Path::new("/b/x/bin/ccengine"), &app_ent), None);
+        let signer = Signer::resolve(Some("-"), None);
+        let cmds = signer.app_commands(Path::new("/b/CodeCraft.app"), &[vmm.to_path_buf()], &app_ent);
+        let first = cmds[0].to_string();
+        assert!(first.contains("--entitlements /repo/vm/hvf-entitlements.plist") && first.ends_with("codecraft-vmm"), "{first}");
+        assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(crate::engine::VMM_ENTITLEMENTS).is_file());
     }
 
     #[test]

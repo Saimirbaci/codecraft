@@ -153,7 +153,7 @@ dockerd's `host-gateway` is 10.200.0.1 too.
 Firewall backend: the libkrunfw kernel has no `xt_addrtype`, which dockerd's iptables backend
 requires, so dockerd runs with `firewall-backend: nftables` (supported since Docker 28).
 
-### Guest kernel: stock libkrunfw, or our build for VPN and Kubernetes workloads
+### Guest kernel: our build is the default (VPN and Kubernetes workloads)
 
 The stock libkrunfw 5.6.4 kernel (Linux 6.12.115, `config-libkrunfw_aarch64`) runs Docker,
 compose and ordinary images, but lacks what VPN and Kubernetes containers need (checked against
@@ -183,8 +183,13 @@ change: the agent and system image are the same for both kernels. Licensing is u
 (GPL-2.0 kernel in an LGPL-2.1 library): shipping it means shipping the libkrun kernel tarball
 URL, libkrunfw's config and our additions file, which are all in this repository or public.
 `ccengine doctor` says which kernel is installed (`lib/libkrunfw-kernel.config` is the built
-kernel's `.config`). Making it the default would mean publishing the built library (or
-`kernel.c`) with the engine rather than building it on each machine.
+kernel's `.config`) and warns about the stock one.
+
+**It is the default** (2026-12-24): the app carries the engine with this kernel
+(`Contents/Resources/engine`, see "Shipped with the app" below), and `cargo xtask bundle` refuses a
+stock `libkrunfw` (it checks the staged `libkrunfw-kernel.config` against the additions file).
+The engine folder holds `SOURCES.md` with the exact source URLs and the full kernel `.config`; a
+release should also attach the libkrun kernel tarball (or offer it, GPL-2.0 §3).
 
 Verified with our kernel (2026-12-24, 2 vCPU / 2 GiB guest):
 - **gluetun** (`qmcgaw/gluetun`, `--cap-add NET_ADMIN --device /dev/net/tun`, custom WireGuard
@@ -497,6 +502,34 @@ site + published port, redis, a client resolving services by name; `compose exec
 and socket-activated restart; daemon `kill -9` → restart adopts the VM, container and port
 survive; offline sandbox policy. Automated: `CODECRAFT_ENGINE_E2E=1 cargo test -p ccengine --test
 e2e` (3.2 s).
+
+## Shipped with the app
+
+`cargo xtask bundle` (macOS) builds the engine's release programs (`ccengine`,
+`codecraft-engined`, `codecraft-vmm`, the static guest agent) and lays them out with libkrun, the
+CodeCraft kernel and their license texts in the running app's `Contents/Resources/engine/`
+(`bin/`, `guest/`, `lib/`, `SOURCES.md`, `manifest.json` with every file's size and SHA-256 and an
+`id` over all of them). `codecraft-vmm` is signed with `vm/hvf-entitlements.plist`
+(Hypervisor.framework) when the app is signed inside-out. libkrun and the kernel are staged
+beforehand, once per version bump, in `vm/dist/lib` (git-ignored; `CODECRAFT_ENGINE_LIBS` points
+elsewhere):
+
+```sh
+CODECRAFT_ENGINE_HOME=$PWD/vm/dist vm/scripts/build-libkrun.sh
+CODECRAFT_ENGINE_HOME=$PWD/vm/dist DOCKER=<engine>/bin/docker DOCKER_HOST=unix://<engine>/docker.sock \
+  vm/scripts/build-kernel.sh      # compiles the kernel on a running engine (~12–25 min)
+```
+
+`CODECRAFT_SKIP_ENGINE=1` bundles without it. In the IDE, Services › Docker shows **Install**
+(no engine yet) or **Update** (the installed files differ from the app's) on the CodeCraft Engine
+line (commands `docker.engine.install`, `docker.engine.restart`). Installing copies exactly the
+manifest's files into `~/.codecraft/engine` (`codecraft_containers::bundle`): each is copied next
+to its destination and compared byte for byte with the app's copy first, then swapped in with an
+atomic rename, and a failure puts the replaced files back. `vm/` (images, containers, volumes),
+`config.json`, logs and the `docker` CLI are never touched. A running engine keeps running on the
+files it has open; the panel then offers **Restart to Update** (a clean shutdown, so containers
+stop as with `ccengine shutdown`, then a start). What was installed is recorded in
+`~/.codecraft/engine/.bundle.json`.
 
 ## 5. Contract with the IDE
 

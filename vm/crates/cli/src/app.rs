@@ -481,7 +481,8 @@ fn cmd_doctor(paths: &EnginePaths) -> Result<(), String> {
     check("libkrun", paths.lib_dir().join(krun).exists(), "run vm/scripts/build-libkrun.sh");
     check("libkrunfw (guest kernel)", paths.lib_dir().join(krunfw).exists(), "run vm/scripts/build-libkrun.sh");
     let kernel_config = fs::read_to_string(paths.lib_dir().join(KERNEL_CONFIG_FILE)).ok();
-    println!("[info] {}", kernel_note(kernel_config.as_deref()));
+    // The CodeCraft kernel is the default (the app bundles it); the stock one cannot run gluetun or kind.
+    println!("[{}] {}", if kernel_config.is_some() { "info" } else { "warn" }, kernel_note(kernel_config.as_deref()));
     let vmm = sibling("codecraft-vmm", paths);
     check("codecraft-vmm", vmm.exists(), "run vm/scripts/install.sh");
     check("codecraft-engined", daemon_binary(paths).exists(), "run vm/scripts/install.sh");
@@ -528,7 +529,7 @@ fn kernel_note(config: Option<&str>) -> String {
     let has = |opt: &str| config.is_some_and(|c| c.lines().any(|l| l.trim() == format!("{opt}=y")));
     match config {
         None => "guest kernel: stock libkrunfw (no iptables matches, policy routing or WireGuard: \
-                 gluetun and kind need vm/scripts/build-kernel.sh)"
+                 gluetun and kind need the CodeCraft kernel: Update Engine in CodeCraft, or vm/scripts/build-kernel.sh)"
             .to_string(),
         Some(_) => {
             let features: Vec<&str> = [

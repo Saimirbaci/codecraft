@@ -378,6 +378,10 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
         if !opts.layout_only && std::env::var_os(crate::server::SKIP_ENV).is_none() {
             crate::server::build(root, opts)?;
         }
+        if bundles_engine(opts) {
+            crate::engine::build(root, opts)?;
+            println!("# lay out {}/{} from vm/ and {}", payload_layout.app.display(), crate::engine::BUNDLE_DIR, crate::engine::libs_dir(root).display());
+        }
         println!("# lay out {} (factory payload + stable launcher unless --version-payload)", payload_layout.app.display());
         if !opts.layout_only {
             if opts.version_payload.is_none() {
@@ -408,6 +412,12 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
         let builds = crate::server::build(root, opts)?;
         crate::server::install_into(&running_app, &builds)?;
     }
+    // The container engine (vm/) with its guest kernel; Install/Update Engine copies it into
+    // ~/.codecraft/engine. Signed with the app (codecraft-vmm with the hypervisor entitlement).
+    if bundles_engine(opts) {
+        crate::engine::build(root, opts)?;
+        crate::engine::install_into(root, &running_app)?;
+    }
     if !opts.layout_only && cfg!(target_os = "macos") {
         if opts.version_payload.is_none() {
             sign_bundle(root, opts, &AppLayout::new(&layout.app.join("Contents/Resources/factory")))?;
@@ -415,6 +425,12 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
         sign_bundle(root, opts, &layout)?;
     }
     println!("{}", layout.app.display()); Ok(layout.app)
+}
+
+/// Whether `bundle` includes the container engine: macOS builds (it runs on Hypervisor.framework
+/// there; Linux uses the distribution's libkrun), unless `CODECRAFT_SKIP_ENGINE` is set.
+fn bundles_engine(opts: &Options) -> bool {
+    !opts.layout_only && cfg!(target_os = "macos") && std::env::var_os(crate::engine::SKIP_ENV).is_none()
 }
 
 /// The disk image `dmg` writes: `<target>/bundle/CodeCraft-<version>.dmg`.
