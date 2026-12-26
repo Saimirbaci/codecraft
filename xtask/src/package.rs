@@ -378,6 +378,9 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
         if !opts.layout_only && std::env::var_os(crate::server::SKIP_ENV).is_none() {
             crate::server::build(root, opts)?;
         }
+        if bundles_docview(opts) {
+            crate::docview::build(root, opts)?;
+        }
         if bundles_engine(opts) {
             crate::engine::build(root, opts)?;
             println!("# lay out {}/{} from vm/ and {}", payload_layout.app.display(), crate::engine::BUNDLE_DIR, crate::engine::libs_dir(root).display());
@@ -412,6 +415,11 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
         let builds = crate::server::build(root, opts)?;
         crate::server::install_into(&running_app, &builds)?;
     }
+    // The document viewer's helper (PDF/DOCX tabs), signed with the app as nested code.
+    if bundles_docview(opts) {
+        let helper = crate::docview::build(root, opts)?;
+        crate::docview::install_into(root, &running_app, &helper)?;
+    }
     // The container engine (vm/) with its guest kernel; Install/Update Engine copies it into
     // ~/.codecraft/engine. Signed with the app (codecraft-vmm with the hypervisor entitlement).
     if bundles_engine(opts) {
@@ -433,6 +441,11 @@ pub fn bundle(root: &Path, opts: &Options) -> Result<PathBuf, String> {
 /// there; Linux uses the distribution's libkrun), unless `CODECRAFT_SKIP_ENGINE` is set.
 fn bundles_engine(opts: &Options) -> bool {
     !opts.layout_only && cfg!(target_os = "macos") && std::env::var_os(crate::engine::SKIP_ENV).is_none()
+}
+
+/// Whether `bundle` includes the document viewer's helper (unless `CODECRAFT_SKIP_DOCVIEW`).
+fn bundles_docview(opts: &Options) -> bool {
+    !opts.layout_only && std::env::var_os(crate::docview::SKIP_ENV).is_none()
 }
 
 /// The disk image `dmg` writes: `<target>/bundle/CodeCraft-<version>.dmg`.

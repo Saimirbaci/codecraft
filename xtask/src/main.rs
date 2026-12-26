@@ -20,6 +20,7 @@
 //!   keeping what the current build uses (`clean.rs`).
 
 mod clean;
+mod docview;
 mod engine;
 mod icon;
 mod package;

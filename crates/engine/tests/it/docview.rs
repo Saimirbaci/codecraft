@@ -192,3 +192,34 @@ fn without_a_helper_the_tab_explains_and_offers_another_app() {
     });
     assert_eq!(codecraft_engine::docview::editor_app(&doc_path).1, "WordCraft");
 }
+
+/// The real helper (opt-in: `CODECRAFT_DOCVIEW=<built codecraft-docview>`) on its own fixtures:
+/// both formats open, render with ink on the page, and find their text.
+#[test]
+fn the_real_helper_shows_the_pdf_and_docx_fixtures() {
+    let Some(helper) = std::env::var_os("CODECRAFT_DOCVIEW").map(PathBuf::from) else { return };
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docview/tests/fixtures");
+    for (name, pages, kind) in [("hello.pdf", 2, "pdf"), ("hello.docx", 1, "docx")] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(name);
+        std::fs::copy(fixtures.join(name), &file).unwrap();
+        let mut s = session(dir.path());
+        s.docview.program = Some(helper.clone());
+        let editor = s.open_file(&file).unwrap();
+        let doc = s.ws.editor(editor).unwrap().doc;
+        pump_until(&mut s, "the open", |s| s.docview.view(doc).is_some_and(|v| v.ready() || matches!(v.state, codecraft_engine::docview::ViewState::Failed { .. })));
+        let st = s.execute("docview.state", &Value::Null).unwrap();
+        assert_eq!((st["pages"].as_u64(), st["kind"].as_str()), (Some(pages), Some(kind)), "{st}");
+        pump_until(&mut s, "page 1", |s| {
+            codecraft_engine::docview::want_pages(s, doc, &[0], 2.0);
+            s.docview.view(doc).is_some_and(|v| v.image(0).is_some())
+        });
+        let img = s.docview.view(doc).unwrap().image(0).unwrap().clone();
+        assert!(img.rgba.chunks(4).any(|px| px[0] < 128), "{name}: the page has ink");
+        s.execute("docview.find", &json!({ "query": "hello docview" })).unwrap();
+        pump_until(&mut s, "find", |s| s.docview.view(doc).is_some_and(|v| v.find.pending_pages == 0));
+        assert_eq!(s.docview.view(doc).unwrap().find.matches.len(), 1, "{name}");
+        let _ = s.save_all();
+        assert_eq!(std::fs::read(&file).unwrap(), std::fs::read(fixtures.join(name)).unwrap(), "{name} is unchanged");
+    }
+}
