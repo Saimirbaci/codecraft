@@ -629,6 +629,8 @@ pub(crate) fn autosave(s: &mut Session) {
 /// Quitting, closing the window or the project: with hot exit on, keep every buffer (written
 /// now) and leave the files for the next start; otherwise save the documents as before.
 pub fn quit_save(s: &mut Session) {
+    // Tables are not kept by hot exit: their edits are saved.
+    crate::csvtable::save_and_wait(s, None, std::time::Duration::from_secs(600));
     if active(s) {
         sync(s, true);
         s.hot_exit.forget();

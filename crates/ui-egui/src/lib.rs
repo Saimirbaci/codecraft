@@ -53,6 +53,7 @@ mod misc_ui;
 mod native_menu;
 mod navbar;
 mod notebook_ui;
+mod csv_ui;
 mod docview_ui;
 mod panels;
 mod popups;
@@ -139,6 +140,7 @@ pub struct UiState {
     pub terminal: terminal_panel::TerminalUi,
     pub web: web_ui::WebUi,
     pub docview: docview_ui::DocViewUi,
+    pub csv: csv_ui::CsvUi,
     /// Git tool windows, branch popup and dialogs view state.
     pub vcs: vcs_panels::VcsUi,
     /// Refactoring preview, file dialogs and Hierarchy view state.
@@ -190,6 +192,7 @@ impl UiState {
             terminal: terminal_panel::TerminalUi::default(),
             web: web_ui::WebUi::default(),
             docview: docview_ui::DocViewUi::default(),
+            csv: csv_ui::CsvUi::default(),
             vcs: vcs_panels::VcsUi::default(),
             refactor: refactor_ui::RefactorUi::default(),
             prefs: settings_ui::PrefsUi::default(),

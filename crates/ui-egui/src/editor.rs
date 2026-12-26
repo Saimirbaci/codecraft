@@ -720,6 +720,11 @@ pub fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, eid: EditorId)
     settings.editor_font_size = codecraft_engine::appearance::chrome(s).editor_font_size;
     let Some(editor) = s.ws.editor(eid).cloned() else { return };
     // A Jupyter notebook that parsed shows as cells (M12 track PY).
+    // A CSV/TSV shows as an editable table.
+    if s.csv.tables.contains_key(&editor.doc) {
+        crate::csv_ui::show(ui, s, st, editor.doc);
+        return;
+    }
     // A PDF or DOCX shows as pages (the document viewer).
     if s.ws.doc(editor.doc).is_some_and(|d| d.viewer) {
         crate::docview_ui::show(ui, s, st, editor.doc);

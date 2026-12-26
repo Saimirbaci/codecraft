@@ -63,6 +63,7 @@ impl Session {
         if od.viewer {
             // Not text: the document viewer reloads the file itself.
             crate::docview::file_changed(self, id);
+            crate::csvtable::file_changed(self, id);
             return false;
         }
         if od.doc.is_modified() {

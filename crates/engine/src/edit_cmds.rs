@@ -130,6 +130,12 @@ pub(crate) fn run_op(
 }
 
 fn undo(s: &mut Session, _: &Value) -> CmdResult {
+    if let Some(doc) = crate::csvtable::active(s) {
+        if !crate::csvtable::undo(s, doc) {
+            s.status = "Nothing to undo".into();
+        }
+        return ok();
+    }
     let Some((editor, od)) = s.ws.active_mut() else { return ok() };
     match od.doc.undo() {
         Some(sels) => {
@@ -147,6 +153,12 @@ fn undo(s: &mut Session, _: &Value) -> CmdResult {
 }
 
 fn redo(s: &mut Session, _: &Value) -> CmdResult {
+    if let Some(doc) = crate::csvtable::active(s) {
+        if !crate::csvtable::redo(s, doc) {
+            s.status = "Nothing to redo".into();
+        }
+        return ok();
+    }
     let Some((editor, od)) = s.ws.active_mut() else { return ok() };
     match od.doc.redo() {
         Some(sels) => {

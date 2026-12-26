@@ -87,7 +87,7 @@ fn layer_of(name: &str) -> Option<u8> {
         "codecraft-text" | "codecraft-syntax" | "codecraft-fs" | "codecraft-lsp" | "codecraft-cargo"
         | "codecraft-dap" | "codecraft-db" | "codecraft-agent" | "codecraft-mcp" | "codecraft-term"
         | "codecraft-vcs" | "codecraft-http" | "codecraft-remote" | "codecraft-profile" | "codecraft-selfupdate" | "codecraft-spec"
-        | "codecraft-handoff" | "codecraft-update" | "codecraft-web"
+        | "codecraft-handoff" | "codecraft-csv" | "codecraft-update" | "codecraft-web"
         | "codecraft-containers" | "codecraft-picore" => 0,
         "codecraft-workspace" => 1,
         "codecraft-engine" => 2,

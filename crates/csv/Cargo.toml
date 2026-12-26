@@ -1,0 +1,15 @@
+[package]
+name = "codecraft-csv"
+description = "CodeCraft CSV tables: an incremental row index, block reads, an edit overlay and a streaming save, for files of any size"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

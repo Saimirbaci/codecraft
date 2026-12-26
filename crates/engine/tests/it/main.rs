@@ -36,6 +36,7 @@ mod analysis_live;
 mod app_update;
 mod completion_e2e;
 mod cpp_clion;
+mod csvtable;
 mod database;
 mod database_dq;
 mod database_dx;

@@ -898,6 +898,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "codecraft-csv"
+version = "0.5.33"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "codecraft-dap"
 version = "0.5.33"
 dependencies = [
@@ -941,6 +948,7 @@ dependencies = [
  "codecraft-agent",
  "codecraft-cargo",
  "codecraft-containers",
+ "codecraft-csv",
  "codecraft-dap",
  "codecraft-db",
  "codecraft-fs",

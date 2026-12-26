@@ -58,6 +58,12 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
 
 /// Close a tab; pinned tabs stay unless closed explicitly by id. Notifies the language server.
 pub(crate) fn close(s: &mut Session, id: EditorId) {
+    // A table saves its edits before its tab goes (as text tabs do below).
+    if let Some(doc) = s.ws.editor(id).map(|e| e.doc)
+        && s.csv.tables.contains_key(&doc)
+    {
+        crate::csvtable::closing(s, doc);
+    }
     if let Some(od) = s.ws.close_editor(id) {
         if od.doc.is_modified()
             && !crate::hot_exit::keep_on_close(s, od.id)
