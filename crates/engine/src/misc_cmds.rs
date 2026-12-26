@@ -282,6 +282,11 @@ fn can_add_bom(s: &Session) -> Result<(), String> {
 
 fn active_doc(s: &Session) -> Result<(codecraft_workspace::DocId, Option<PathBuf>), CommandError> {
     let (_, d) = s.ws.active().ok_or_else(|| CommandError::Disabled("no editor is open".into()))?;
+    if d.viewer {
+        // Encodings, line separators and byte order marks are text operations; a PDF or DOCX
+        // in the viewer has none (and set_bom would rewrite its bytes).
+        return Err(CommandError::Disabled("the file is shown in a document viewer".into()));
+    }
     Ok((d.id, d.path.clone()))
 }
 

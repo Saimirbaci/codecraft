@@ -56,6 +56,8 @@ mod decorations;
 pub mod deployment;
 pub mod docker;
 mod docker_cmds;
+pub mod docview;
+mod docview_cmds;
 pub mod docker_target;
 pub mod duplicates;
 mod edit_cmds;
@@ -276,6 +278,8 @@ pub struct Session {
     pub panes: panes::PaneState,
     /// The pages of web panes.
     pub web: web::WebState,
+    /// PDF and DOCX files shown in the document viewer.
+    pub docview: docview::DocViews,
     /// Container sandboxes and sandboxed command runs.
     pub sandbox: sandbox::SandboxState,
     pub ws: Workspace,
@@ -436,6 +440,7 @@ impl Session {
             app_update: app_update::State::default(),
             panes: panes::PaneState::default(),
             web: web::WebState::default(),
+            docview: docview::DocViews::default(),
             sandbox: sandbox::SandboxState::default(),
             ws: Workspace::new(),
             popup: None,
@@ -706,6 +711,7 @@ impl Session {
         changed |= terminal::pump(self);
         changed |= web::pump(self);
         changed |= panes::sync(self);
+        changed |= docview::pump(self);
         self.record_frame_section("terminal::pump", section_started.elapsed());
         changed |= vcs::pump(self);
         changed |= watch::pump(self);
@@ -927,6 +933,20 @@ impl Session {
         let external = remote::external_cache(self).is_some_and(|cache| path.starts_with(cache));
         let doc = match self.ws.doc_by_path(&path) {
             Some(d) => d,
+            None if docview::is_document_path(&path) && !external => {
+                // PDF and DOCX: an empty, read-only document the viewer draws (never saved).
+                if !path.is_file() {
+                    return Err(CommandError::Failed(format!("{} is not a file", path.display())));
+                }
+                let id = self.ws.add_document(Some(path.clone()), "");
+                if let Some(od) = self.ws.doc_mut(id) {
+                    od.disk_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    od.read_only = true;
+                    od.viewer = true;
+                }
+                docview::opened(self, id, &path);
+                id
+            }
             None => {
                 let (text, encoding, bom) = misc::encoding::read_document(&path).map_err(CommandError::Failed)?;
                 let language = misc::language_for(&self.ws.settings, &path);

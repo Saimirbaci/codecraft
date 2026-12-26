@@ -60,6 +60,11 @@ impl Session {
     pub(crate) fn reload_if_unmodified(&mut self, path: &Path) -> bool {
         let Some(id) = self.ws.doc_by_path(path) else { return false };
         let Some(od) = self.ws.doc(id) else { return false };
+        if od.viewer {
+            // Not text: the document viewer reloads the file itself.
+            crate::docview::file_changed(self, id);
+            return false;
+        }
         if od.doc.is_modified() {
             return false;
         }

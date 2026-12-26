@@ -166,6 +166,10 @@ pub fn disk_bytes(od: &OpenDocument) -> Result<Vec<u8>, String> {
 
 /// Save a document to `path` in its encoding (atomic, like every other save).
 pub fn write_document(path: &Path, od: &OpenDocument) -> Result<(), String> {
+    if od.viewer {
+        // Its text is empty: writing it would destroy the PDF or DOCX.
+        return Err(format!("{} is shown in a viewer and is not saved from CodeCraft", path.display()));
+    }
     if od.encoding == TextEncoding::Utf8 && !od.bom {
         return codecraft_fs::write_text_file_atomic(path, &od.doc.to_disk_text()).map_err(|e| e.to_string());
     }

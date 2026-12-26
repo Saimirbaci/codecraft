@@ -113,6 +113,9 @@ pub struct OpenDocument {
     pub doc: Document,
     pub language: Language,
     pub read_only: bool,
+    /// A file shown by a viewer instead of as text (a PDF or DOCX page view): its text is empty
+    /// and must never be written to the file (saving refuses it).
+    pub viewer: bool,
     /// The encoding the file was read in and is saved in.
     pub encoding: TextEncoding,
     /// The file starts with a byte order mark (kept on save).
@@ -146,6 +149,7 @@ impl OpenDocument {
             doc,
             language,
             read_only: false,
+            viewer: false,
             encoding: TextEncoding::Utf8,
             bom: false,
             disk_mtime: None,

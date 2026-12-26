@@ -53,6 +53,7 @@ mod misc_ui;
 mod native_menu;
 mod navbar;
 mod notebook_ui;
+mod docview_ui;
 mod panels;
 mod popups;
 mod profiler_ui;
@@ -137,6 +138,7 @@ pub struct UiState {
     /// Terminal tool window view state (selection drag, wheel, blink, focus).
     pub terminal: terminal_panel::TerminalUi,
     pub web: web_ui::WebUi,
+    pub docview: docview_ui::DocViewUi,
     /// Git tool windows, branch popup and dialogs view state.
     pub vcs: vcs_panels::VcsUi,
     /// Refactoring preview, file dialogs and Hierarchy view state.
@@ -187,6 +189,7 @@ impl UiState {
             debug: debug_panel::DebugUi::default(),
             terminal: terminal_panel::TerminalUi::default(),
             web: web_ui::WebUi::default(),
+            docview: docview_ui::DocViewUi::default(),
             vcs: vcs_panels::VcsUi::default(),
             refactor: refactor_ui::RefactorUi::default(),
             prefs: settings_ui::PrefsUi::default(),

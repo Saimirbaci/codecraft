@@ -571,6 +571,9 @@ fn check_dirty(s: &Session, args: &Value) -> ToolResult {
 fn save_doc(s: &mut Session, id: DocId) -> Result<(), String> {
     let Some(od) = s.ws.doc_mut(id) else { return Err("document is not open".into()) };
     let Some(path) = od.path.clone() else { return Err("the document has no file".into()) };
+    if od.viewer {
+        return Err(format!("{} is shown in a viewer and is not saved from CodeCraft", path.display()));
+    }
     codecraft_fs::write_text_file_atomic(&path, &od.doc.to_disk_text()).map_err(|e| e.to_string())?;
     od.doc.mark_saved();
     od.disk_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
