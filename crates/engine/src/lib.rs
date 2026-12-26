@@ -56,6 +56,7 @@ mod decorations;
 pub mod deployment;
 pub mod docker;
 mod docker_cmds;
+pub mod cli_launcher;
 pub mod csvtable;
 mod csvtable_cmds;
 pub mod docview;
