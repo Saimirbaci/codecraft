@@ -1,0 +1,86 @@
+# codecraft-docview: read-only PDF and DOCX renderer the IDE runs as a separate process.
+#
+# Its own cargo workspace (like `vm/`), separate from the IDE workspace, because the Craft
+# libraries it reuses need `[patch.crates-io]` entries (their vendored hayro/krilla/vello forks)
+# that must not touch CodeCraft's own Cargo.lock. Never add this directory to the root workspace.
+#
+# Pinned revisions (both repos move daily; bump them together, see README.md):
+#   storytold/craft-libs  c09cc994ba803972cbf7ae7f0c911035a6f43ce4  (2026-12-15; the rev wordcraft pins)
+#   storytold/wordcraft   03aa92e062aef3b340476a6aca43a7f24d775e37  (2026-12-26 main)
+[workspace]
+resolver = "3"
+
+[package]
+name = "codecraft-docview"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+description = "Headless read-only PDF/DOCX page renderer for CodeCraft (JSON lines over stdio)"
+publish = false
+
+[[bin]]
+name = "codecraft-docview"
+path = "src/main.rs"
+
+[lib]
+name = "codecraft_docview"
+path = "src/lib.rs"
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[dependencies]
+serde_json = "1"
+kurbo = "0.13"
+# PDF: hayro (via craft-pdf's `raster` feature) for pages, hayro-interpret for positioned text.
+craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", features = ["raster"] }
+# DOCX: WordCraft's reader, layout and vello_cpu rasteriser (no egui anywhere below these).
+wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "03aa92e062aef3b340476a6aca43a7f24d775e37" }
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "03aa92e062aef3b340476a6aca43a7f24d775e37" }
+wordcraft-fonts = { git = "https://github.com/storytold/wordcraft", rev = "03aa92e062aef3b340476a6aca43a7f24d775e37" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "03aa92e062aef3b340476a6aca43a7f24d775e37" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "03aa92e062aef3b340476a6aca43a7f24d775e37" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+
+# Dependencies optimised even in debug builds: page rendering is unusably slow at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Unwinding stays on: a panic inside a backend becomes an error reply (catch_unwind), not a dead helper.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"
+
+# craft-libs' own [patch.crates-io] at the pinned rev (minus its egui/winit forks, which nothing
+# here uses). Cargo does not apply a dependency's patches, so they are repeated here; cargo finds
+# each package by name anywhere in the craft-libs repository (its `vendor/` folder).
+[patch.crates-io]
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+skrifa = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
