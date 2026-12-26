@@ -1,0 +1,35 @@
+[package]
+name = "codecraft-macos-open"
+description = "CodeCraft: receive the files Finder and the Dock open with the app (macOS open-documents event)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+log.workspace = true
+
+# The Objective-C glue (src/glue.rs) is the workspace's one audited `unsafe` module (AGENTS.md).
+# The same versions winit and egui-winit already use, with only the classes the glue needs.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std", "NSArray", "NSDate", "NSEnumerator", "NSNotification", "NSObject", "NSRunLoop", "NSString", "NSURL",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSResponder", "NSRunningApplication",
+] }
+
+# The workspace lints, except `unsafe_code` is `deny` (not `forbid`) so `glue.rs` alone can allow
+# it. Keep in step with `[workspace.lints]` in the root Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+unreachable = "deny"

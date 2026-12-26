@@ -42,9 +42,13 @@ fn main() -> eframe::Result {
         println!("CodeCraft headless health protocol OK");
         return Ok(());
     }
+    // `--direct-start`: a payload that had to hand itself on after receiving Finder's opened
+    // files starts here without the launcher (see `start_directly`).
+    let direct = args.first().map(String::as_str) == Some(DIRECT_START_FLAG);
+    let skip = usize::from(direct) + 1;
     // Started directly from an installed copy (a pinned Dock tile, Finder) rather than by the
     // launcher: go through the launcher, which picks the current version and can update it.
-    if std::env::var_os("CODECRAFT_LAUNCHER").is_none() && through_launcher() {
+    if !direct && std::env::var_os("CODECRAFT_LAUNCHER").is_none() && through_launcher() {
         return Ok(());
     }
     // Keep the launcher from replacing the stable app bundle while it runs.
@@ -62,8 +66,11 @@ fn main() -> eframe::Result {
     } else {
         None
     };
-    codecraft_ui_egui::launch(parse(std::env::args_os().skip(1)))
+    codecraft_ui_egui::launch(parse(std::env::args_os().skip(skip)))
 }
+
+/// First argument of a payload restarted by [`start_directly`].
+const DIRECT_START_FLAG: &str = "--direct-start";
 
 /// Hand this start to the recorded launcher when this executable is an installed payload.
 /// True when the launcher took over (it is supervising a new instance, or handed the paths to
@@ -79,15 +86,20 @@ fn through_launcher() -> bool {
     let Some(launcher) = store.launcher_path() else {
         return false;
     };
-    let mut child = match std::process::Command::new(&launcher)
-        .args(std::env::args_os().skip(1))
-        .stdin(std::process::Stdio::null())
-        .spawn()
-    {
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // Finder "Open With", a default-app double-click or a Dock drop: the files arrive as an
+    // event, not as arguments. Receive it and pass the paths on. AppKit has then finished
+    // launching in this process, so from here on it must not start its own window.
+    let collected = codecraft_macos_open::launched_by_launch_services();
+    if collected {
+        let documents = codecraft_macos_open::collect_launch_documents(codecraft_macos_open::LAUNCH_EVENT_WAIT);
+        args = codecraft_macos_open::with_documents(args, documents);
+    }
+    let mut child = match std::process::Command::new(&launcher).args(&args).stdin(std::process::Stdio::null()).spawn() {
         Ok(child) => child,
         Err(e) => {
             log::warn!("could not start the launcher {}: {e}", launcher.display());
-            return false;
+            return collected && start_directly(&args);
         }
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -96,12 +108,27 @@ fn through_launcher() -> bool {
             Ok(Some(status)) => {
                 if !status.success() {
                     log::warn!("the launcher exited with {status}; starting without it");
+                    return collected && start_directly(&args);
                 }
-                return status.success();
+                return true;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(_) => return false,
+            Err(_) => return collected && start_directly(&args),
         }
+    }
+    true
+}
+
+/// Start this payload again without the launcher, with `args` (which carry the opened files),
+/// after this process received Finder's open-documents event: AppKit has finished launching
+/// here, so this process cannot open a window of its own. True when the new process started
+/// (this one should exit). On failure this process exits as well rather than show no window.
+fn start_directly(args: &[OsString]) -> bool {
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe).arg(DIRECT_START_FLAG).args(args).stdin(std::process::Stdio::null()).spawn()
+    });
+    if let Err(e) = started {
+        log::error!("could not start Code Craft for the opened files: {e}");
     }
     true
 }

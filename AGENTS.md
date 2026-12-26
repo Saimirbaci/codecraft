@@ -31,6 +31,7 @@ crates/
   text syntax fs lsp cargo   L0 standalone (no workspace deps): text model, lexical syntax,
                                 project files, LSP client, Cargo integration
   handoff                    L0 `codecraft <path>` to the running instance (loopback socket, std only)
+  macos-open                 L0 files opened from Finder / the Dock (macOS open-documents event)
   workspace                  L1 pure-data model: project, documents, editors, tool windows, run configs
   engine                     L2 Session + services + command registry (every action is a command)
   ui-egui                    L3 egui shell (thin: all actions go through the engine)
@@ -57,7 +58,10 @@ on, never a panic.
   `unimplemented!`. The workspace lints deny them; `clippy.toml` allows them in tests only.
   Return the crate's error type; use `?`, `ok_or`, `let … else`, `unwrap_or*` where a fallback is
   truly correct.
-- **No `unsafe`.** `unsafe_code = "forbid"` workspace-wide.
+- **No `unsafe`.** `unsafe_code = "forbid"` workspace-wide. One audited exception:
+  `crates/macos-open/src/glue.rs`, the macOS Objective-C glue that receives Finder's "Open With"
+  and Dock drops (its crate sets `deny` so that module alone can `#[allow(unsafe_code)]`; its header
+  states the invariants). Don't add `unsafe` anywhere else, and keep that module minimal.
 - **Input-derived numbers are hostile.** Use `get()` not `[i]` for indices from files, params,
   positions or arithmetic on them; slice strings only at char boundaries; `checked_*`/`saturating_*`
   for lengths and offsets; cap allocations sized by input.

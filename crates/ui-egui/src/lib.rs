@@ -55,6 +55,7 @@ mod navbar;
 mod notebook_ui;
 mod csv_ui;
 mod docview_ui;
+mod os_open;
 mod panels;
 mod popups;
 mod profiler_ui;
@@ -247,6 +248,8 @@ pub struct App {
     handoff: Option<(codecraft_handoff::Server, std::sync::mpsc::Receiver<codecraft_handoff::OpenRequest>)>,
     /// Open requests waiting for the next frame (the command line this process started with).
     pending_open: Vec<codecraft_handoff::OpenRequest>,
+    /// Files the operating system asks us to open (Finder "Open With", Dock drops).
+    os_open: Option<os_open::OsOpen>,
 }
 
 /// How the desktop app starts.
@@ -351,6 +354,7 @@ impl App {
             state_saved: (Instant::now(), String::new()),
             handoff: None,
             pending_open: Vec::new(),
+            os_open: None,
         };
         let reopen = reopen && app.session.ws.settings.reopen_last_project;
         let explicit = open.is_some();
@@ -420,6 +424,9 @@ impl App {
         let mut requests = std::mem::take(&mut self.pending_open);
         if let Some((_, rx)) = &self.handoff {
             requests.extend(rx.try_iter());
+        }
+        if let Some(os_open) = &self.os_open {
+            requests.extend(os_open.drain());
         }
         for request in requests {
             self.apply_open_request(ctx, &request);
@@ -1037,6 +1044,8 @@ pub fn launch(launch: Launch) -> eframe::Result {
         viewport = viewport.with_position(pos);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // Before the event loop starts, so the file a Finder "Open With" launched us for is caught.
+    let os_open = os_open::OsOpen::listen();
     eframe::run_native(
         "CodeCraft",
         options,
@@ -1057,6 +1066,8 @@ pub fn launch(launch: Launch) -> eframe::Result {
             if !request.targets.is_empty() {
                 app.pending_open.push(request);
             }
+            os_open.attach(cc.egui_ctx.clone());
+            app.os_open = Some(os_open);
             Ok(Box::new(app))
         }),
     )

@@ -827,6 +827,7 @@ version = "0.5.33"
 dependencies = [
  "codecraft-engine",
  "codecraft-handoff",
+ "codecraft-macos-open",
  "codecraft-selfupdate",
  "codecraft-ui-egui",
  "eframe",
@@ -1017,6 +1018,7 @@ name = "codecraft-launcher"
 version = "0.5.33"
 dependencies = [
  "codecraft-handoff",
+ "codecraft-macos-open",
  "codecraft-selfupdate",
  "serde_json",
  "tempfile",
@@ -1033,6 +1035,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "codecraft-macos-open"
+version = "0.5.33"
+dependencies = [
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -1159,6 +1171,7 @@ dependencies = [
  "codecraft-fs",
  "codecraft-handoff",
  "codecraft-lsp",
+ "codecraft-macos-open",
  "codecraft-picore",
  "codecraft-selfupdate",
  "codecraft-spec",

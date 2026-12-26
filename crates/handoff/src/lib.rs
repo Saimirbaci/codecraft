@@ -286,6 +286,12 @@ fn new_token() -> String {
     out
 }
 
+/// The process id the running instance published in `<dir>/handoff.json`, if any (to bring that
+/// app to the front after a handoff from Finder).
+pub fn running_pid(dir: &Path) -> Option<u32> {
+    read_endpoint(&dir.join(ENDPOINT_FILE)).map(|e| e.pid)
+}
+
 fn read_endpoint(path: &Path) -> Option<Endpoint> {
     let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 4096);
     if !small {
@@ -465,6 +471,19 @@ mod tests {
         // A client that connects and says nothing does not wedge a later request for long.
         assert!(rx.try_recv().is_err());
         assert!(send(dir.path(), &OpenRequest::default()));
+    }
+
+    #[test]
+    fn the_running_pid_is_read_from_the_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(running_pid(dir.path()), None);
+        let (server, _rx) = Server::start(dir.path(), || {}).unwrap();
+        assert_eq!(running_pid(dir.path()), Some(std::process::id()));
+        drop(server);
+        std::fs::write(dir.path().join(ENDPOINT_FILE), b"{not json").unwrap();
+        assert_eq!(running_pid(dir.path()), None);
+        std::fs::write(dir.path().join(ENDPOINT_FILE), vec![b' '; 10_000]).unwrap();
+        assert_eq!(running_pid(dir.path()), None);
     }
 
     #[test]
