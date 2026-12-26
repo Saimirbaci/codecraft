@@ -84,7 +84,7 @@ pages are dropped with a warning); at most 100 000 spans / 8 MiB of text per pag
 
 - Binary: 36.1 MB (29.9 MB fully stripped, 14.4 MB gzipped); about 5.4 MB of it is the
   bundled OFL fonts. Clean release build 3 min 30 s (wall), clean debug+tests build 6 min 24 s
-  (includes fetching nothing: git deps cached).
+  (git deps and crates already in cargo's cache).
 - PDF (6 real files, 36 KB–7.3 MB, 1–32 pages): open 3–4 ms; render 7–61 ms per page at scale 1,
   18–106 ms at scale 2 (first page slowest); text 1–4 ms per page. Peak RSS 132 MB for three
   scale-2 renders of a 7 MB slide deck.
