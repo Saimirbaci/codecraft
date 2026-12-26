@@ -10,6 +10,7 @@
 | L0 | `codecraft-lsp` | Thread-based LSP client: framing, request/response correlation, handshake + queueing, auto-answers to common server requests, rust-analyzer discovery, `file://` URIs. |
 | L0 | `codecraft-cargo` | `cargo metadata` model, `CargoInvocation` builder, process runner streaming `RunEvent`s (lines, compiler messages, libtest results, exit), rustfmt. |
 | L0 | `codecraft-selfupdate` | Standalone version store, atomic pointers, configuration snapshots, health handshake and rollback selection (std + serde only). |
+| L0 | `codecraft-macos-open` | Files opened from Finder ("Open With", default-app double-click) and Dock drops: the macOS open-documents event, collected by a process that hands itself off (launcher, payload) or delivered to the running app; `file:` URL → path. Its `glue.rs` is the workspace's only `unsafe` module (Objective-C). The bundle's `CFBundleDocumentTypes` (`xtask/src/package.rs`) list what Finder offers it for, all ranked `Alternate`. |
 | L1 | `codecraft-workspace` | Pure data: `Workspace` (project, documents, editors/tabs, problems, run tabs, find results, navigation history, layout, notifications, settings). |
 | L2 | `codecraft-engine` | `Session` (workspace + popups + services), the command `registry`, the observed menu `catalog`. |
 | L3 | `codecraft-ui-egui` | The egui shell: menu bar from the catalog, editor widget, tool windows, popups, keymap. |
