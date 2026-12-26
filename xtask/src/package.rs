@@ -193,12 +193,10 @@ pub const MONITOR_EXECUTABLE: &str = "codecraft-containers";
 pub const MONITOR_APP: &str = "Code Craft Containers.app";
 const MONITOR_NAME: &str = "Code Craft Containers";
 
-/// `Info.plist` of the monitor's nested app.
+/// `Info.plist` of the monitor's nested app (it opens no documents).
 pub fn monitor_info_plist(version: &str) -> String {
-    info_plist(version)
-        .replace(&format!("<string>{EXECUTABLE}</string>"), &format!("<string>{MONITOR_EXECUTABLE}</string>"))
-        .replace(&format!("<string>{BUNDLE_ID}</string>"), &format!("<string>{BUNDLE_ID}.containers</string>"))
-        .replace(&format!("<string>{DISPLAY_NAME}</string>"), &format!("<string>{MONITOR_NAME}</string>"))
+    let id = format!("{BUNDLE_ID}.containers");
+    plist(&PlistApp { version, executable: MONITOR_EXECUTABLE, bundle_id: &id, name: MONITOR_NAME, documents: false, ui_element: false })
 }
 
 /// Lay out `Contents/Helpers/Code Craft Containers.app` inside `app` (replaced) with the built
@@ -223,17 +221,99 @@ pub fn write_monitor_app(app: &Path, binary: Option<&Path>) -> Result<PathBuf, S
     Ok(helper)
 }
 
+/// Imported type for Rust source (`.rs`): macOS declares none, so without this `.rs` files are a
+/// dynamic type that no "Open With" list matches. Imported, not exported: we don't own it, and an
+/// app (or a later macOS) that declares it wins.
+pub const RUST_SOURCE_UTI: &str = "org.rust-lang.rust-source";
+/// Imported type for TOML (`.toml`, `Cargo.lock` is `.lock` and stays plain data).
+pub const TOML_UTI: &str = "io.toml.toml";
+
+/// The documents the app offers to open (`CFBundleDocumentTypes`): name, role, content types.
+/// Every entry is ranked `Alternate`: Code Craft is listed under "Open With" and can be chosen as
+/// the default, but never takes a file type over by itself.
+pub const DOCUMENT_TYPES: &[(&str, &str, &[&str])] = &[
+    ("CSV Document", "Editor", &["public.comma-separated-values-text"]),
+    ("TSV Document", "Editor", &["public.tab-separated-values-text"]),
+    ("PDF Document", "Viewer", &["com.adobe.pdf"]),
+    ("Word Document", "Viewer", &["org.openxmlformats.wordprocessingml.document"]),
+    ("Source Code", "Editor", &["public.source-code", "public.script", "public.shell-script", RUST_SOURCE_UTI, TOML_UTI]),
+    ("Text Document", "Editor", &["public.plain-text", "public.json", "public.xml", "public.yaml", "net.daringfireball.markdown"]),
+    // A project folder dropped on the Dock icon (or opened with Code Craft).
+    ("Folder", "Viewer", &["public.folder"]),
+];
+
+/// `UTImportedTypeDeclarations`: identifier, description, conforms to, file name extensions.
+pub const IMPORTED_TYPES: &[(&str, &str, &[&str], &[&str])] = &[
+    (RUST_SOURCE_UTI, "Rust Source", &["public.source-code"], &["rs"]),
+    (TOML_UTI, "TOML Document", &["public.plain-text"], &["toml"]),
+];
+
+/// What differs between the bundles' `Info.plist`s.
+struct PlistApp<'a> {
+    version: &'a str,
+    executable: &'a str,
+    bundle_id: &'a str,
+    name: &'a str,
+    /// Declare [`DOCUMENT_TYPES`] (the app and the launcher bundle in front of it).
+    documents: bool,
+    /// `LSUIElement`: no Dock tile or menu bar (the launcher).
+    ui_element: bool,
+}
+
 /// `Contents/Info.plist` for the bundle.
 pub fn info_plist(version: &str) -> String {
-    let v = xml_escape(version);
+    plist(&PlistApp { version, executable: EXECUTABLE, bundle_id: BUNDLE_ID, name: DISPLAY_NAME, documents: true, ui_element: false })
+}
+
+/// `Contents/Info.plist` of the stable launcher bundle (`/Applications/CodeCraft.app`): the app's,
+/// running the background launcher. It declares the same documents, since it is the bundle
+/// Finder starts for "Open With".
+pub fn launcher_info_plist(version: &str) -> String {
+    plist(&PlistApp { version, executable: "codecraft-launcher", bundle_id: BUNDLE_ID, name: DISPLAY_NAME, documents: true, ui_element: true })
+}
+
+fn plist_array(out: &mut String, indent: &str, key: &str, values: &[&str]) {
+    out.push_str(&format!("{indent}<key>{key}</key>\n{indent}<array>\n"));
+    for v in values {
+        out.push_str(&format!("{indent}\t<string>{}</string>\n", xml_escape(v)));
+    }
+    out.push_str(&format!("{indent}</array>\n"));
+}
+
+fn document_types(out: &mut String) {
+    out.push_str("\t<key>CFBundleDocumentTypes</key>\n\t<array>\n");
+    for (name, role, types) in DOCUMENT_TYPES {
+        out.push_str("\t\t<dict>\n");
+        out.push_str(&format!("\t\t\t<key>CFBundleTypeName</key>\n\t\t\t<string>{}</string>\n", xml_escape(name)));
+        out.push_str(&format!("\t\t\t<key>CFBundleTypeRole</key>\n\t\t\t<string>{role}</string>\n"));
+        out.push_str("\t\t\t<key>LSHandlerRank</key>\n\t\t\t<string>Alternate</string>\n");
+        plist_array(out, "\t\t\t", "LSItemContentTypes", types);
+        out.push_str("\t\t</dict>\n");
+    }
+    out.push_str("\t</array>\n");
+    out.push_str("\t<key>UTImportedTypeDeclarations</key>\n\t<array>\n");
+    for (id, description, conforms, extensions) in IMPORTED_TYPES {
+        out.push_str("\t\t<dict>\n");
+        out.push_str(&format!("\t\t\t<key>UTTypeIdentifier</key>\n\t\t\t<string>{id}</string>\n"));
+        out.push_str(&format!("\t\t\t<key>UTTypeDescription</key>\n\t\t\t<string>{}</string>\n", xml_escape(description)));
+        plist_array(out, "\t\t\t", "UTTypeConformsTo", conforms);
+        out.push_str("\t\t\t<key>UTTypeTagSpecification</key>\n\t\t\t<dict>\n");
+        plist_array(out, "\t\t\t\t", "public.filename-extension", extensions);
+        out.push_str("\t\t\t</dict>\n\t\t</dict>\n");
+    }
+    out.push_str("\t</array>\n");
+}
+
+fn plist(app: &PlistApp) -> String {
+    let v = xml_escape(app.version);
     let strings = [
         ("CFBundleDevelopmentRegion", "en"),
-        ("CFBundleDisplayName", DISPLAY_NAME),
-        ("CFBundleExecutable", EXECUTABLE),
+        ("CFBundleDisplayName", app.name),
+        ("CFBundleExecutable", app.executable),
         ("CFBundleIconFile", APP_NAME),
-        ("CFBundleIdentifier", BUNDLE_ID),
+        ("CFBundleIdentifier", app.bundle_id),
         ("CFBundleInfoDictionaryVersion", "6.0"),
-        ("CFBundleName", DISPLAY_NAME),
+        ("CFBundleName", app.name),
         ("CFBundlePackageType", "APPL"),
         ("CFBundleShortVersionString", &v),
         ("CFBundleSignature", "????"),
@@ -255,6 +335,12 @@ pub fn info_plist(version: &str) -> String {
     }
     for k in ["NSHighResolutionCapable", "NSSupportsAutomaticGraphicsSwitching"] {
         out.push_str(&format!("\t<key>{k}</key>\n\t<true/>\n"));
+    }
+    if app.ui_element {
+        out.push_str("\t<key>LSUIElement</key><true/>\n");
+    }
+    if app.documents {
+        document_types(&mut out);
     }
     out.push_str("</dict>\n</plist>\n");
     out
@@ -350,9 +436,7 @@ pub fn write_launcher_bundle(
     write_app_bundle(&factory_dir, app_binary, Some(layout.icns.as_path()).filter(|p| p.is_file()))?;
     layout.executable = layout.app.join("Contents/MacOS/codecraft-launcher");
     if let Some(binary) = launcher { copy(binary, &layout.executable)?; make_executable(&layout.executable)?; }
-    let plist = info_plist(version()).replace("<string>codecraft</string>", "<string>codecraft-launcher</string>")
-        .replace("</dict>", "<key>LSUIElement</key><true/>\n</dict>");
-    write(&layout.info_plist, plist)?;
+    write(&layout.info_plist, launcher_info_plist(version()))?;
     let bin_dir = layout.app.join("Contents/Resources/bin");
     create_dir(&bin_dir)?;
     write(bin_dir.join("codecraft"), MACOS_SHELL_COMMAND)?;
@@ -951,9 +1035,92 @@ mod tests {
     fn info_plist_lints() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Info.plist");
-        std::fs::write(&path, info_plist(version())).unwrap();
-        let out = Command::new("plutil").arg("-lint").arg(&path).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        for text in [info_plist(version()), launcher_info_plist(version()), monitor_info_plist(version())] {
+            std::fs::write(&path, text).unwrap();
+            let out = Command::new("plutil").arg("-lint").arg(&path).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+
+    /// The parts of an `Info.plist` Launch Services reads for "Open With", parsed back by plutil.
+    #[cfg(target_os = "macos")]
+    fn plist_json(text: &str) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Info.plist");
+        std::fs::write(&path, text).unwrap();
+        let out = Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(&path).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn document_types_parse_and_never_claim_a_default() {
+        let app = plist_json(&info_plist("1.2.3"));
+        let docs = app["CFBundleDocumentTypes"].as_array().unwrap();
+        assert_eq!(docs.len(), DOCUMENT_TYPES.len());
+        let mut types = Vec::new();
+        for doc in docs {
+            assert_eq!(doc["LSHandlerRank"], "Alternate", "{doc}");
+            assert!(matches!(doc["CFBundleTypeRole"].as_str(), Some("Editor" | "Viewer")), "{doc}");
+            assert!(doc["CFBundleTypeName"].as_str().is_some_and(|n| !n.is_empty()));
+            types.extend(doc["LSItemContentTypes"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()));
+        }
+        for uti in [
+            "public.comma-separated-values-text",
+            "public.tab-separated-values-text",
+            "com.adobe.pdf",
+            "org.openxmlformats.wordprocessingml.document",
+            "public.plain-text",
+            "public.source-code",
+            "public.json",
+            "public.xml",
+            "net.daringfireball.markdown",
+            "public.shell-script",
+            RUST_SOURCE_UTI,
+            TOML_UTI,
+            "public.folder",
+        ] {
+            assert!(types.iter().any(|t| t == uti), "{uti} not declared");
+        }
+        // Every non-system type the documents use is declared (imported, never exported).
+        assert!(app.get("UTExportedTypeDeclarations").is_none());
+        let imported = app["UTImportedTypeDeclarations"].as_array().unwrap();
+        for uti in types.iter().filter(|t| !t.starts_with("public.") && !t.starts_with("com.") && !t.starts_with("org.openxml") && !t.starts_with("net.")) {
+            assert!(imported.iter().any(|d| d["UTTypeIdentifier"] == uti.as_str()), "{uti} not imported");
+        }
+        let rust = imported.iter().find(|d| d["UTTypeIdentifier"] == RUST_SOURCE_UTI).unwrap();
+        assert_eq!(rust["UTTypeTagSpecification"]["public.filename-extension"], serde_json::json!(["rs"]));
+        assert_eq!(rust["UTTypeConformsTo"], serde_json::json!(["public.source-code"]));
+        let toml = imported.iter().find(|d| d["UTTypeIdentifier"] == TOML_UTI).unwrap();
+        assert_eq!(toml["UTTypeTagSpecification"]["public.filename-extension"], serde_json::json!(["toml"]));
+        // The app's other keys are untouched by the additions.
+        assert_eq!(app["CFBundleIdentifier"], BUNDLE_ID);
+        assert_eq!(app["CFBundleExecutable"], EXECUTABLE);
+        assert!(app.get("LSUIElement").is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launcher_bundle_declares_the_documents_and_the_monitor_none() {
+        let launcher = plist_json(&launcher_info_plist("1.2.3"));
+        assert_eq!(launcher["CFBundleExecutable"], "codecraft-launcher");
+        assert_eq!(launcher["CFBundleIdentifier"], BUNDLE_ID);
+        assert_eq!(launcher["LSUIElement"], true);
+        assert_eq!(launcher["CFBundleDocumentTypes"], plist_json(&info_plist("1.2.3"))["CFBundleDocumentTypes"]);
+        let monitor = plist_json(&monitor_info_plist("1.2.3"));
+        assert!(monitor.get("CFBundleDocumentTypes").is_none() && monitor.get("UTImportedTypeDeclarations").is_none());
+        assert!(monitor.get("LSUIElement").is_none());
+    }
+
+    #[test]
+    fn document_types_are_in_every_app_plist_but_the_monitor() {
+        for p in [info_plist("1"), launcher_info_plist("1")] {
+            assert_eq!(p.matches("<key>LSHandlerRank</key>\n\t\t\t<string>Alternate</string>").count(), DOCUMENT_TYPES.len());
+            assert!(!p.contains("<string>Default</string>") && !p.contains("<string>Owner</string>"));
+            assert_eq!(p.matches("<key>LSUIElement</key>").count(), usize::from(p.contains("codecraft-launcher")));
+        }
+        assert!(!monitor_info_plist("1").contains("CFBundleDocumentTypes"));
     }
 
     #[test]
