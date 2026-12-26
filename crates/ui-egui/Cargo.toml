@@ -10,6 +10,7 @@ rust-version.workspace = true
 codecraft-selfupdate.workspace = true
 codecraft-picore.workspace = true
 codecraft-handoff.workspace = true
+codecraft-macos-open.workspace = true
 codecraft-text.workspace = true
 codecraft-syntax.workspace = true
 codecraft-fs.workspace = true

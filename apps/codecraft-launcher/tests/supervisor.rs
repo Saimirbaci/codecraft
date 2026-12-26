@@ -205,6 +205,25 @@ fn paths_go_to_a_running_instance_instead_of_starting_another() {
     drop(server);
 }
 #[test]
+fn a_handed_on_start_passes_only_the_paths_to_the_app() {
+    // What a launcher started by Finder runs after taking the opened files (`--handed-on`): a
+    // plain start whose flag never reaches the app.
+    let f = Fixture::new();
+    let args_file = f._dir.path().join("args");
+    script(&f.s.factory, &format!("printf '%s\\n' \"$@\" > '{}'; {HEALTHY}", args_file.display()));
+    let out = bounded(f.cmd().args(["--handed-on", "/tmp/a b.csv", "/tmp/dir"]).spawn().unwrap());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(&args_file).unwrap(), "/tmp/a b.csv\n/tmp/dir\n");
+    // With an instance running, the paths go to it.
+    let (server, rx) = codecraft_handoff::Server::start(&f.s.base, || {}).unwrap();
+    let out = bounded(f.cmd().args(["--handed-on", "/tmp/x.csv"]).spawn().unwrap());
+    assert!(out.status.success());
+    let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(request.targets.len(), 1);
+    assert_eq!(request.targets[0].path, Path::new("/tmp/x.csv"));
+    drop(server);
+}
+#[test]
 fn nothing_is_forwarded_without_a_listener_or_for_a_fresh_start() {
     let f = Fixture::new();
     let marker = f._dir.path().join("started");

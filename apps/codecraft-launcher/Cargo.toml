@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 codecraft-selfupdate.workspace = true
 codecraft-handoff.workspace = true
+codecraft-macos-open.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

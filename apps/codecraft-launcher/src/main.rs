@@ -16,8 +16,25 @@ struct Options {
     rollback: bool,
     wait: bool,
     wait_pid: Option<u32>,
+    /// `--handed-on`: started by a launcher that already took Finder's open-documents event.
+    handed_on: bool,
     args: Vec<OsString>,
 }
+
+impl Options {
+    /// A plain start (no maintenance mode): one that may carry Finder's opened files.
+    fn plain(&self) -> bool {
+        !self.factory
+            && self.version.is_none()
+            && !self.status
+            && !self.rollback
+            && !self.wait
+            && self.wait_pid.is_none()
+    }
+}
+
+/// Marks a launcher started by [`hand_on`].
+const HANDED_ON: &str = "--handed-on";
 fn parse(args: impl Iterator<Item = OsString>) -> io::Result<Options> {
     let mut o = Options::default();
     let mut args = args;
@@ -33,6 +50,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> io::Result<Options> {
                 );
             }
             Some("--factory") => o.factory = true,
+            Some(HANDED_ON) => o.handed_on = true,
             Some("--status") => o.status = true,
             Some("--rollback") => o.rollback = true,
             Some("--version-id") => {
@@ -67,7 +85,7 @@ fn main() {
     }
 }
 fn run() -> io::Result<()> {
-    let opts = parse(std::env::args_os().skip(1))?;
+    let mut opts = parse(std::env::args_os().skip(1))?;
     let store = Store::new(default_base()?, factory_path()?);
     if opts.status {
         // Print through a library serialization helper, keeping the executable std-only.
@@ -79,6 +97,21 @@ fn run() -> io::Result<()> {
         && let Err(e) = store.record_launcher(&exe)
     {
         let _ = store.log(&format!("could not record the launcher path: {e}"));
+    }
+    // Finder "Open With", a default-app double-click, a Dock drop: Launch Services started us and
+    // the files come as an event, not as arguments. Take them, then (below) either hand them to
+    // the running app or start it from a fresh launcher: this process is now a registered app,
+    // and one that stays to supervise would receive later events it never reads.
+    let from_launch_services = opts.plain() && !opts.handed_on && codecraft_macos_open::launched_by_launch_services();
+    if from_launch_services {
+        let started = Instant::now();
+        let documents = codecraft_macos_open::collect_launch_documents(codecraft_macos_open::LAUNCH_EVENT_WAIT);
+        let _ = store.log(&format!(
+            "started by Launch Services with {} opened file(s) ({} ms)",
+            documents.len(),
+            started.elapsed().as_millis()
+        ));
+        opts.args = codecraft_macos_open::with_documents(std::mem::take(&mut opts.args), documents);
     }
     if let Some(pid) = opts.wait_pid {
         let deadline = Instant::now() + Duration::from_secs(300);
@@ -102,7 +135,23 @@ fn run() -> io::Result<()> {
         && opts.wait_pid.is_none()
         && codecraft_handoff::try_forward(&store.base, &opts.args)
     {
+        // From Finder the user expects the app in front. Launch Services made us the active app,
+        // which may hand that on (the running app cannot take it by itself on macOS 14+).
+        if from_launch_services
+            && let Some(pid) = codecraft_handoff::running_pid(&store.base)
+            && !codecraft_macos_open::activate_app(pid)
+        {
+            let _ = store.log("could not bring the running app to the front");
+        }
         return Ok(());
+    }
+    if from_launch_services {
+        match hand_on(&opts.args) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = store.log(&format!("could not hand the start to a fresh launcher; starting here: {e}"));
+            }
+        }
     }
     let lock_start = Instant::now();
     let _launcher = loop {
@@ -269,6 +318,19 @@ fn supervise(
     drop(readers);
     Ok(result)
 }
+/// Start a fresh launcher with `args` (a plain start that skips the open-documents event) and
+/// leave it running on its own.
+fn hand_on(args: &[OsString]) -> io::Result<()> {
+    Command::new(std::env::current_exe()?)
+        .arg(HANDED_ON)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
 fn drain(mut pipe: Box<dyn Read + Send>, store: &Store) {
     let mut buf = [0u8; 4096];
     loop {
