@@ -195,3 +195,42 @@ fn eof_exits_cleanly() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+/// Truncated and byte-flipped copies of the fixtures: every request gets a reply and the helper
+/// stays alive (a damaged file is an error, never a crash).
+#[test]
+fn damaged_files_never_kill_the_helper() {
+    let mut h = Helper::spawn();
+    let out = scratch("damaged.rgba");
+    let mut id = 0u64;
+    for name in ["hello.pdf", "hello.docx"] {
+        let good = std::fs::read(fixture(name)).unwrap();
+        let ext = name.rsplit('.').next().unwrap();
+        let mut variants: Vec<Vec<u8>> = Vec::new();
+        for cut in (0..good.len()).step_by(37) {
+            variants.push(good[..cut].to_vec());
+        }
+        for at in (0..good.len()).step_by(29) {
+            let mut v = good.clone();
+            v[at] ^= 0xA5;
+            variants.push(v);
+        }
+        for (i, v) in variants.iter().enumerate() {
+            let path = scratch(&format!("damaged-{i}.{ext}"));
+            std::fs::write(&path, v).unwrap();
+            id += 1;
+            let r = h.call(json!({"id": id, "op": "open", "path": path}));
+            if r["ok"] == true {
+                id += 1;
+                h.call(json!({"id": id, "op": "render", "page": 0, "scale": 0.5, "out": out}));
+                id += 1;
+                h.call(json!({"id": id, "op": "text", "page": 0}));
+            } else {
+                assert!(r["error"].as_str().is_some_and(|e| !e.is_empty()), "{r}");
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let _ = std::fs::remove_file(&out);
+    h.shutdown();
+}
