@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use codecraft_usage::{Agent, Query, Range, Roots, ScanReport, Store, scan, summary};
+use codecraft_usage::openrouter::{self, Credits, KeyInfo};
+use codecraft_usage::{Agent, Billing, Query, Range, Roots, ScanReport, Store, scan, summary};
 
 use crate::Session;
 
@@ -22,11 +23,44 @@ const SETTINGS_FILE: &str = "settings.json";
 const CACHE_FILE: &str = "cache.json";
 
 /// Per-agent permission to read its local history. Absent: not asked yet.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageSettings {
     #[serde(default)]
     pub agents: BTreeMap<Agent, bool>,
+    /// How each agent is paid for (missing: [`Billing::default_for`]).
+    #[serde(default)]
+    pub billing: BTreeMap<Agent, Billing>,
+    /// Ask OpenRouter for the key's usage and the account's credits (with the OpenRouter key
+    /// from Settings or `OPENROUTER_API_KEY`).
+    #[serde(default = "yes")]
+    pub openrouter_account: bool,
 }
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for UsageSettings {
+    fn default() -> Self {
+        Self { agents: BTreeMap::new(), billing: BTreeMap::new(), openrouter_account: true }
+    }
+}
+
+/// OpenRouter's figures for the configured key.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub key: Option<KeyInfo>,
+    pub key_error: Option<String>,
+    pub credits: Option<Credits>,
+    pub credits_error: Option<String>,
+    /// Unix seconds.
+    pub checked_at: i64,
+}
+
+/// How often OpenRouter is asked while the window is open.
+pub const ACCOUNT_REFRESH: Duration = Duration::from_secs(300);
+const OPENROUTER_API: &str = "https://openrouter.ai/api/v1";
 
 struct ScanDone {
     store: Store,
@@ -59,6 +93,14 @@ pub struct UsageState {
     pub dir_override: Option<PathBuf>,
     /// Tests: where the agents' histories are (instead of the home directory's).
     pub roots_override: Option<Roots>,
+    /// OpenRouter's numbers for the key, and the request asking for them.
+    pub account: Option<Account>,
+    account_rx: Option<Receiver<Account>>,
+    account_started: Option<Instant>,
+    /// Tests: instead of `https://openrouter.ai/api/v1`.
+    pub openrouter_api_override: Option<String>,
+    /// Tests: ignore `OPENROUTER_API_KEY` from the environment.
+    pub no_env_key: bool,
 }
 
 impl UsageState {
@@ -87,6 +129,98 @@ impl UsageState {
             self.settings = Some(loaded);
         }
         self.settings.get_or_insert_with(UsageSettings::default)
+    }
+
+    /// The ledger of CodeCraft's own OpenRouter requests.
+    pub fn ledger_path(&self) -> Option<PathBuf> {
+        self.dir().map(|d| d.join(openrouter::LEDGER_FILE))
+    }
+
+    fn save_settings(&mut self, s: UsageSettings) -> Result<(), String> {
+        if let Some(dir) = self.dir() {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join(SETTINGS_FILE), text).map_err(|e| e.to_string())?;
+        }
+        self.settings = Some(s);
+        self.cache.clear();
+        self.generation = self.generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// How each agent is paid for.
+    pub fn billing(&mut self) -> BTreeMap<Agent, Billing> {
+        let set = self.settings().billing.clone();
+        Agent::ALL.into_iter().map(|a| (a, set.get(&a).copied().unwrap_or_else(|| Billing::default_for(a)))).collect()
+    }
+
+    pub fn set_billing(&mut self, changes: &[(Agent, Billing)]) -> Result<(), String> {
+        let mut s = self.settings().clone();
+        for (a, b) in changes {
+            s.billing.insert(*a, *b);
+        }
+        self.save_settings(s)
+    }
+
+    pub fn set_openrouter_account(&mut self, on: bool) -> Result<(), String> {
+        let mut s = self.settings().clone();
+        s.openrouter_account = on;
+        if !on {
+            self.account = None;
+        }
+        self.save_settings(s)
+    }
+
+    /// Ask OpenRouter for the key's usage and the account's credits (worker thread). `force`
+    /// ignores [`ACCOUNT_REFRESH`] but not a request in flight or one in the last 15 seconds.
+    pub fn refresh_account(&mut self, key: Option<String>, force: bool) -> bool {
+        if !self.settings().openrouter_account || self.account_rx.is_some() {
+            return false;
+        }
+        let Some(key) = key.filter(|k| !k.trim().is_empty()) else {
+            self.account = None;
+            return false;
+        };
+        let min = if force { Duration::from_secs(15) } else { ACCOUNT_REFRESH };
+        if self.account_started.is_some_and(|t| t.elapsed() < min) {
+            return false;
+        }
+        let base = self.openrouter_api_override.clone().unwrap_or_else(|| OPENROUTER_API.to_string());
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new().name("usage-openrouter".into()).spawn(move || {
+            let headers = vec![("Authorization".to_string(), format!("Bearer {}", key.trim()))];
+            let mut a = Account { checked_at: codecraft_usage::time::now_secs(), ..Account::default() };
+            match crate::commit_ai::get(&format!("{base}/key"), &headers).and_then(|r| openrouter::parse_key(&r)) {
+                Ok(k) => a.key = Some(k),
+                Err(e) => a.key_error = Some(e),
+            }
+            match crate::commit_ai::get(&format!("{base}/credits"), &headers).and_then(|r| openrouter::parse_credits(&r))
+            {
+                Ok(c) => a.credits = Some(c),
+                Err(e) => a.credits_error = Some(e),
+            }
+            let _ = tx.send(a);
+        });
+        if spawned.is_ok() {
+            self.account_rx = Some(rx);
+            self.account_started = Some(Instant::now());
+        }
+        spawned.is_ok()
+    }
+
+    /// The OpenRouter part of a summary: CodeCraft's own requests (exact costs from the ledger)
+    /// and the key's figures.
+    pub fn openrouter_json(&mut self, range: Range, key_configured: bool) -> Value {
+        let now = codecraft_usage::time::now_secs();
+        let entries = self.ledger_path().map(|p| openrouter::read(&p)).unwrap_or_default();
+        let ledger = openrouter::ledger_view(&entries, now - range.secs(), now);
+        json!({
+            "enabled": self.settings().openrouter_account,
+            "keyConfigured": key_configured,
+            "checking": self.account_rx.is_some(),
+            "ledger": ledger,
+            "account": self.account,
+        })
     }
 
     pub fn allowed(&mut self) -> Vec<Agent> {
@@ -175,8 +309,16 @@ impl UsageState {
             return v.clone();
         }
         let allowed = self.allowed();
+        let billing = self.settings().billing.clone();
         let Some(store) = &self.store else { return Value::Null };
-        let q = Query { range, agent, allowed, now: codecraft_usage::time::now_secs(), utc_offset: self.utc_offset };
+        let q = Query {
+            range,
+            agent,
+            allowed,
+            now: codecraft_usage::time::now_secs(),
+            utc_offset: self.utc_offset,
+            billing,
+        };
         let v = serde_json::to_value(summary(store, &q)).unwrap_or(Value::Null);
         self.cache.insert((range, agent), v.clone());
         v
@@ -246,9 +388,46 @@ fn parse_offset(s: &str) -> Option<i64> {
 }
 
 /// Drains a finished scan; starts the periodic rescan while the window is open.
+/// The OpenRouter key CodeCraft knows: Settings (the AI provider keys), else `OPENROUTER_API_KEY`.
+pub(crate) fn openrouter_key(s: &Session) -> Option<String> {
+    s.ws.settings
+        .commit_ai_keys
+        .get("openrouter")
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            (!s.usage.no_env_key)
+                .then(|| std::env::var("OPENROUTER_API_KEY").ok())
+                .flatten()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+        })
+}
+
 pub(crate) fn pump(s: &mut Session) -> bool {
-    let u = &mut s.usage;
     let mut changed = false;
+    if s.usage.open && s.usage.account_rx.is_none() {
+        let key = openrouter_key(s);
+        if s.usage.refresh_account(key, false) {
+            changed = true;
+        }
+    }
+    let u = &mut s.usage;
+    if let Some(rx) = &u.account_rx {
+        match rx.try_recv() {
+            Ok(a) => {
+                u.account = Some(a);
+                u.account_rx = None;
+                u.generation = u.generation.wrapping_add(1);
+                changed = true;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                u.account_rx = None;
+                changed = true;
+            }
+        }
+    }
     if let Some(rx) = &u.rx {
         match rx.try_recv() {
             Ok(done) => {

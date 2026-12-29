@@ -653,6 +653,9 @@ impl Session {
         // Agent Usage: settings and cache under `dir`, histories looked for under `dir` only.
         self.usage.dir_override = Some(dir.join("usage"));
         self.usage.roots_override = Some(codecraft_usage::Roots::from_env(dir, None, None));
+        // Never the real OpenRouter from an isolated session (a closed local port instead).
+        self.usage.openrouter_api_override = Some("http://127.0.0.1:9/api/v1".into());
+        self.usage.no_env_key = true;
         // PI Core: settings and run data under `dir`, and never the user's pi-daemon.
         self.picore.home_override = Some(dir.to_path_buf());
         self.picore.isolated = true;

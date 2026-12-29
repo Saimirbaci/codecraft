@@ -243,10 +243,12 @@ fn submit(s: &mut Session, p: &Value) -> CmdResult {
     let provider = cfg.provider;
     let (tx, rx) = crossbeam_channel::bounded(1);
     let original_for_reply = original.clone();
+    let ledger = s.usage.ledger_path();
     std::thread::Builder::new()
         .name("codecraft-modify-code".into())
         .spawn(move || {
-            let r = commit_ai::send(&req).and_then(|raw| parse_reply(provider, &raw, &original_for_reply));
+            let r = commit_ai::send_recorded(&req, "modify-code", ledger.as_deref())
+                .and_then(|raw| parse_reply(provider, &raw, &original_for_reply));
             let _ = tx.send(r);
         })
         .map_err(|e| CommandError::Failed(format!("cannot start the request: {e}")))?;

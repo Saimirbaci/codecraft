@@ -15,7 +15,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod billing;
 pub mod lines;
+pub mod openrouter;
 pub mod parse;
 pub mod price;
 pub mod scan;
@@ -23,6 +25,7 @@ pub mod store;
 pub mod summary;
 pub mod time;
 
+pub use billing::Billing;
 pub use price::{Price, Tokens, price_for};
 pub use scan::{AgentScan, Roots, ScanReport, scan};
 pub use store::{CodexLimit, LimitWindow, Store};

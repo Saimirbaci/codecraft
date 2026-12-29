@@ -1,7 +1,10 @@
-//! The Agent Usage window (Tools › Agent Usage, Find Action): cost, tokens and cache savings of the
-//! coding agents over 24h / 7d / 30d / 90d, a per-day (per-hour) chart, tables by agent and model,
-//! the Limits section (Codex windows, Claude's 5-hour block and week) and the first-run question
-//! which agents' local histories may be read. Data comes from `usage.summary`, re-queried only
+//! The Agent Usage window (Tools › Agent Usage, Find Action): how much of each plan the coding
+//! agents used over 24h / 7d / 30d / 90d. Subscriptions (the default for Claude Code, Codex, Grok,
+//! Antigravity) are shown as tokens and plan limits, not money; only agents billed with an API key
+//! count as spend, and OpenRouter's figures come from OpenRouter (each request's `usage.cost`, the
+//! key's usage and the account's credits). Also: a per-day (per-hour) chart, tables by agent and
+//! model, the Limits section (Codex windows, Claude's 5-hour block and week) and the first-run
+//! question which agents' local histories may be read. Data comes from `usage.summary`, re-queried only
 //! when the range or the engine's data generation changes; every action is a command.
 
 use std::sync::Arc;
@@ -24,6 +27,8 @@ struct View {
     key: Option<(u64, usize)>,
     summary: Arc<Value>,
     sources: Arc<Value>,
+    /// Show subscriptions' API-equivalent value next to their usage.
+    api_value: bool,
 }
 
 pub(crate) fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
@@ -65,14 +70,16 @@ pub(crate) fn show(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState) {
                     };
                     ui.label(RichText::new(msg).color(theme.text_muted));
                 } else {
-                    tiles(ui, &theme, &sm);
+                    tiles(ui, &theme, &sm, view.api_value);
                     ui.add_space(8.0);
                     chart(ui, &theme, &sm);
                     ui.add_space(8.0);
-                    limits(ui, &theme, &sm);
+                    limits(ui, &theme, &sm, view.api_value);
                     ui.add_space(8.0);
-                    tables(ui, &theme, &sm);
+                    tables(ui, &theme, &sm, view.api_value, &mut cmds);
                 }
+                ui.add_space(8.0);
+                openrouter(ui, &theme, &view.summary, &mut cmds);
                 ui.add_space(8.0);
                 sources(ui, &theme, &view.sources, &mut cmds);
                 if let Some(note) = sm_str(&view.summary, "estimateNote") {
@@ -192,6 +199,10 @@ fn header(ui: &mut egui::Ui, theme: &Theme, view: &mut View, scanning: bool, cmd
                 view.range = i;
             }
         }
+        ui.separator();
+        ui.checkbox(&mut view.api_value, "API value").on_hover_text(
+            "Also show what the subscriptions' usage would cost at API prices (an estimate: subscriptions are flat plans)",
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled(!scanning, egui::Button::new("Refresh")).clicked() {
                 cmds.push(("usage.refresh", json!({})));
@@ -229,12 +240,10 @@ fn tile(ui: &mut egui::Ui, theme: &Theme, title: &str, value: String, sub: Optio
     );
 }
 
-fn tiles(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
+fn tiles(ui: &mut egui::Ui, theme: &Theme, sm: &Value, api_value: bool) {
     let t = &sm["totals"];
+    let or = &sm["openrouter"]["ledger"];
     ui.horizontal_wrapped(|ui| {
-        let unpriced = u(t, "unpricedTokens");
-        let sub = (unpriced > 0).then(|| format!("+ {} tokens of unpriced models", tokens(unpriced)));
-        tile(ui, theme, "Estimated cost", usd(f(t, "costUsd")), sub.or_else(|| Some("API-equivalent".into())));
         tile(
             ui,
             theme,
@@ -247,7 +256,24 @@ fn tiles(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
                 tokens(u(t, "cacheRead") + u(t, "cacheWrite"))
             )),
         );
-        tile(ui, theme, "Cache savings", usd(f(t, "cacheSavingsUsd")), Some("cache reads vs. full input price".into()));
+        let sub_tokens = u(t, "subscriptionTokens");
+        if sub_tokens > 0 {
+            let value = api_value.then(|| format!("≈ {} at API prices", usd(f(t, "costUsd") - f(t, "spendUsd"))));
+            tile(ui, theme, "On subscriptions", tokens(sub_tokens), value.or_else(|| Some("flat plans: see Limits".into())));
+        }
+        // Money actually spent: API-key agents (estimated) and OpenRouter (what it charged).
+        let api = f(t, "spendUsd");
+        let or_cost = f(or, "costUsd");
+        if api > 0.0 || or_cost > 0.0 {
+            let mut parts = Vec::new();
+            if api > 0.0 {
+                parts.push(format!("API keys ≈ {}", usd(api)));
+            }
+            if or_cost > 0.0 {
+                parts.push(format!("OpenRouter {}", usd(or_cost)));
+            }
+            tile(ui, theme, "Paid per token", usd(api + or_cost), Some(parts.join(" · ")));
+        }
         tile(ui, theme, "Messages", u(t, "messages").to_string(), None);
     });
 }
@@ -258,8 +284,9 @@ fn chart(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
     if series.is_empty() {
         return;
     }
-    let by_cost = series.iter().any(|p| f(p, "costUsd") > 0.0);
-    let value = |p: &Value| if by_cost { f(p, "costUsd") } else { u(p, "tokens") as f64 };
+    // Subscriptions are flat: the chart shows usage (tokens), not money.
+    let by_cost = false;
+    let value = |p: &Value| if by_cost { f(p, "spendUsd") } else { u(p, "tokens") as f64 };
     let max = series.iter().map(value).fold(0.0_f64, f64::max);
     let unit = if sm["seriesUnit"] == "hour" { "per hour" } else { "per day" };
     ui.label(RichText::new(format!("{} {unit}", if by_cost { "Estimated cost" } else { "Tokens" })).strong());
@@ -308,7 +335,9 @@ fn chart(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
     if let Some(p) = hovered {
         resp.on_hover_ui_at_pointer(|ui| {
             ui.label(p["label"].as_str().unwrap_or(""));
-            ui.label(format!("{} · {} tokens", usd(f(p, "costUsd")), tokens(u(p, "tokens"))));
+            let spend = f(p, "spendUsd");
+            let paid = if spend > 0.0 { format!(" · API keys ≈ {}", usd(spend)) } else { String::new() };
+            ui.label(format!("{} tokens{paid}", tokens(u(p, "tokens"))));
         });
     }
 }
@@ -350,7 +379,8 @@ fn window_row(ui: &mut egui::Ui, theme: &Theme, name: &str, w: &Value) {
     });
 }
 
-fn limits(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
+fn limits(ui: &mut egui::Ui, theme: &Theme, sm: &Value, api_value: bool) {
+    let value = |v: &Value| if api_value { format!(" · ≈ {} API value", usd(f(v, "costUsd"))) } else { String::new() };
     let codex = sm["limits"]["codex"].as_array().filter(|a| !a.is_empty());
     let claude = sm["limits"]["claude"].as_object();
     if codex.is_none() && claude.is_none() {
@@ -387,11 +417,11 @@ fn limits(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
                     ui.add_sized([130.0, 18.0], egui::Label::new("Current 5-hour block"));
                     ui.add(ProgressBar::new(elapsed as f32 / (5.0 * 3600.0)).desired_width(220.0).fill(theme.accent));
                     ui.label(format!(
-                        "{} tokens · {} · {} messages · resets in {}",
+                        "{} tokens · {} messages · resets in {}{}",
                         tokens(u(b, "tokens")),
-                        usd(f(b, "costUsd")),
                         u(b, "messages"),
-                        duration(left)
+                        duration(left),
+                        value(b)
                     ));
                 });
             }
@@ -404,12 +434,7 @@ fn limits(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
         if let Some(w) = c.get("week") {
             ui.horizontal(|ui| {
                 ui.add_sized([130.0, 18.0], egui::Label::new("Last 7 days"));
-                ui.label(format!(
-                    "{} tokens · {} · {} messages",
-                    tokens(u(w, "tokens")),
-                    usd(f(w, "costUsd")),
-                    u(w, "messages")
-                ));
+                ui.label(format!("{} tokens · {} messages{}", tokens(u(w, "tokens")), u(w, "messages"), value(w)));
             });
         }
         if let Some(note) = c.get("note").and_then(Value::as_str) {
@@ -418,25 +443,67 @@ fn limits(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
     }
 }
 
-fn tables(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
+const BILLINGS: [(&str, &str); 3] = [("subscription", "Subscription"), ("api", "API key"), ("openrouter", "OpenRouter")];
+
+fn billing_label(id: &str) -> &'static str {
+    BILLINGS.iter().find(|(i, _)| *i == id).map_or("Subscription", |(_, l)| l)
+}
+
+/// What a row cost, by how its agent is paid for.
+fn cost_text(row: &Value, billing: &str, api_value: bool) -> (String, Option<String>) {
+    let unknown = u(row, "unpricedTokens") > 0;
+    let est = || {
+        let c = usd(f(row, "costUsd"));
+        if unknown { format!("{c} + unknown") } else { c }
+    };
+    match billing {
+        "api" => (format!("≈ {}", est()), Some("Estimated from public per-token prices".into())),
+        "openrouter" => ("via OpenRouter".into(), Some("Billed by OpenRouter: see the OpenRouter section".into())),
+        _ if api_value => (
+            format!("plan (≈ {})", est()),
+            Some("A flat subscription; the amount is what this usage would cost at API prices".into()),
+        ),
+        _ => ("plan".into(), Some("A flat subscription: see Limits for how much of it is used".into())),
+    }
+}
+
+fn tables(ui: &mut egui::Ui, theme: &Theme, sm: &Value, api_value: bool, cmds: &mut Vec<(&'static str, Value)>) {
     let num = |ui: &mut egui::Ui, s: String| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(s));
     };
+    let billing_of = |agent: &str| sm["billing"][agent].as_str().unwrap_or("subscription").to_string();
     if let Some(agents) = sm["agents"].as_array().filter(|a| !a.is_empty()) {
         ui.label(RichText::new("By agent").strong());
         egui::Grid::new("usage-by-agent").num_columns(7).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-            for h in ["Agent", "Tokens", "Input", "Output", "Cache read", "Cache write", "Cost (est.)"] {
+            for h in ["Agent", "Billing", "Tokens", "Input", "Output", "Cache read", "Cost"] {
                 ui.label(RichText::new(h).color(theme.text_muted));
             }
             ui.end_row();
             for a in agents {
+                let agent = a["agent"].as_str().unwrap_or("").to_string();
+                let billing = billing_of(&agent);
                 ui.label(a["label"].as_str().unwrap_or(""));
+                egui::ComboBox::from_id_salt(("usage-billing", agent.as_str()))
+                    .selected_text(billing_label(&billing))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in BILLINGS {
+                            if ui.selectable_label(billing == id, label).clicked() && billing != id {
+                                cmds.push(("usage.settings", json!({ "billing": { agent.clone(): id } })));
+                            }
+                        }
+                    });
                 num(ui, tokens(u(a, "tokens")));
                 num(ui, tokens(u(a, "input")));
                 num(ui, tokens(u(a, "output")));
                 num(ui, tokens(u(a, "cacheRead")));
-                num(ui, tokens(u(a, "cacheWrite")));
-                num(ui, cost_cell(a));
+                let (text, hover) = cost_text(a, &billing, api_value);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let r = ui.label(text);
+                    if let Some(h) = hover {
+                        r.on_hover_text(h);
+                    }
+                });
                 ui.end_row();
             }
         });
@@ -444,27 +511,147 @@ fn tables(ui: &mut egui::Ui, theme: &Theme, sm: &Value) {
     }
     if let Some(models) = sm["models"].as_array().filter(|a| !a.is_empty()) {
         ui.label(RichText::new("By model").strong());
-        egui::Grid::new("usage-by-model").num_columns(5).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-            for h in ["Model", "Agent", "Tokens", "Cache savings", "Cost (est.)"] {
+        egui::Grid::new("usage-by-model").num_columns(4).striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+            for h in ["Model", "Agent", "Tokens", "Cost"] {
                 ui.label(RichText::new(h).color(theme.text_muted));
             }
             ui.end_row();
             for m in models.iter().take(200) {
+                let agent = m["agent"].as_str().unwrap_or("");
                 ui.label(m["model"].as_str().unwrap_or(""));
-                ui.label(RichText::new(m["agent"].as_str().unwrap_or("")).color(theme.text_muted));
+                ui.label(RichText::new(agent).color(theme.text_muted));
                 num(ui, tokens(u(m, "tokens")));
-                num(ui, usd(f(m, "cacheSavingsUsd")));
-                let c = if m["priced"] == false { "unknown".to_string() } else { usd(f(m, "costUsd")) };
-                num(ui, c);
+                let billing = billing_of(agent);
+                let (text, _) = if m["priced"] == false && billing == "api" {
+                    ("unknown".to_string(), None)
+                } else {
+                    cost_text(m, &billing, api_value)
+                };
+                num(ui, text);
                 ui.end_row();
             }
         });
     }
 }
 
-fn cost_cell(row: &Value) -> String {
-    let c = usd(f(row, "costUsd"));
-    if u(row, "unpricedTokens") > 0 { format!("{c} + unknown") } else { c }
+/// OpenRouter's own figures: the key's usage and limit, the account's credits, and what
+/// CodeCraft's own requests cost.
+fn openrouter(ui: &mut egui::Ui, theme: &Theme, sm: &Value, cmds: &mut Vec<(&'static str, Value)>) {
+    let or = &sm["openrouter"];
+    if !or.is_object() {
+        return;
+    }
+    let ledger = &or["ledger"];
+    let account = &or["account"];
+    let key_configured = or["keyConfigured"] == true;
+    let uses_openrouter = sm["billing"].as_object().is_some_and(|b| b.values().any(|v| v == "openrouter"));
+    if !key_configured && u(ledger, "requests") == 0 && !uses_openrouter {
+        return;
+    }
+    egui::CollapsingHeader::new(RichText::new("OpenRouter").strong()).id_salt("usage-openrouter").default_open(true).show(
+        ui,
+        |ui| {
+            let mut enabled = or["enabled"] == true;
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut enabled, "Ask OpenRouter for this key's usage and credits")
+                    .on_hover_text(
+                        "Uses the OpenRouter key from Settings › Version Control › Commit Message Generation (or \
+                         OPENROUTER_API_KEY) with OpenRouter's /key and /credits endpoints, every 5 minutes while this \
+                         window is open",
+                    )
+                    .changed()
+                {
+                    cmds.push(("usage.settings", json!({ "openrouterAccount": enabled })));
+                }
+                if or["checking"] == true {
+                    ui.spinner();
+                }
+            });
+            if !key_configured {
+                ui.label(
+                    RichText::new(
+                        "No OpenRouter key: add it in Settings › Version Control › Commit Message Generation, or set \
+                         OPENROUTER_API_KEY.",
+                    )
+                    .color(theme.text_muted),
+                );
+            } else if enabled {
+                let key = &account["key"];
+                if key.is_object() {
+                    let label = key["label"].as_str().map(|l| format!(" ({l})")).unwrap_or_default();
+                    ui.label(format!(
+                        "Key{label}: today {} · this week {} · this month {} · total {}",
+                        usd(f(key, "usageDaily")),
+                        usd(f(key, "usageWeekly")),
+                        usd(f(key, "usageMonthly")),
+                        usd(f(key, "usage"))
+                    ));
+                    if let (Some(limit), Some(left)) = (key["limit"].as_f64(), key["limitRemaining"].as_f64()) {
+                        let used = if limit > 0.0 { ((limit - left) / limit).clamp(0.0, 1.0) } else { 0.0 };
+                        let reset = key["limitReset"].as_str().map(|r| format!(" · resets {r}")).unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.add_sized([130.0, 18.0], egui::Label::new("Key limit"));
+                            ui.add(ProgressBar::new(used as f32).desired_width(220.0).fill(theme.accent));
+                            ui.label(format!("{} left of {}{reset}", usd(left), usd(limit)));
+                        });
+                    }
+                } else if let Some(e) = account["keyError"].as_str() {
+                    ui.label(RichText::new(format!("Key usage not available: {e}")).color(theme.warning));
+                }
+                let credits = &account["credits"];
+                if credits.is_object() {
+                    ui.label(format!(
+                        "Account credits: {} left ({} used of {})",
+                        usd(f(credits, "remaining")),
+                        usd(f(credits, "totalUsage")),
+                        usd(f(credits, "totalCredits"))
+                    ));
+                } else if let Some(e) = account["creditsError"].as_str() {
+                    ui.label(RichText::new(format!("Account credits not available: {e}")).small().color(theme.text_muted));
+                }
+                if let Some(t) = account["checkedAt"].as_i64() {
+                    ui.label(
+                        RichText::new(format!("Checked {} ago", duration(now() - t))).small().color(theme.text_muted),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+            let n = u(ledger, "requests");
+            if n == 0 {
+                ui.label(
+                    RichText::new("No OpenRouter requests from Code Craft in this range.").color(theme.text_muted),
+                );
+            } else {
+                ui.label(format!(
+                    "Code Craft's own requests in this range: {} for {n} requests ({} tokens)",
+                    usd(f(ledger, "costUsd")),
+                    tokens(u(ledger, "tokens"))
+                ));
+                egui::Grid::new("usage-openrouter-features").num_columns(3).striped(true).spacing([14.0, 2.0]).show(
+                    ui,
+                    |ui| {
+                        for (list, kind) in [(&ledger["byFeature"], "feature"), (&ledger["byModel"], "model")] {
+                            for g in list.as_array().into_iter().flatten().take(20) {
+                                ui.label(RichText::new(kind).small().color(theme.text_muted));
+                                ui.label(g["name"].as_str().unwrap_or(""));
+                                ui.label(format!("{} · {} requests", usd(f(g, "costUsd")), u(g, "requests")));
+                                ui.end_row();
+                            }
+                        }
+                    },
+                );
+            }
+            ui.label(
+                RichText::new(
+                    "Costs here are what OpenRouter charged (its usage.cost and key usage), not estimates. Agents \
+                     billed through OpenRouter, like Prime Agent, are included in the key's usage.",
+                )
+                .small()
+                .color(theme.text_muted),
+            );
+        },
+    );
 }
 
 /// Every agent: whether it may be read, and what was found.
@@ -518,6 +705,19 @@ mod tests {
     }
 
     #[test]
+    fn cost_follows_billing() {
+        let row = json!({"costUsd": 12.5, "unpricedTokens": 0});
+        assert_eq!(cost_text(&row, "subscription", false).0, "plan");
+        assert_eq!(cost_text(&row, "subscription", true).0, "plan (≈ $12.50)");
+        assert_eq!(cost_text(&row, "api", false).0, "≈ $12.50");
+        assert_eq!(cost_text(&row, "openrouter", true).0, "via OpenRouter");
+        let partly = json!({"costUsd": 1.0, "unpricedTokens": 3});
+        assert_eq!(cost_text(&partly, "api", false).0, "≈ $1.00 + unknown");
+        assert_eq!(billing_label("api"), "API key");
+        assert_eq!(billing_label("nonsense"), "Subscription");
+    }
+
+    #[test]
     fn renders_without_data_and_with_data() {
         let ctx = egui::Context::default();
         let mut s = Session::new();
@@ -527,7 +727,15 @@ mod tests {
         let mut st = UiState::new();
         let sm = json!({
             "range": "7d", "scannedAt": 1, "estimateNote": "est",
-            "totals": {"tokens": 10, "costUsd": 1.0, "unpricedTokens": 5},
+            "totals": {"tokens": 10, "costUsd": 1.0, "unpricedTokens": 5, "spendUsd": 0.25, "subscriptionTokens": 8},
+            "billing": {"claude": "subscription", "prime": "openrouter", "deepseek": "api"},
+            "openrouter": {"enabled": true, "keyConfigured": true, "checking": false,
+                "ledger": {"requests": 2, "tokens": 300, "costUsd": 0.01,
+                    "byFeature": [{"name": "commit-message", "requests": 2, "tokens": 300, "costUsd": 0.01}],
+                    "byModel": [{"name": "openai/gpt-4o-mini", "requests": 2, "tokens": 300, "costUsd": 0.01}]},
+                "account": {"key": {"label": "main", "usage": 12.0, "usageDaily": 0.5, "usageWeekly": 2.0,
+                    "usageMonthly": 9.0, "limit": 20.0, "limitRemaining": 8.0, "limitReset": "monthly"},
+                    "creditsError": "Only management keys can perform this operation (403)", "checkedAt": 1}},
             "series": [{"label": "a", "costUsd": 1.0, "tokens": 10}, {"label": "b", "costUsd": 0.0, "tokens": 0}],
             "seriesUnit": "day",
             "agents": [{"agent": "claude", "label": "Claude Code", "tokens": 10, "costUsd": 1.0}],
@@ -547,6 +755,7 @@ mod tests {
                     key: Some((s.usage.generation, 1)),
                     summary: Arc::new(sm.clone()),
                     sources: Arc::new(json!([{"agent": "claude", "label": "Claude Code", "allowed": null, "detected": true, "localUsage": true}])),
+                    api_value: true,
                 };
                 ui.data_mut(|d| d.insert_temp(id, v));
             });

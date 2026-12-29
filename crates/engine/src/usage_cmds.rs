@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use codecraft_usage::{Agent, Range};
+use codecraft_usage::{Agent, Billing, Range};
 
 use crate::commands::{CommandSpec, Context, spec};
 use crate::params::opt_str;
@@ -36,7 +36,12 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             Context::Global,
             always,
             |s, _| {
+                let key = crate::usage::openrouter_key(s);
+                let asked = s.usage.refresh_account(key, true);
                 let started = s.usage.refresh();
+                if !started && asked {
+                    return Ok(json!({ "started": false, "scanning": s.usage.scanning, "openrouter": true }));
+                }
                 if !started && s.usage.allowed().is_empty() {
                     return Err(CommandError::Disabled("no agent is allowed yet: answer usage.settings first".into()));
                 }
@@ -50,8 +55,12 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "{range: \"24h\"|\"7d\"|\"30d\"|\"90d\" (default 7d), agent?: claude|codex|grok|antigravity|prime|deepseek} → \
              {range, from, to, totals{tokens, input, output, cacheRead, cacheWrite, messages, costUsd, unpricedTokens, \
              cacheSavingsUsd}, agents[], models[], seriesUnit, series[{label, start, tokens, costUsd}], limits{codex[], \
-             claude{block, week, note}}, scannedAt, estimateNote, scanning, generation, lastError, sources[]}. Costs are \
-             API-equivalent estimates; null data until the first scan finishes",
+             claude{block, week, note}}, scannedAt, estimateNote, scanning, generation, lastError, sources[], billing{agent: \
+             subscription|api|openrouter}, openrouter{enabled, keyConfigured, checking, ledger{requests, tokens, costUsd, \
+             byFeature[], byModel[]}, account{key{usage, usageDaily, usageWeekly, usageMonthly, limit, limitRemaining, \
+             limitReset}, keyError, credits{totalCredits, totalUsage, remaining}, creditsError, checkedAt}}}. costUsd is \
+             the API-equivalent value; spendUsd counts only agents billed with an API key; OpenRouter's figures are \
+             OpenRouter's own (ledger: CodeCraft's requests; account: everything on the key)",
             Context::Global,
             always,
             |s, p| {
@@ -71,6 +80,9 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
                     o.insert("lastError".into(), json!(s.usage.last_error));
                     o.insert("lastScan".into(), json!(s.usage.last_report));
                     o.insert("sources".into(), Value::Array(s.usage.sources()));
+                    o.insert("billing".into(), json!(s.usage.billing()));
+                    let key = crate::usage::openrouter_key(s).is_some();
+                    o.insert("openrouter".into(), s.usage.openrouter_json(range, key));
                 }
                 Ok(v)
             },
@@ -79,9 +91,12 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "usage.settings",
             "Agent Usage: Allowed Agents",
             None,
-            "{allow?: {<agent id>: bool}} — which agents' local histories CodeCraft may read (nothing is read until \
-             allowed; false forgets what was read) → {sources[{agent, label, allowed: bool|null, detected, localUsage, \
-             files}], pending[agent ids detected and not answered yet]}",
+            "{allow?: {<agent id>: bool}, billing?: {<agent id>: \"subscription\"|\"api\"|\"openrouter\"}, \
+             openrouterAccount?: bool} — which agents' local histories CodeCraft may read (nothing is read until \
+             allowed; false forgets what was read), how each agent is paid for (subscriptions show usage and limits, \
+             not cost), and whether to ask OpenRouter for the key's usage and credits → {sources[{agent, label, \
+             allowed: bool|null, detected, localUsage, files}], pending[agent ids detected and not answered yet], \
+             billing, openrouterAccount, openrouterKey: bool}",
             Context::Global,
             always,
             |s, p| {
@@ -105,6 +120,31 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
                         s.usage.refresh();
                     }
                 }
+                if let Some(billing) = p.get("billing") {
+                    let map = billing.as_object().ok_or_else(|| {
+                        CommandError::BadParams("billing must be an object {agent: subscription|api|openrouter}".into())
+                    })?;
+                    let mut changes = Vec::new();
+                    for (k, v) in map {
+                        let a =
+                            Agent::from_id(k).ok_or_else(|| CommandError::BadParams(format!("unknown agent {k:?}")))?;
+                        let b = v.as_str().and_then(Billing::from_id).ok_or_else(|| {
+                            CommandError::BadParams(format!("{k}: expected subscription, api or openrouter"))
+                        })?;
+                        changes.push((a, b));
+                    }
+                    s.usage
+                        .set_billing(&changes)
+                        .map_err(|e| CommandError::Failed(format!("cannot save usage settings: {e}")))?;
+                }
+                if let Some(v) = p.get("openrouterAccount") {
+                    let on = v
+                        .as_bool()
+                        .ok_or_else(|| CommandError::BadParams("openrouterAccount must be true or false".into()))?;
+                    s.usage
+                        .set_openrouter_account(on)
+                        .map_err(|e| CommandError::Failed(format!("cannot save usage settings: {e}")))?;
+                }
                 Ok(settings_json(s))
             },
         ),
@@ -126,5 +166,14 @@ fn opt_agent(p: &Value) -> Result<Option<Agent>, CommandError> {
 
 fn settings_json(s: &mut Session) -> Value {
     let pending: Vec<&str> = s.usage.pending().into_iter().map(Agent::id).collect();
-    json!({ "sources": s.usage.sources(), "pending": pending, "scanning": s.usage.scanning, "open": s.usage.open })
+    let key = crate::usage::openrouter_key(s).is_some();
+    json!({
+        "sources": s.usage.sources(),
+        "pending": pending,
+        "scanning": s.usage.scanning,
+        "open": s.usage.open,
+        "billing": s.usage.billing(),
+        "openrouterAccount": s.usage.settings().openrouter_account,
+        "openrouterKey": key,
+    })
 }

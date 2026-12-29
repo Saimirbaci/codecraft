@@ -256,10 +256,66 @@ pub fn send(req: &Request) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// [`send`], and for an OpenRouter request, record what OpenRouter charged for it (`usage.cost` of
+/// the reply) in the usage ledger at `ledger` (Agent Usage shows it; no prompt or reply is kept).
+pub fn send_recorded(req: &Request, feature: &str, ledger: Option<&std::path::Path>) -> Result<String, String> {
+    let raw = send(req)?;
+    if req.url.starts_with("https://openrouter.ai/")
+        && let Some(path) = ledger
+        && let Some(entry) = codecraft_usage::openrouter::entry_from_reply(&raw, feature, unix_now())
+        && let Err(e) = codecraft_usage::openrouter::append(path, &entry)
+    {
+        log::warn!("cannot record the OpenRouter cost: {e}");
+    }
+    Ok(raw)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// A GET with headers (the API key stays off the command line). Blocks: call from a worker.
+pub fn get(url: &str, headers: &[(String, String)]) -> Result<String, String> {
+    let mut cfg = format!("url = {}\n", config_quote(url));
+    for (k, v) in headers {
+        cfg.push_str(&format!("header = {}\n", config_quote(&format!("{k}: {v}"))));
+    }
+    let mut child = Command::new("curl")
+        .args(["--silent", "--show-error", "--max-time", TIMEOUT_SECS, "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(cfg.as_bytes()).map_err(|e| format!("cannot send the request: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() && out.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        return Err(if err.is_empty() { "the request failed".into() } else { err.to_string() });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Ask the configured model for a commit message.
 pub fn generate(cfg: &Config, files: &[String], diff: &str) -> Result<String, String> {
+    generate_recorded(cfg, files, diff, None)
+}
+
+/// [`generate`], recording an OpenRouter request's cost in `ledger`.
+pub fn generate_recorded(
+    cfg: &Config,
+    files: &[String],
+    diff: &str,
+    ledger: Option<&std::path::Path>,
+) -> Result<String, String> {
     let req = build_request(cfg, &build_prompt(files, diff))?;
-    parse_response(cfg.provider, &send(&req)?)
+    parse_response(cfg.provider, &send_recorded(&req, "commit-message", ledger)?)
 }
 
 #[cfg(test)]

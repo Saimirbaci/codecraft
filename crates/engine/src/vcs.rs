@@ -1744,6 +1744,7 @@ pub fn generate_message(s: &mut Session) -> Result<(), CommandError> {
         return Err(CommandError::Failed("Select the changes to describe".into()));
     }
     let cfg = crate::commit_ai::Config::from_settings(&s.ws.settings).map_err(CommandError::Failed)?;
+    let ledger = s.usage.ledger_path();
     // Fail on a missing key before any work.
     crate::commit_ai::build_request(&cfg, "").map_err(CommandError::Failed)?;
     let untracked: Vec<(String, PathBuf)> = files
@@ -1771,7 +1772,7 @@ pub fn generate_message(s: &mut Session) -> Result<(), CommandError> {
             }
         }
         let files = files.clone();
-        let _ = tx.send(Event::Generated(crate::commit_ai::generate(&cfg, &files, &diff)));
+        let _ = tx.send(Event::Generated(crate::commit_ai::generate_recorded(&cfg, &files, &diff, ledger.as_deref())));
     });
     Ok(())
 }
