@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::price::{Tokens, cache_savings, cost, price_for};
 use crate::store::{Bucket, CodexLimit, LimitWindow, Store};
+use crate::billing::Billing;
 use crate::{Agent, time};
 
 /// Claude Code's usage blocks are five hours long (as ccusage computes them).
@@ -59,6 +60,14 @@ pub struct Query {
     pub now: i64,
     /// Local time zone offset from UTC, seconds (for day boundaries and hour labels).
     pub utc_offset: i64,
+    /// How each agent is paid for (missing: [`Billing::default_for`]).
+    pub billing: BTreeMap<Agent, Billing>,
+}
+
+impl Query {
+    pub fn billing_of(&self, agent: Agent) -> Billing {
+        self.billing.get(&agent).copied().unwrap_or_else(|| Billing::default_for(agent))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -70,15 +79,22 @@ pub struct Totals {
     pub cache_read: u64,
     pub cache_write: u64,
     pub messages: u64,
-    /// Estimated cost of the priced (or self-reported) part, USD.
+    /// API-equivalent value of the priced (or self-reported) part, USD, whatever the billing.
     pub cost_usd: f64,
+    /// Estimated money spent per token: agents billed with an API key only (subscriptions are
+    /// flat; OpenRouter's real cost is reported separately).
+    pub spend_usd: f64,
+    /// Tokens used on subscription plans.
+    pub subscription_tokens: u64,
+    /// Tokens of agents billed through OpenRouter.
+    pub openrouter_tokens: u64,
     /// Tokens of models without a price: their cost is unknown and not in `cost_usd`.
     pub unpriced_tokens: u64,
     pub cache_savings_usd: f64,
 }
 
 impl Totals {
-    fn add_bucket(&mut self, model: &str, b: &Bucket) {
+    fn add_bucket(&mut self, model: &str, b: &Bucket, billing: Billing) {
         let t = &b.tokens;
         self.tokens = self.tokens.saturating_add(t.total());
         self.input = self.input.saturating_add(t.input);
@@ -88,6 +104,11 @@ impl Totals {
         self.messages = self.messages.saturating_add(b.messages);
         let (c, unpriced, saved) = bucket_cost(model, b);
         self.cost_usd += c;
+        match billing {
+            Billing::Api => self.spend_usd += c,
+            Billing::Subscription => self.subscription_tokens = self.subscription_tokens.saturating_add(t.total()),
+            Billing::Openrouter => self.openrouter_tokens = self.openrouter_tokens.saturating_add(t.total()),
+        }
         self.unpriced_tokens = self.unpriced_tokens.saturating_add(unpriced);
         self.cache_savings_usd += saved;
     }
@@ -116,6 +137,7 @@ fn bucket_cost(model: &str, b: &Bucket) -> (f64, u64, f64) {
 pub struct AgentRow {
     pub agent: Agent,
     pub label: &'static str,
+    pub billing: Billing,
     pub last_activity: Option<i64>,
     #[serde(flatten)]
     pub totals: Totals,
@@ -140,7 +162,10 @@ pub struct Point {
     /// Start, Unix seconds.
     pub start: i64,
     pub tokens: u64,
+    /// API-equivalent value.
     pub cost_usd: f64,
+    /// Estimated spend of API-key agents.
+    pub spend_usd: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -216,8 +241,9 @@ pub struct Summary {
     pub estimate_note: &'static str,
 }
 
-pub const ESTIMATE_NOTE: &str = "Costs are API-equivalent estimates from public per-token prices (Grok: the cost it logs). \
-     Subscription plans are not billed per token.";
+pub const ESTIMATE_NOTE: &str = "Subscriptions are flat plans: their usage is shown as tokens and plan limits, and \
+     their API-equivalent value is an estimate from public per-token prices (Grok: the cost it logs). Spend counts only \
+     agents billed per token with an API key; OpenRouter's own figures are shown separately.";
 
 /// The summary of `q` over `store`.
 pub fn summary(store: &Store, q: &Query) -> Summary {
@@ -239,7 +265,7 @@ pub fn summary(store: &Store, q: &Query) -> Summary {
             } else {
                 time::date_label(local.div_euclid(86_400))
             };
-            Point { label, start, tokens: 0, cost_usd: 0.0 }
+            Point { label, start, tokens: 0, cost_usd: 0.0, spend_usd: 0.0 }
         })
         .collect();
 
@@ -251,13 +277,18 @@ pub fn summary(store: &Store, q: &Query) -> Summary {
         if start + 3600 <= from || start > to || !include(agent) {
             continue;
         }
-        totals.add_bucket(model, b);
-        agents.entry(agent).or_default().add_bucket(model, b);
-        models.entry((agent, model.to_string())).or_default().add_bucket(model, b);
+        let billing = q.billing_of(agent);
+        totals.add_bucket(model, b, billing);
+        agents.entry(agent).or_default().add_bucket(model, b, billing);
+        models.entry((agent, model.to_string())).or_default().add_bucket(model, b, billing);
         let ix = (local_floor(start) - first_slot).div_euclid(slot_secs);
         if let Some(p) = usize::try_from(ix).ok().and_then(|i| series.get_mut(i)) {
             p.tokens = p.tokens.saturating_add(b.tokens.total());
-            p.cost_usd += bucket_cost(model, b).0;
+            let c = bucket_cost(model, b).0;
+            p.cost_usd += c;
+            if billing == Billing::Api {
+                p.spend_usd += c;
+            }
         }
     }
     let mut agent_rows: Vec<AgentRow> = agents
@@ -265,6 +296,7 @@ pub fn summary(store: &Store, q: &Query) -> Summary {
         .map(|(agent, totals)| AgentRow {
             agent,
             label: agent.label(),
+            billing: q.billing_of(agent),
             last_activity: store.last_activity(agent),
             totals,
         })
@@ -337,7 +369,7 @@ pub fn claude_limits(store: &Store, now: i64) -> ClaudeLimits {
             continue;
         }
         if start + 3600 > now - 7 * 86_400 {
-            week.add_bucket(model, b);
+            week.add_bucket(model, b, Billing::Subscription);
         }
         // Two days back is enough to find where the current block started.
         if start >= now - 2 * 86_400 {
@@ -392,7 +424,7 @@ mod tests {
     }
 
     fn q(range: Range) -> Query {
-        Query { range, agent: None, allowed: Agent::ALL.to_vec(), now: NOW, utc_offset: 0 }
+        Query { range, agent: None, allowed: Agent::ALL.to_vec(), now: NOW, utc_offset: 0, billing: BTreeMap::new() }
     }
 
     #[test]
@@ -435,6 +467,35 @@ mod tests {
         let allowed = summary(&s, &Query { allowed: vec![Agent::Grok], ..q(Range::Quarter) });
         assert!((allowed.totals.cost_usd - 1.5).abs() < 1e-9);
         assert!(allowed.limits.claude.is_none());
+    }
+
+    #[test]
+    fn subscriptions_are_not_spend() {
+        let mut s = Store::new();
+        add(&mut s, Agent::Claude, 1, NOW - 3600, "claude-opus-5-5", tok(1_000_000, 0, 0), None);
+        add(&mut s, Agent::Deepseek, 2, NOW - 3600, "claude-opus-5-5", tok(1_000_000, 0, 0), None);
+        add(&mut s, Agent::Prime, 3, NOW - 3600, "claude-opus-5-5", tok(500, 0, 0), None);
+        let sm = summary(&s, &q(Range::Week));
+        let t = &sm.totals;
+        // Claude (subscription) and DeepSeek (API key) used the same tokens: same value, but only
+        // the API-key agent is spend.
+        assert!(t.cost_usd > 0.0);
+        let claude = sm.agents.iter().find(|a| a.agent == Agent::Claude).unwrap();
+        let deepseek = sm.agents.iter().find(|a| a.agent == Agent::Deepseek).unwrap();
+        assert_eq!(claude.billing, Billing::Subscription);
+        assert_eq!(claude.totals.spend_usd, 0.0);
+        assert_eq!(claude.totals.subscription_tokens, 1_000_000);
+        assert!(deepseek.totals.spend_usd > 0.0);
+        assert_eq!(deepseek.totals.spend_usd, deepseek.totals.cost_usd);
+        assert_eq!(t.spend_usd, deepseek.totals.spend_usd);
+        assert_eq!(t.openrouter_tokens, 500, "Prime defaults to OpenRouter");
+        assert_eq!(sm.series.iter().map(|p| p.spend_usd).sum::<f64>(), t.spend_usd);
+        // The user says Claude runs on an API key: now it is spend too.
+        let mut billing = BTreeMap::new();
+        billing.insert(Agent::Claude, Billing::Api);
+        let sm = summary(&s, &Query { billing, ..q(Range::Week) });
+        assert_eq!(sm.totals.subscription_tokens, 0);
+        assert!((sm.totals.spend_usd - 2.0 * deepseek.totals.spend_usd).abs() < 1e-9);
     }
 
     #[test]
