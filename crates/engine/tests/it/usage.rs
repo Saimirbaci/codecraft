@@ -43,14 +43,12 @@ fn write_histories(home: &Path) {
     std::fs::write(claude.join("s.jsonl"), format!("{line}\n{line}\n")).unwrap();
     let codex = home.join(".codex/sessions/2026/12/28");
     std::fs::create_dir_all(&codex).unwrap();
-    let rollout = format!(
-        "{}\n{}\n",
-        format!(r#"{{"timestamp":"{ts}","type":"turn_context","payload":{{"model":"gpt-6.2-astra"}}}}"#),
-        format!(
-            r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0,"total_tokens":1000000}}}},"rate_limits":{{"primary":{{"used_percent":25.0,"window_minutes":300,"resets_at":{}}},"plan_type":"pro"}}}}}}"#,
-            now + 3600
-        )
+    let turn = format!(r#"{{"timestamp":"{ts}","type":"turn_context","payload":{{"model":"gpt-6.2-astra"}}}}"#);
+    let resets = now + 3600;
+    let count = format!(
+        r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0,"total_tokens":1000000}}}},"rate_limits":{{"primary":{{"used_percent":25.0,"window_minutes":300,"resets_at":{resets}}},"plan_type":"pro"}}}}}}"#
     );
+    let rollout = format!("{turn}\n{count}\n");
     std::fs::write(codex.join("rollout-1.jsonl"), rollout).unwrap();
 }
 
