@@ -130,3 +130,92 @@ fn corrupt_cache_is_rebuilt() {
     assert!((sm["totals"]["costUsd"].as_f64().unwrap() - 4.2).abs() < 1e-6);
     assert!(sm["lastError"].as_str().unwrap_or("").contains("rebuilding"));
 }
+
+/// A one-shot HTTP server answering OpenRouter's /key and /credits like OpenRouter would.
+fn fake_openrouter() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut c) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            log.lock().unwrap().push(req.clone());
+            let body = if req.starts_with("GET /api/v1/key ") {
+                r#"{"data":{"label":"main","usage":12.5,"usage_daily":0.5,"usage_weekly":2,"usage_monthly":9,"limit":20,"limit_remaining":7.5,"limit_reset":"monthly","is_free_tier":false}}"#
+            } else {
+                r#"{"error":{"code":403,"message":"Only management keys can perform this operation"}}"#
+            };
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (base, seen)
+}
+
+#[test]
+fn subscriptions_billing_and_openrouter_figures() {
+    let have_curl = std::process::Command::new("curl").arg("--version").output().is_ok_and(|o| o.status.success());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = session(tmp.path());
+    write_histories(&tmp.path().join("home"));
+    s.execute("usage.settings", &json!({ "allow": { "claude": true, "codex": true } })).unwrap();
+    pump_until(&mut s, "the scan", |s| !s.usage.scanning);
+
+    // Defaults: Claude Code and Codex are subscriptions, so nothing of theirs is spend.
+    let sm = s.execute("usage.summary", &json!({ "range": "7d" })).unwrap();
+    assert_eq!(sm["billing"]["claude"], "subscription");
+    assert_eq!(sm["billing"]["prime"], "openrouter");
+    assert!(sm["totals"]["tokens"].as_u64().unwrap() > 0);
+    assert_eq!(sm["totals"]["spendUsd"], 0.0);
+    assert_eq!(sm["totals"]["subscriptionTokens"], sm["totals"]["tokens"]);
+    // On an API key, Claude's estimate becomes spend.
+    let st = s.execute("usage.settings", &json!({ "billing": { "claude": "api" } })).unwrap();
+    assert_eq!(st["billing"]["claude"], "api");
+    let sm = s.execute("usage.summary", &json!({ "range": "7d" })).unwrap();
+    let claude = sm["agents"].as_array().unwrap().iter().find(|a| a["agent"] == "claude").unwrap().clone();
+    assert_eq!(claude["billing"], "api");
+    assert_eq!(claude["spendUsd"], claude["costUsd"]);
+    assert!(s.execute("usage.settings", &json!({ "billing": { "claude": "card" } })).is_err());
+    assert!(s.execute("usage.settings", &json!({ "billing": { "nobody": "api" } })).is_err());
+    assert!(s.execute("usage.settings", &json!({ "openrouterAccount": "yes" })).is_err());
+
+    // CodeCraft's own OpenRouter requests: exact costs from the ledger.
+    let ledger = s.usage.ledger_path().unwrap();
+    assert!(ledger.starts_with(tmp.path()), "isolated");
+    let now = codecraft_usage::time::now_secs();
+    let reply = r#"{"model":"openai/gpt-4o-mini","usage":{"prompt_tokens":100,"completion_tokens":20,"cost":0.0042}}"#;
+    let e = codecraft_usage::openrouter::entry_from_reply(reply, "commit-message", now - 60).unwrap();
+    codecraft_usage::openrouter::append(&ledger, &e).unwrap();
+    let sm = s.execute("usage.summary", &json!({ "range": "24h" })).unwrap();
+    let or = &sm["openrouter"];
+    assert_eq!(or["keyConfigured"], false);
+    assert_eq!(or["ledger"]["requests"], 1);
+    assert!((or["ledger"]["costUsd"].as_f64().unwrap() - 0.0042).abs() < 1e-12);
+    assert_eq!(or["ledger"]["byFeature"][0]["name"], "commit-message");
+
+    // The key's usage and the account's credits, from (a fake) OpenRouter.
+    if !have_curl {
+        eprintln!("skipping the OpenRouter account part: curl not found");
+        return;
+    }
+    let (base, seen) = fake_openrouter();
+    s.usage.openrouter_api_override = Some(base);
+    s.ws.settings.commit_ai_keys.insert("openrouter".into(), "sk-or-test".into());
+    s.execute("usage.open", &json!({})).unwrap();
+    pump_until(&mut s, "OpenRouter's figures", |s| s.usage.account.is_some());
+    let sm = s.execute("usage.summary", &json!({ "range": "24h" })).unwrap();
+    let account = &sm["openrouter"]["account"];
+    assert_eq!(account["key"]["usage"], 12.5);
+    assert_eq!(account["key"]["limitRemaining"], 7.5);
+    assert_eq!(account["creditsError"], "Only management keys can perform this operation (403)");
+    let requests = seen.lock().unwrap().clone();
+    assert!(requests.iter().all(|r| r.contains("Authorization: Bearer sk-or-test")), "the key is sent as a bearer token");
+    // Turned off: no more requests, figures dropped.
+    s.execute("usage.settings", &json!({ "openrouterAccount": false })).unwrap();
+    assert!(s.usage.account.is_none());
+    assert!(!s.usage.refresh_account(Some("sk-or-test".into()), true));
+}

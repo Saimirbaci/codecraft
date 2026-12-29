@@ -162,11 +162,13 @@ fn call(s: &mut Session, _: &Value) -> CmdResult {
     let cfg = commit_ai::Config::from_settings(&s.ws.settings).map_err(CommandError::Failed)?;
     let req = build_request(&cfg, &user).map_err(CommandError::Failed)?;
     let provider = cfg.provider;
+    let ledger = s.usage.ledger_path();
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::Builder::new()
         .name("codecraft-inline-completion".into())
         .spawn(move || {
-            let r = commit_ai::send(&req).and_then(|raw| parse_reply(provider, &raw));
+            let r = commit_ai::send_recorded(&req, "inline-completion", ledger.as_deref())
+                .and_then(|raw| parse_reply(provider, &raw));
             let _ = tx.send(r);
         })
         .map_err(|e| CommandError::Failed(format!("cannot start the request: {e}")))?;

@@ -1,10 +1,41 @@
 # Agent Usage
 
-**Tools › Agent Usage** (or Find Action: "Agent Usage") shows what the coding agents CodeCraft
-drives have used and spent, and what is left of their rate limits: estimated cost, tokens, cache
-savings and messages over **24h / 7d / 30d / 90d**, a per-day chart (per hour for 24h), tables by
-agent and by model, and a **Limits** section. The data comes from the history files each agent
-CLI already keeps on this machine; CodeCraft adds nothing to them and sends nothing anywhere.
+**Tools › Agent Usage** (or Find Action: "Agent Usage", or **Usage** in the Agents tool window)
+shows how much the coding agents CodeCraft drives have used, and what is left of their plans:
+tokens and messages over **24h / 7d / 30d / 90d**, a per-day chart (per hour for 24h), tables by
+agent and by model, a **Limits** section and an **OpenRouter** section. The agents' data comes
+from the history files each agent CLI already keeps on this machine; CodeCraft adds nothing to
+them.
+
+## Subscriptions, API keys and OpenRouter
+
+Each agent has a **billing** (the Billing column of the agent table, `usage.settings {billing}`):
+
+| Billing | Default for | Shown as |
+|---|---|---|
+| **Subscription** | Claude Code, Codex, Grok, Antigravity | tokens, messages and the plan's limits (Limits). No money: a flat plan isn't billed per token. **API value** (header) adds what the same usage would cost at API prices, as an estimate. |
+| **API key** | DeepSeek Harness | the estimated cost from public prices (below); counts as **Paid per token** |
+| **OpenRouter** | Prime Agent (its telemetry says it runs on an OpenRouter key) | "via OpenRouter": the cost comes from OpenRouter itself (next section) |
+
+### OpenRouter
+
+OpenRouter reports what it charged, so nothing billed through it is estimated:
+
+- **Code Craft's own requests** (commit messages, inline completion, Modify Code with the
+  OpenRouter provider): each reply's `usage.cost` is appended to `~/.codecraft/usage/openrouter.jsonl`
+  (time, feature, model, tokens, cost; mode 0600; never prompts or replies; rotated at 8 MB). The
+  section lists their cost by feature and by model for the range.
+- **The key** (`GET https://openrouter.ai/api/v1/key`): its usage today, this week, this month and
+  in total, and its limit and what is left of it. This covers every app using the key, agents like
+  Prime Agent included.
+- **The account** (`GET /api/v1/credits`): credits bought, used and left. Organization accounts
+  need a management key there; the 403 is shown as "not available".
+
+The key is the OpenRouter key from Settings › Version Control › Commit Message Generation, else
+`OPENROUTER_API_KEY`. It is sent only to OpenRouter (as a bearer token, through curl's stdin so it
+never shows in the process list), every 5 minutes while the window is open or on Refresh. Turn
+it off with "Ask OpenRouter for this key's usage and credits" (`usage.settings
+{openrouterAccount: false}`). Reading the agents' histories still makes no network call.
 
 ## Permission first
 
@@ -27,8 +58,8 @@ file offsets) and removes it from the cache at the next scan.
 
 Only token counts, model names, timestamps, Codex's rate-limit numbers and (hashed) message ids
 are taken; serde skips the rest of each line unread. Conversation text, prompts, tool output and
-file contents are never kept. CodeCraft reads no credentials, keychain items or auth files and
-makes no network call for this screen.
+file contents are never kept. CodeCraft reads no credentials, keychain items or auth files of the
+agents. The only network call is the optional OpenRouter one above, with CodeCraft's own key.
 
 ### Scanning
 
@@ -54,10 +85,10 @@ Measured on a real history (2.6 GB: 369 Claude Code files, 27 Codex rollouts, Gr
 Prime Agent): a cold scan took about 10 s in a release build (40 s in a debug build), a rescan
 with nothing new about 30 ms, and the cache was 3 MB.
 
-## How cost is estimated
+## How cost is estimated (API keys, and the API value of subscriptions)
 
-Costs are **API-equivalent estimates**: what the same tokens would cost on the provider's
-pay-as-you-go API. Subscription plans (Claude Pro/Max, ChatGPT plans) are not billed per token.
+Estimates are **API-equivalent**: what the same tokens would cost on the provider's
+pay-as-you-go API. They are spend only for agents billed with an API key.
 Prices (USD per million tokens: input, output, short and long cache writes, cache reads) are in
 one table, `crates/usage/src/price.rs`, with the pages they came from. A model matches a row by
 its id, optionally with a date suffix (`claude-haiku-4-5-20251001`) or provider prefix.
@@ -93,9 +124,9 @@ its id, optionally with a date suffix (`claude-haiku-4-5-20251001`) or provider 
 | Id | Params | Result |
 |---|---|---|
 | `usage.open` | — | shows the window; first scan if nothing is loaded → `{sources, pending, scanning}` |
-| `usage.refresh` | — | starts an incremental scan → `{started, scanning}` (error when no agent is allowed) |
-| `usage.summary` | `{range: "24h"\|"7d"\|"30d"\|"90d", agent?}` | totals, `agents[]`, `models[]`, `series[]`, `limits{codex[], claude}`, `scannedAt`, `scanning`, `generation`, `sources[]` |
-| `usage.settings` | `{allow?: {claude: true, codex: false, …}}` | `{sources[{agent, allowed, detected, localUsage, files}], pending[]}` |
+| `usage.refresh` | — | starts an incremental scan and asks OpenRouter again → `{started, scanning}` |
+| `usage.summary` | `{range: "24h"\|"7d"\|"30d"\|"90d", agent?}` | totals (`tokens`, `costUsd` = API value, `spendUsd` = API-key spend, `subscriptionTokens`, `openrouterTokens`, …), `agents[]` (with `billing`), `models[]`, `series[]`, `limits{codex[], claude}`, `billing`, `openrouter{enabled, keyConfigured, ledger, account}`, `scannedAt`, `scanning`, `generation`, `sources[]` |
+| `usage.settings` | `{allow?: {claude: true, …}, billing?: {claude: "subscription"\|"api"\|"openrouter"}, openrouterAccount?: bool}` | `{sources[…], pending[], billing, openrouterAccount, openrouterKey}` |
 
 ## Code
 
