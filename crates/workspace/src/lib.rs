@@ -146,6 +146,8 @@ pub struct Settings {
     pub line_spacing: f32,
     pub tab_size: usize,
     pub show_whitespace: bool,
+    /// Diffs use blue and orange instead of green and red (colour-blind friendly).
+    pub diff_colorblind: bool,
     /// Which whitespace `show_whitespace` paints.
     pub whitespace_mode: WhitespaceMode,
     pub soft_wrap: bool,
@@ -407,6 +409,7 @@ impl Default for Settings {
             line_spacing: 1.2,
             tab_size: 4,
             show_whitespace: false,
+            diff_colorblind: false,
             whitespace_mode: WhitespaceMode::All,
             soft_wrap: false,
             find_scroll_to_results: true,

@@ -401,12 +401,33 @@ impl Theme {
             }
             t.terminal_ansi = b.terminal_ansi;
         }
+        if st.diff_colorblind {
+            t.colorblind_diffs();
+        }
         for (token, color) in user.map(|u| &u.colors).into_iter().flatten() {
             if let (Some(c), Some(slot)) = (parse_hex(color), t.token_mut(token)) {
                 *slot = c;
             }
         }
         t
+    }
+
+    /// Blue for added and orange for removed lines (told apart with any colour vision; the
+    /// Okabe–Ito pair), on backgrounds that keep the theme's lightness.
+    pub fn colorblind_diffs(&mut self) {
+        let bg = self.diff_added_bg;
+        let dark = u16::from(bg.r()) + u16::from(bg.g()) + u16::from(bg.b()) <= 384;
+        if dark {
+            self.diff_added = hex(0x56B4E9);
+            self.diff_removed = hex(0xE69F00);
+            self.diff_added_bg = hex(0x1D3A52);
+            self.diff_removed_bg = hex(0x4A3714);
+        } else {
+            self.diff_added = hex(0x0072B2);
+            self.diff_removed = hex(0xD55E00);
+            self.diff_added_bg = hex(0xE3F0FA);
+            self.diff_removed_bg = hex(0xFBEBDC);
+        }
     }
 
     pub fn syntax(&self, kind: HighlightKind) -> Color32 {
@@ -625,6 +646,23 @@ tokens! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colorblind_diffs_swap_green_and_red_for_blue_and_orange() {
+        for name in ["Dark", "Light"] {
+            let mut st = Settings { theme: name.into(), ..Default::default() };
+            let plain = Theme::from_settings(&st);
+            st.diff_colorblind = true;
+            let cb = Theme::from_settings(&st);
+            assert_ne!(plain.diff_added, cb.diff_added, "{name}");
+            // Blue added: more blue than green; orange removed: more red than blue.
+            assert!(cb.diff_added.b() > cb.diff_added.g(), "{name}");
+            assert!(cb.diff_removed.r() > cb.diff_removed.b(), "{name}");
+            // The backgrounds keep the theme's lightness.
+            let light = |c: Color32| u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b()) > 384;
+            assert_eq!(light(plain.diff_added_bg), light(cb.diff_added_bg), "{name}");
+        }
+    }
 
     #[test]
     fn engine_tokens_match_the_theme() {
