@@ -11,6 +11,9 @@ absolute paths, **1-based lines and columns**, short source excerpts and stable 
 output with a `truncated` note that says how to page. What an agent may do is decided per call by
 the [access policy](#access-policy).
 
+What the agents themselves used and spent (Claude Code, Codex, Grok, Antigravity, Prime Agent),
+and what is left of their rate limits, is on **Tools › Agent Usage**: see [usage.md](usage.md).
+
 ## Connecting
 
 ### While the IDE is open
