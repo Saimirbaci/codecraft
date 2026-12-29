@@ -233,6 +233,13 @@ fn new_job(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, 
                 run_command(s, st, "agent.backends", &json!({ "refresh": true }));
             }
             if ui
+                .add(egui::Button::new(RichText::new("Usage").small().color(theme.text_muted)).frame(false))
+                .on_hover_text("Agent Usage: cost, tokens and remaining limits of your coding agents")
+                .clicked()
+            {
+                run_command(s, st, "usage.open", &Value::Null);
+            }
+            if ui
                 .add(egui::Button::new(RichText::new("⇄").color(theme.text_muted)).frame(false))
                 .on_hover_text(
                     "Connect an external agent (Claude Code, Codex, Gemini, Cursor, Grok) to CodeCraft's tools",
