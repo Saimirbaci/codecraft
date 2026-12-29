@@ -208,6 +208,7 @@ pub fn registry() -> &'static Registry {
         specs.extend(crate::docker_cmds::specs());
         specs.extend(crate::docview_cmds::specs());
         specs.extend(crate::csvtable_cmds::specs());
+        specs.extend(crate::usage_cmds::specs());
         specs.extend(crate::cli_launcher::specs());
         specs.extend(crate::picore_cmds::specs());
         specs.extend(crate::remote_cmds::specs());

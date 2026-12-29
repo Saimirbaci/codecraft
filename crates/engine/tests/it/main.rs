@@ -87,6 +87,7 @@ mod terminal;
 mod terminal_remote_restore;
 mod terminal_restore;
 mod testing;
+mod usage;
 mod vcs;
 mod vcs_changes;
 mod vcs_more;

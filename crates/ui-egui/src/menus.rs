@@ -61,6 +61,8 @@ pub(crate) const EXTRA: &[(&str, &str)] = &[
     ("Tools", "feedback.toggle"),
     // Code Craft Containers (our container monitor window).
     ("Tools › Services", "docker.monitor.open"),
+    // CodeCraft's own: what the coding agents used and spent, and what is left (docs/usage.md).
+    ("Tools", "usage.open"),
     ("Help", "version.list"),
     // CodeCraft's own: Terminal Mode (a window of terminal and web panes).
     ("View › Appearance", "view.terminalMode"),

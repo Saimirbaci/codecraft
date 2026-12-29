@@ -62,6 +62,8 @@ pub mod csvtable;
 mod csvtable_cmds;
 pub mod docview;
 mod docview_cmds;
+pub mod usage;
+mod usage_cmds;
 pub mod docker_target;
 pub mod duplicates;
 mod edit_cmds;
@@ -288,6 +290,8 @@ pub struct Session {
     pub csv: csvtable::CsvTables,
     /// Container sandboxes and sandboxed command runs.
     pub sandbox: sandbox::SandboxState,
+    /// Agent Usage: permissions, the aggregate and scans of the agents' local histories.
+    pub usage: usage::UsageState,
     pub ws: Workspace,
     pub popup: Option<Popup>,
     pub find_bar: Option<FindBar>,
@@ -449,6 +453,7 @@ impl Session {
             docview: docview::DocViews::default(),
             csv: csvtable::CsvTables::default(),
             sandbox: sandbox::SandboxState::default(),
+            usage: usage::UsageState::default(),
             ws: Workspace::new(),
             popup: None,
             find_bar: None,
@@ -645,6 +650,9 @@ impl Session {
         self.file_templates.set_home(dir.to_path_buf());
         self.copyright.set_home(dir.to_path_buf());
         self.agent_access.path_override = Some(dir.join("agent-access.json"));
+        // Agent Usage: settings and cache under `dir`, histories looked for under `dir` only.
+        self.usage.dir_override = Some(dir.join("usage"));
+        self.usage.roots_override = Some(codecraft_usage::Roots::from_env(dir, None, None));
         // PI Core: settings and run data under `dir`, and never the user's pi-daemon.
         self.picore.home_override = Some(dir.to_path_buf());
         self.picore.isolated = true;
@@ -736,6 +744,7 @@ impl Session {
         changed |= appearance::pump(self);
         changed |= docker::pump(self);
         changed |= sandbox::pump(self);
+        changed |= usage::pump(self);
         let section_started = std::time::Instant::now();
         changed |= remote::pump(self);
         self.record_frame_section("remote::pump", section_started.elapsed());

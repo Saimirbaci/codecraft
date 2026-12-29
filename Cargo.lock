@@ -966,6 +966,7 @@ dependencies = [
  "codecraft-term",
  "codecraft-text",
  "codecraft-update",
+ "codecraft-usage",
  "codecraft-vcs",
  "codecraft-web",
  "codecraft-workspace",
@@ -1208,6 +1209,15 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
+]
+
+[[package]]
+name = "codecraft-usage"
+version = "0.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,0 +1,304 @@
+//! The Usage screen's state: which agents' local histories the user allowed CodeCraft to read,
+//! the aggregate ([`codecraft_usage::Store`]) and scans on a worker thread (load cache → read
+//! appended bytes → save cache), drained in `Session::pump`. Nothing is read before the user
+//! allows an agent; withdrawing permission forgets what was read for it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use codecraft_usage::{Agent, Query, Range, Roots, ScanReport, Store, scan, summary};
+
+use crate::Session;
+
+/// While the Usage window is open, a rescan (incremental: appended bytes only) runs this often.
+pub const AUTO_REFRESH: Duration = Duration::from_secs(60);
+const SETTINGS_FILE: &str = "settings.json";
+const CACHE_FILE: &str = "cache.json";
+
+/// Per-agent permission to read its local history. Absent: not asked yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageSettings {
+    #[serde(default)]
+    pub agents: BTreeMap<Agent, bool>,
+}
+
+struct ScanDone {
+    store: Store,
+    report: ScanReport,
+    utc_offset: i64,
+    note: Option<String>,
+    save_error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct UsageState {
+    /// The Usage window is shown.
+    pub open: bool,
+    settings: Option<UsageSettings>,
+    store: Option<Store>,
+    rx: Option<Receiver<ScanDone>>,
+    pub scanning: bool,
+    /// A scan was asked for while one ran.
+    rescan: bool,
+    /// Agents whose data is dropped (before the next scan, by the worker).
+    forget: Vec<Agent>,
+    last_started: Option<Instant>,
+    pub last_report: Option<ScanReport>,
+    pub last_error: Option<String>,
+    utc_offset: i64,
+    /// Bumped whenever the data changes; views re-query only then.
+    pub generation: u64,
+    cache: HashMap<(Range, Option<Agent>), Value>,
+    /// Tests: where settings and the cache live (instead of `~/.codecraft/usage`).
+    pub dir_override: Option<PathBuf>,
+    /// Tests: where the agents' histories are (instead of the home directory's).
+    pub roots_override: Option<Roots>,
+}
+
+impl UsageState {
+    fn dir(&self) -> Option<PathBuf> {
+        if let Some(d) = &self.dir_override {
+            return Some(d.clone());
+        }
+        if let Some(home) = std::env::var_os("CODECRAFT_HOME").filter(|h| !h.is_empty()) {
+            return Some(PathBuf::from(home).join("usage"));
+        }
+        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".codecraft").join("usage"))
+    }
+
+    fn roots(&self) -> Option<Roots> {
+        self.roots_override.clone().or_else(Roots::from_process_env)
+    }
+
+    /// The permissions (read from disk the first time).
+    pub fn settings(&mut self) -> &UsageSettings {
+        if self.settings.is_none() {
+            let loaded = self
+                .dir()
+                .and_then(|d| std::fs::read_to_string(d.join(SETTINGS_FILE)).ok())
+                .and_then(|t| serde_json::from_str::<UsageSettings>(&t).ok())
+                .unwrap_or_default();
+            self.settings = Some(loaded);
+        }
+        self.settings.get_or_insert_with(UsageSettings::default)
+    }
+
+    pub fn allowed(&mut self) -> Vec<Agent> {
+        self.settings().agents.iter().filter(|(_, ok)| **ok).map(|(a, _)| *a).collect()
+    }
+
+    /// Sets permissions; returns the agents newly denied (their data is forgotten).
+    pub fn set_allowed(&mut self, changes: &[(Agent, bool)]) -> Result<Vec<Agent>, String> {
+        let mut s = self.settings().clone();
+        let mut denied = Vec::new();
+        for (a, ok) in changes {
+            if s.agents.insert(*a, *ok) == Some(true) && !ok {
+                denied.push(*a);
+            }
+        }
+        if let Some(dir) = self.dir() {
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let text = serde_json::to_string_pretty(&s).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join(SETTINGS_FILE), text).map_err(|e| e.to_string())?;
+        }
+        self.settings = Some(s);
+        if let Some(store) = &mut self.store {
+            for a in &denied {
+                store.forget(*a);
+            }
+        }
+        self.forget.extend(denied.iter().copied());
+        self.cache.clear();
+        self.generation = self.generation.wrapping_add(1);
+        Ok(denied)
+    }
+
+    /// Starts a scan of the allowed agents on a worker thread (or queues one after the running
+    /// scan). Returns false when no agent is allowed.
+    pub fn refresh(&mut self) -> bool {
+        let allowed = self.allowed();
+        if allowed.is_empty() && self.forget.is_empty() {
+            return false;
+        }
+        if self.scanning {
+            self.rescan = true;
+            return true;
+        }
+        let Some(roots) = self.roots() else {
+            self.last_error = Some("HOME is not set: cannot find the agents' histories".into());
+            return false;
+        };
+        let cache_path = self.dir().map(|d| d.join(CACHE_FILE));
+        let base = self.store.clone();
+        let forget = std::mem::take(&mut self.forget);
+        let (tx, rx) = channel();
+        let spawned = std::thread::Builder::new().name("usage-scan".into()).spawn(move || {
+            let (mut store, mut note) = match (base, &cache_path) {
+                (Some(s), _) => (s, None),
+                (None, Some(p)) => Store::load(p),
+                (None, None) => (Store::new(), None),
+            };
+            for a in forget {
+                store.forget(a);
+            }
+            let now = codecraft_usage::time::now_secs();
+            let report = scan(&mut store, &roots, &allowed, now);
+            let save_error = cache_path.as_ref().and_then(|p| store.save(p).err());
+            if note.is_none() && report.agents.iter().any(|a| a.errors > 0) {
+                note = Some("some history files could not be read".into());
+            }
+            let _ = tx.send(ScanDone { store, report, utc_offset: local_utc_offset(), note, save_error });
+        });
+        match spawned {
+            Ok(_) => {
+                self.rx = Some(rx);
+                self.scanning = true;
+                self.last_started = Some(Instant::now());
+                true
+            }
+            Err(e) => {
+                self.last_error = Some(format!("cannot start the usage scan: {e}"));
+                false
+            }
+        }
+    }
+
+    /// The summary for `range` (and one agent), cached until the data changes.
+    pub fn summary(&mut self, range: Range, agent: Option<Agent>) -> Value {
+        if let Some(v) = self.cache.get(&(range, agent)) {
+            return v.clone();
+        }
+        let allowed = self.allowed();
+        let Some(store) = &self.store else { return Value::Null };
+        let q = Query { range, agent, allowed, now: codecraft_usage::time::now_secs(), utc_offset: self.utc_offset };
+        let v = serde_json::to_value(summary(store, &q)).unwrap_or(Value::Null);
+        self.cache.insert((range, agent), v.clone());
+        v
+    }
+
+    /// One row per agent: permission, whether its history exists, whether it logs usage.
+    pub fn sources(&mut self) -> Vec<Value> {
+        let roots = self.roots();
+        let settings = self.settings().clone();
+        Agent::ALL
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "agent": a,
+                    "label": a.label(),
+                    "allowed": settings.agents.get(&a),
+                    "detected": roots.as_ref().is_some_and(|r| r.detected(a)),
+                    "localUsage": codecraft_usage::scan::has_local_usage(a),
+                    "files": self.store.as_ref().map_or(0, |s| s.file_count(a)),
+                })
+            })
+            .collect()
+    }
+
+    /// Agents found on this machine that the user has not answered for yet.
+    pub fn pending(&mut self) -> Vec<Agent> {
+        let roots = self.roots();
+        let settings = self.settings().clone();
+        Agent::ALL
+            .into_iter()
+            .filter(|a| !settings.agents.contains_key(a) && roots.as_ref().is_some_and(|r| r.detected(*a)))
+            .collect()
+    }
+
+    /// Nothing loaded or scanned yet (and no scan running).
+    pub fn store_missing(&self) -> bool {
+        self.store.is_none() && !self.scanning
+    }
+
+    pub fn scanned_at(&self) -> Option<i64> {
+        self.store.as_ref().and_then(|s| s.scanned_at)
+    }
+}
+
+/// The local zone's offset from UTC in seconds (`date +%z`, once per process; 0 if unknown).
+fn local_utc_offset() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        let Ok(out) = std::process::Command::new("date").arg("+%z").output() else { return 0 };
+        parse_offset(String::from_utf8_lossy(&out.stdout).trim()).unwrap_or(0)
+    })
+}
+
+fn parse_offset(s: &str) -> Option<i64> {
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1, s.get(1..)?),
+        b'-' => (-1, s.get(1..)?),
+        _ => return None,
+    };
+    let rest = rest.replace(':', "");
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let h: i64 = rest.get(..2)?.parse().ok()?;
+    let m: i64 = rest.get(2..)?.parse().ok()?;
+    (h <= 18 && m < 60).then_some(sign * (h * 3600 + m * 60))
+}
+
+/// Drains a finished scan; starts the periodic rescan while the window is open.
+pub(crate) fn pump(s: &mut Session) -> bool {
+    let u = &mut s.usage;
+    let mut changed = false;
+    if let Some(rx) = &u.rx {
+        match rx.try_recv() {
+            Ok(done) => {
+                u.rx = None;
+                u.scanning = false;
+                u.store = Some(done.store);
+                u.utc_offset = done.utc_offset;
+                u.last_report = Some(done.report);
+                u.last_error = done.save_error.map(|e| format!("cannot save the usage cache: {e}")).or(done.note);
+                // Permissions withdrawn while it ran.
+                let forget = std::mem::take(&mut u.forget);
+                if let Some(store) = &mut u.store {
+                    for a in &forget {
+                        store.forget(*a);
+                    }
+                }
+                u.forget = forget;
+                u.cache.clear();
+                u.generation = u.generation.wrapping_add(1);
+                changed = true;
+                if std::mem::take(&mut u.rescan) || !u.forget.is_empty() {
+                    u.refresh();
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                u.rx = None;
+                u.scanning = false;
+                u.last_error = Some("the usage scan stopped unexpectedly".into());
+                changed = true;
+            }
+        }
+    }
+    if u.open && !u.scanning && u.last_started.is_none_or(|t| t.elapsed() >= AUTO_REFRESH) && u.refresh() {
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets() {
+        assert_eq!(parse_offset("+0200"), Some(7200));
+        assert_eq!(parse_offset("-05:30"), Some(-19_800));
+        assert_eq!(parse_offset("+0000"), Some(0));
+        for bad in ["", "0200", "+02", "+ab00", "+9900", "+02000"] {
+            assert_eq!(parse_offset(bad), None, "{bad}");
+        }
+    }
+}

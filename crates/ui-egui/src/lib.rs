@@ -55,6 +55,7 @@ mod navbar;
 mod notebook_ui;
 mod csv_ui;
 mod docview_ui;
+mod usage_ui;
 mod os_open;
 mod panels;
 mod popups;
@@ -860,6 +861,7 @@ impl App {
         feedback::overlay(ui, s, st);
         versions::show(ui.ctx(), s, st);
         selfupdate_ui::show(ui.ctx(), s, st);
+        usage_ui::show(ui, s, st);
         windows::capture(ui.ctx(), st);
         if st.focus_editor
             && let Some(id) = s.ws.active_editor()
