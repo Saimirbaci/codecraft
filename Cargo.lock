@@ -966,6 +966,7 @@ dependencies = [
  "codecraft-term",
  "codecraft-text",
  "codecraft-update",
+ "codecraft-usage",
  "codecraft-vcs",
  "codecraft-web",
  "codecraft-workspace",
