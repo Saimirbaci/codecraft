@@ -13,6 +13,7 @@
 )]
 
 pub mod about;
+pub mod agent_checkpoints;
 mod agent_cmds;
 // M14 track AX: the agent control plane (MCP tools over the engine, access policy).
 pub mod agent_access;

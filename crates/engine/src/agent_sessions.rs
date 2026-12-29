@@ -135,6 +135,13 @@ pub struct SavedSession {
     pub changed_files: Vec<PathBuf>,
     #[serde(default)]
     pub review: Vec<SavedDecision>,
+    /// Snapshots around each turn ([`crate::agent_checkpoints`]); the commits live in the
+    /// project's repository under hidden refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<crate::agent_checkpoints::TurnCheckpoint>,
+    /// Ask mode: edits inside the project need no card.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_edits: bool,
     #[serde(default)]
     pub error: Option<String>,
     /// Feed entries left out to fit the size cap.
@@ -559,6 +566,10 @@ fn fingerprint(j: &Job) -> u64 {
     j.error.hash(&mut h);
     j.worktree.as_ref().map(|w| &w.path).hash(&mut h);
     j.changed_files.len().hash(&mut h);
+    j.accept_edits.hash(&mut h);
+    for c in &j.checkpoints {
+        (c.turn, c.before.is_some(), c.after.is_some(), c.rewound, c.files.len()).hash(&mut h);
+    }
     j.activity.len().hash(&mut h);
     for a in &j.activity {
         activity_mark(a).hash(&mut h);
@@ -600,6 +611,8 @@ fn to_saved(job: &Job, key: &str) -> SavedSession {
         worktree_path: job.worktree_path.clone(),
         changed_files: job.changed_files.iter().take(git::MAX_REVIEW_FILES).cloned().collect(),
         review,
+        checkpoints: job.checkpoints.clone(),
+        accept_edits: job.accept_edits,
         error: job.error.clone(),
         dropped: 0,
         activity: job.activity.iter().cloned().collect(),
@@ -1099,6 +1112,8 @@ fn restore(s: &mut Session, saved: SavedSession, key: &str) -> JobId {
     job.session_id = saved.backend_session_id;
     job.error = saved.error;
     job.changed_files = saved.changed_files;
+    job.checkpoints = saved.checkpoints;
+    job.accept_edits = saved.accept_edits && mode == crate::approvals::AgentMode::Ask;
     job.worktree_path = saved.worktree_path.or_else(|| saved.worktree.as_ref().map(|w| w.path.clone()));
     let skip = saved.activity.len().saturating_sub(agents::MAX_ACTIVITY);
     job.activity = saved.activity.into_iter().skip(skip).collect::<VecDeque<_>>();
@@ -1224,6 +1239,8 @@ fn delete(s: &mut Session, key: &str) -> Result<(), CommandError> {
     if !valid_key(key) {
         return Err(CommandError::BadParams(format!("`{key}` is not a session id")));
     }
+    // Its checkpoint refs go too (the live job knows its project even before the file is saved).
+    let live_project = live_job(s, key).and_then(|id| s.agents.job(id)).map(|j| j.project.clone());
     if let Some(id) = live_job(s, key) {
         if s.agents.job(id).is_some_and(Job::is_running) {
             return Err(CommandError::Failed("the agent is still working; stop it first".into()));
@@ -1234,6 +1251,10 @@ fn delete(s: &mut Session, key: &str) -> Result<(), CommandError> {
     }
     let file = find_file(s, key);
     let saved = file.as_deref().and_then(|f| read_session(f).ok());
+    let project = live_project.or_else(|| saved.as_ref().map(|x| x.project.clone()).filter(|p| p.is_dir()));
+    if let Some(dir) = project {
+        crate::agent_checkpoints::forget_session(s, &dir, key);
+    }
     let base = s.agents.worktrees_dir();
     if let Some(wt) = saved.and_then(|x| x.worktree).filter(|w| w.path.is_dir())
         && base.as_deref().is_some_and(|b| ours(&wt.path, &wt.branch, b))
@@ -1445,6 +1466,9 @@ fn cleanup(s: &mut Session, items: &[CleanupItem], worktrees_only: bool) -> (usi
             }
         }
         if !worktrees_only {
+            if let Some(dir) = s.agents.sessions.project.clone() {
+                crate::agent_checkpoints::forget_session(s, &dir, &item.id);
+            }
             let st = &mut s.agents.sessions;
             st.send(WriteMsg::Remove(lock_file(&summary.file)));
             st.send(WriteMsg::Remove(summary.file.clone()));
@@ -1918,6 +1942,8 @@ mod tests {
             worktree_path: None,
             changed_files: Vec::new(),
             review: Vec::new(),
+            checkpoints: Vec::new(),
+            accept_edits: false,
             error: None,
             dropped: 0,
             activity: vec![Activity::Prompt { text: "do it".into() }, Activity::Text { text: "ok".into() }],

@@ -62,7 +62,7 @@ pub struct ChangedFile {
     pub too_large: bool,
 }
 
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("-C").arg(dir).stdin(Stdio::null());
     // Never prompt, never page, never run hooks or sign.
@@ -73,7 +73,7 @@ fn git(dir: &Path) -> Command {
 }
 
 /// Run git and return stdout; a non-zero exit is an error with git's stderr.
-fn run(cmd: &mut Command) -> Result<Vec<u8>> {
+pub(crate) fn run(cmd: &mut Command) -> Result<Vec<u8>> {
     let out = cmd.output().map_err(|e| AgentError::Git(format!("cannot run git: {e}")))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -83,7 +83,7 @@ fn run(cmd: &mut Command) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn run_str(cmd: &mut Command) -> Result<String> {
+pub(crate) fn run_str(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&run(cmd)?).trim().to_string())
 }
 
@@ -188,7 +188,7 @@ pub fn create_worktree(project: &Path, base_dir: &Path, id: &str) -> Result<Work
 }
 
 /// A relative path without `..` or root components.
-fn is_safe_rel(p: &Path) -> bool {
+pub(crate) fn is_safe_rel(p: &Path) -> bool {
     !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
@@ -262,7 +262,7 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn have_git() -> bool {
