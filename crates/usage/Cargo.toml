@@ -1,0 +1,17 @@
+[package]
+name = "codecraft-usage"
+description = "CodeCraft usage: coding agents' token use, estimated cost and rate-limit windows, read incrementally from their local history files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

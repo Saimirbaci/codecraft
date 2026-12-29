@@ -1211,6 +1211,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "codecraft-usage"
+version = "0.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "codecraft-vcs"
 version = "0.6.0"
 dependencies = [
