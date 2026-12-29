@@ -32,6 +32,7 @@ use codecraft_agent::git::{self, ChangedFile, Worktree};
 use codecraft_agent::{AgentEvent, AgentProcess, Backend, BackendInfo, ChangeKind, PlanEntry, truncate};
 use codecraft_workspace::{NotificationLevel, ToolWindowId};
 
+use crate::agent_checkpoints::Turn;
 use crate::approvals::{AgentMode, ApprovalId, ApprovalKind, Decision};
 use crate::{CommandError, Session};
 
@@ -179,8 +180,9 @@ struct PendingPermission {
 }
 
 /// Results of background git work.
-enum Work {
+pub(crate) enum Work {
     Worktree(Result<Worktree, String>),
+    Checkpoint(crate::agent_checkpoints::Done),
     Review(Result<Vec<ChangedFile>, String>),
     Cleaned(Result<(), String>),
 }
@@ -199,11 +201,16 @@ pub struct Job {
     pub worktree: Option<Worktree>,
     /// Auto/Review turns run in the OS sandbox.
     pub sandboxed: bool,
+    /// Ask mode: edits inside the project are allowed without asking; commands still ask.
+    pub accept_edits: bool,
     pub status: JobStatus,
     pub activity: VecDeque<Activity>,
     /// Files the agent reported changing (absolute paths as the agent saw them).
     pub changed_files: Vec<PathBuf>,
     pub review: Vec<ReviewFile>,
+    /// Snapshots of the files around each turn (Auto and Ask jobs; [`crate::agent_checkpoints`]).
+    pub checkpoints: Vec<crate::agent_checkpoints::TurnCheckpoint>,
+    pub(crate) ckpt: crate::agent_checkpoints::JobCheckpoints,
     /// Total over all turns.
     pub cost_usd: Option<f64>,
     /// Total over all turns.
@@ -272,6 +279,9 @@ impl Job {
         if self.is_running() || self.review_pending {
             return Err("the agent is still working".into());
         }
+        if self.ckpt.busy {
+            return Err("the files are being rewound".into());
+        }
         // Without a live session the follow-up resumes it (a review recreates its worktree).
         Ok(())
     }
@@ -286,6 +296,51 @@ impl Job {
         while self.activity.len() > MAX_ACTIVITY {
             self.activity.pop_front();
         }
+    }
+
+    pub(crate) fn push_info(&mut self, text: String) {
+        self.push(Activity::Info { text });
+    }
+
+    pub(crate) fn push_error(&mut self, message: String) {
+        self.push(Activity::Error { message });
+    }
+
+    /// Waiting for something before the turn runs (a worktree, a checkpoint).
+    pub(crate) fn set_preparing(&mut self) {
+        self.status = JobStatus::Preparing;
+        self.stop_requested = false;
+        self.turn_error = false;
+    }
+
+    pub(crate) fn is_stop_requested(&self) -> bool {
+        self.stop_requested
+    }
+
+    pub(crate) fn set_stopped(&mut self) {
+        self.status = JobStatus::Stopped;
+    }
+
+    /// The turn could not start.
+    pub(crate) fn fail(&mut self, message: String) {
+        self.status = JobStatus::Failed;
+        self.error = Some(message.clone());
+        self.push(Activity::Error { message });
+    }
+
+    /// A rewind is running.
+    pub fn checkpoint_busy(&self) -> bool {
+        self.ckpt.busy
+    }
+
+    /// The last rewind can be undone.
+    pub fn can_undo_rewind(&self) -> bool {
+        self.ckpt.undo.is_some()
+    }
+
+    /// The loaded diff of one file of a turn.
+    pub fn turn_diff(&self, turn: u32, rel: &Path) -> Option<&crate::agent_checkpoints::TurnDiff> {
+        self.ckpt.diff(turn, rel)
     }
 
     fn source(&self) -> String {
@@ -304,6 +359,7 @@ impl Job {
             "project": self.project,
             "worktree": self.worktree.as_ref().map(|w| &w.path),
             "sandboxed": self.sandboxed,
+            "acceptEdits": self.accept_edits,
             "branch": self.worktree.as_ref().map(|w| &w.branch),
             "sessionId": self.session_id,
             "session": self.session_key,
@@ -313,6 +369,7 @@ impl Job {
             "error": self.error,
             "changedFiles": self.changed_files,
             "pendingApprovals": self.permissions.iter().map(|p| p.approval.0).collect::<Vec<_>>(),
+            "checkpoints": self.checkpoints.len(),
             "review": self.review.iter().map(|f| json!({
                 "path": f.path, "rel": f.rel, "change": f.change, "decision": f.decision,
                 "binary": f.binary, "conflict": f.conflict,
@@ -347,11 +404,25 @@ pub struct AgentSettings {
     /// and credentials. A job's `sandbox` param overrides it.
     #[serde(default)]
     pub sandbox: bool,
+    /// Snapshot the project's files around every turn of Auto and Ask jobs (hidden git refs), so
+    /// each turn's changes can be shown and rewound ([`crate::agent_checkpoints`]).
+    #[serde(default = "yes")]
+    pub checkpoints: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for AgentSettings {
     fn default() -> Self {
-        Self { scrub_api_keys: true, worktrees_dir: None, overrides: Overrides::default(), sandbox: false }
+        Self {
+            scrub_api_keys: true,
+            worktrees_dir: None,
+            overrides: Overrides::default(),
+            sandbox: false,
+            checkpoints: true,
+        }
     }
 }
 
@@ -360,7 +431,7 @@ pub struct AgentsState {
     pub settings: AgentSettings,
     next_id: u64,
     backends: Option<Vec<BackendInfo>>,
-    work_tx: Sender<(JobId, Work)>,
+    pub(crate) work_tx: Sender<(JobId, Work)>,
     work_rx: Receiver<(JobId, Work)>,
     /// Worktree removals still running.
     cleanups: usize,
@@ -397,7 +468,7 @@ impl AgentsState {
         self.jobs.iter().find(|j| j.id == id)
     }
 
-    fn job_mut(&mut self, id: JobId) -> Option<&mut Job> {
+    pub(crate) fn job_mut(&mut self, id: JobId) -> Option<&mut Job> {
         self.jobs.iter_mut().find(|j| j.id == id)
     }
 
@@ -472,6 +543,8 @@ pub struct StartRequest {
     pub include_selection: bool,
     /// Run in the OS sandbox (`None`: the agents setting).
     pub sandbox: Option<bool>,
+    /// Ask mode: file edits inside the project are allowed without a card (commands still ask).
+    pub accept_edits: bool,
 }
 
 /// The prompt plus IDE context: project root, active file and selection, attachments. The CLIs
@@ -573,13 +646,15 @@ pub(crate) fn start(s: &mut Session, req: StartRequest) -> Result<JobId, Command
     if let Some(sandbox) = req.sandbox {
         job.sandboxed = sandbox;
     }
+    job.accept_edits = req.accept_edits && req.mode == AgentMode::Ask;
     let id = job.id;
     job.attachments = req.attachments.clone();
     job.push(Activity::Prompt { text: req.prompt.clone() });
     match req.mode {
         AgentMode::Auto | AgentMode::Ask => {
             let prompt = compose_prompt(s, &req, &project, &project);
-            launch(s, &mut job, &info, prompt, false, None)?;
+            let turn = Turn::Launch { prompt, follow_up: false, resume: None };
+            crate::agent_checkpoints::begin_turn(s, &mut job, &info, &req.prompt, turn)?;
         }
         AgentMode::Review => {
             let base = s
@@ -638,10 +713,13 @@ pub(crate) fn new_job(
         project,
         worktree: None,
         sandboxed: s.agents.settings.sandbox,
+        accept_edits: false,
         status: JobStatus::Running,
         activity: VecDeque::new(),
         changed_files: Vec::new(),
         review: Vec::new(),
+        checkpoints: Vec::new(),
+        ckpt: Default::default(),
         cost_usd: None,
         duration_ms: None,
         session_id: None,
@@ -694,7 +772,7 @@ pub(crate) fn insert_restored(s: &mut Session, mut job: Job, collect_review: boo
 }
 
 /// Start the agent process for a turn.
-fn launch(
+pub(crate) fn launch(
     s: &Session,
     job: &mut Job,
     info: &BackendInfo,
@@ -755,6 +833,22 @@ fn launch(
     Ok(())
 }
 
+/// Send a follow-up prompt to the job's live ACP session.
+pub(crate) fn prompt_live(job: &mut Job, prompt: &str) -> Result<(), CommandError> {
+    let Runner::Acp(c) = &job.runner else {
+        return Err(CommandError::Failed("the agent session ended; start a new job".into()));
+    };
+    if !c.prompt(prompt) {
+        return Err(CommandError::Failed("the agent session ended; start a new job".into()));
+    }
+    job.started = Instant::now();
+    job.turn_output = false;
+    job.turn_error = false;
+    job.stop_requested = false;
+    job.status = JobStatus::Running;
+    Ok(())
+}
+
 /// The OS sandbox around a job's CLI: writes only to its working tree (and, for a worktree, the
 /// repository's git metadata), temp folders and the agent's own state; keys and credentials
 /// unreadable. The network stays on (the agent talks to its model and to CodeCraft).
@@ -805,7 +899,7 @@ fn user_config_mcp_hint(backend: Backend) -> String {
     )
 }
 
-fn backend_info(s: &mut Session, backend: Backend) -> Option<BackendInfo> {
+pub(crate) fn backend_info(s: &mut Session, backend: Backend) -> Option<BackendInfo> {
     s.agents.backends().iter().find(|b| b.backend == backend).cloned()
 }
 
@@ -828,6 +922,7 @@ pub(crate) fn stop(s: &mut Session, id: JobId) -> Result<(), CommandError> {
     if job.status == JobStatus::Preparing {
         job.status = JobStatus::Stopped;
         job.pending_prompt = None;
+        job.ckpt.cancel();
     }
     job.push(Activity::Info { text: "Stopping…".into() });
     for a in denied {
@@ -852,18 +947,15 @@ pub(crate) fn follow_up(s: &mut Session, id: JobId, prompt: &str) -> Result<(), 
     job.push(Activity::Prompt { text: prompt.to_string() });
     job.review.clear();
     job.error = None;
+    let user_prompt = prompt;
+    // After a rewind the agent hears that the files went back (its conversation didn't).
+    let noted = job.ckpt.take_note().map(|n| format!("{n}{prompt}"));
+    let prompt = noted.as_deref().unwrap_or(prompt);
     let live_acp = matches!(&job.runner, Runner::Acp(c) if c.process().is_running());
     let result = match &job.runner {
-        Runner::Acp(c) if live_acp => {
-            if c.prompt(prompt) {
-                job.started = Instant::now();
-                job.turn_error = false;
-                job.stop_requested = false;
-                job.status = JobStatus::Running;
-                Ok(())
-            } else {
-                Err(CommandError::Failed("the agent session ended; start a new job".into()))
-            }
+        Runner::Acp(_) if live_acp => {
+            let turn = Turn::Live { prompt: prompt.to_string() };
+            crate::agent_checkpoints::begin_turn(s, &mut job, &info, user_prompt, turn)
         }
         _ if job.mode == AgentMode::Ask => {
             // A new agent process continuing the session (`session/load`, else the transcript).
@@ -873,22 +965,24 @@ pub(crate) fn follow_up(s: &mut Session, id: JobId, prompt: &str) -> Result<(), 
                 fallback_preamble: Some(preamble),
                 ..Default::default()
             };
-            launch(s, &mut job, &info, prompt.to_string(), false, Some(resume))
+            let turn = Turn::Launch { prompt: prompt.to_string(), follow_up: false, resume: Some(resume) };
+            crate::agent_checkpoints::begin_turn(s, &mut job, &info, user_prompt, turn)
         }
         _ if job.mode == AgentMode::Review && job.worktree.is_none() => {
             recreate_worktree(s, &mut job, prompt, preamble)
         }
         _ => {
             let resumable = job.session_id.is_some() || job.backend == Backend::Grok;
-            if resumable {
+            let turn = if resumable {
                 // If the agent cannot find its session any more, the turn is retried with the
                 // transcript (see `finish_turn`).
                 job.resume_seed = Some(format!("{preamble}{prompt}"));
-                launch(s, &mut job, &info, prompt.to_string(), true, None)
+                Turn::Launch { prompt: prompt.to_string(), follow_up: true, resume: None }
             } else {
                 // No agent session to resume: start one that carries the transcript.
-                launch(s, &mut job, &info, format!("{preamble}{prompt}"), false, None)
-            }
+                Turn::Launch { prompt: format!("{preamble}{prompt}"), follow_up: false, resume: None }
+            };
+            crate::agent_checkpoints::begin_turn(s, &mut job, &info, user_prompt, turn)
         }
     };
     if let Err(e) = &result {
@@ -1179,6 +1273,7 @@ fn apply_work(s: &mut Session, id: JobId, work: Work) {
                 s.notify(NotificationLevel::Warning, "Cannot remove an agent worktree", e);
             }
         }
+        Work::Checkpoint(done) => crate::agent_checkpoints::apply(s, id, done),
         Work::Worktree(r) => {
             let Some(info) = s.agents.job(id).map(|j| j.backend).and_then(|b| backend_info(s, b)) else {
                 // The job was discarded meanwhile.
@@ -1495,6 +1590,7 @@ fn finish_turn(s: &mut Session, id: JobId) {
         if let Some(job) = s.agents.job_mut(id) {
             job.sync_due = None;
         }
+        crate::agent_checkpoints::after_turn(s, id);
     }
     let level = if status == JobStatus::Failed { NotificationLevel::Warning } else { NotificationLevel::Info };
     s.status = format!("Agent job {}: {}", id.0, status.label());
@@ -1543,6 +1639,19 @@ fn host_request(s: &mut Session, id: JobId, req: HostRequest) {
             }
             let source = job.source();
             let cwd = job.cwd.clone();
+            // "Accept edits": an edit inside the project needs no card.
+            if job.accept_edits
+                && let PermissionKind::FileEdit { path, .. } = &kind
+                && crate::normalize_path(path).starts_with(&job.project)
+            {
+                let note = format!("Edit allowed (accept edits is on): {}", path.display());
+                if let Some(job) = s.agents.job_mut(id) {
+                    job.push(Activity::Info { text: note });
+                }
+                return responder.permission(&options, PermissionChoice::AllowOnce);
+            }
+            // Publishing (git push, opening a pull request) is asked every time, never "always".
+            let publishes = matches!(&kind, PermissionKind::Command { command } if publishes(command));
             let approval_kind = match kind {
                 PermissionKind::FileEdit { path, old_text, new_text } => {
                     let original = old_text.unwrap_or_else(|| current_text(s, &path).unwrap_or_default());
@@ -1551,7 +1660,11 @@ fn host_request(s: &mut Session, id: JobId, req: HostRequest) {
                 PermissionKind::Command { command } => ApprovalKind::Command { command, cwd: Some(cwd) },
                 PermissionKind::Tool { name, input } => ApprovalKind::ToolUse { tool: name, input },
             };
-            let (approval, rx) = s.approvals.sink().ask(source, title.clone(), approval_kind);
+            let (approval, rx) = if publishes {
+                s.approvals.sink().ask_once(source, format!("Publish: {title}"), approval_kind)
+            } else {
+                s.approvals.sink().ask(source, title.clone(), approval_kind)
+            };
             if let Some(job) = s.agents.job_mut(id) {
                 job.push(Activity::Info { text: format!("Waiting for approval: {title}") });
                 job.permissions.push(PendingPermission { approval, rx, options, responder });
@@ -1584,6 +1697,37 @@ fn host_request(s: &mut Session, id: JobId, req: HostRequest) {
             }
         }
     }
+}
+
+/// A command that publishes work: `git push` (with any options, also inside `sh -c`, `&&`
+/// chains…), `gh pr create|merge`, `glab mr create|merge`. Such requests are asked every time.
+pub fn publishes(command: &str) -> bool {
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '"' | '\'' | '`'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    (0..words.len()).any(|i| {
+        let w = |k: usize| words.get(i + k).copied().unwrap_or("");
+        (w(0) == "git" || w(0).ends_with("/git")) && git_subcommand(&words[i + 1..]) == Some("push")
+            || w(0) == "gh" && w(1) == "pr" && matches!(w(2), "create" | "merge")
+            || w(0) == "glab" && w(1) == "mr" && matches!(w(2), "create" | "merge")
+    })
+}
+
+/// The git subcommand at the start of `rest` (after `git`), skipping `-C dir`, `-c k=v` and
+/// other options.
+fn git_subcommand<'a>(rest: &[&'a str]) -> Option<&'a str> {
+    let mut it = rest.iter();
+    while let Some(word) = it.next() {
+        match *word {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                it.next();
+            }
+            o if o.starts_with('-') => {}
+            sub => return Some(sub),
+        }
+    }
+    None
 }
 
 /// The text of a file: the open document if any, else the disk.

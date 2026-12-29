@@ -24,6 +24,7 @@ pub fn patience(base: std::time::Duration) -> std::time::Duration {
 }
 
 mod agent_everywhere;
+mod agent_checkpoints;
 mod agent_jobs;
 mod agent_prime_deepseek;
 mod agent_results_camel_case;

@@ -27,12 +27,17 @@ pub struct AgentUi {
     pub prompt: String,
     pub attach_file: bool,
     pub attach_selection: bool,
+    /// Ask mode: allow edits inside the project without a card.
+    pub accept_edits: bool,
     /// Files and folders the user added with `+`; sent as the job's attachments.
     pub context: Vec<PathBuf>,
     pub selected: Option<JobId>,
     pub follow_up: String,
     /// The review file whose diff is shown (relative path).
     pub review_file: Option<String>,
+    /// The turn whose changes are listed, and the file of it whose diff is shown.
+    pub turn_open: Option<(JobId, u32)>,
+    pub turn_file: Option<PathBuf>,
     pub side_by_side: bool,
     pub show_logs: bool,
     pub approvals_collapsed: bool,
@@ -77,10 +82,13 @@ impl Default for AgentUi {
             prompt: String::new(),
             attach_file: true,
             attach_selection: true,
+            accept_edits: false,
             context: Vec::new(),
             selected: None,
             follow_up: String::new(),
             review_file: None,
+            turn_open: None,
+            turn_file: None,
             side_by_side: false,
             show_logs: false,
             approvals_collapsed: false,
@@ -285,7 +293,12 @@ fn new_job(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, 
         add_context_button(ui, s, st);
         ui.checkbox(&mut st.agent.attach_file, "Current file").on_hover_text("Tell the agent which file is open");
         ui.checkbox(&mut st.agent.attach_selection, "Selection").on_hover_text("Include the selected text");
-        if st.agent.mode != AgentMode::Ask {
+        if st.agent.mode == AgentMode::Ask {
+            ui.checkbox(&mut st.agent.accept_edits, "Accept edits").on_hover_text(
+                "Allow the agent's file edits inside the project without asking (they stay undoable in the editor). \
+                 Commands, edits outside the project, git push and pull requests still ask.",
+            );
+        } else {
             let mut sandbox = s.agents.settings.sandbox;
             let hint = "Run the agent in the OS sandbox: it writes only to its working tree and its own state, and \
                         cannot read SSH keys or cloud credentials (Settings › Tools)";
@@ -313,6 +326,7 @@ fn new_job(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, 
             "includeActiveFile": st.agent.attach_file,
             "includeSelection": st.agent.attach_selection,
             "attachments": attachments,
+            "acceptEdits": st.agent.mode == AgentMode::Ask && st.agent.accept_edits,
         });
         match s.execute("agent.start", &params) {
             Ok(v) => {
@@ -1031,6 +1045,8 @@ fn job_view(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme,
     let title = job.title.clone();
     let session_key = job.session_key.clone();
     let error = job.error.clone().filter(|_| job.status == JobStatus::Failed);
+    let accept_edits = (job.mode == AgentMode::Ask).then_some(job.accept_edits);
+    let mut set_accept_edits: Option<bool> = None;
     let mut action: Option<&str> = None;
     let mut rename_cmd: Option<(&'static str, Value)> = None;
     ui.horizontal(|ui| {
@@ -1069,6 +1085,13 @@ fn job_view(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme,
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.checkbox(&mut st.agent.show_logs, RichText::new("Logs").small());
+            if let Some(mut on) = accept_edits {
+                let hint = "Allow this job's file edits inside the project without asking; commands, edits outside \
+                            the project, git push and pull requests still ask";
+                if ui.checkbox(&mut on, RichText::new("Accept edits").small()).on_hover_text(hint).changed() {
+                    set_accept_edits = Some(on);
+                }
+            }
         });
     });
     if let Some(e) = error {
@@ -1076,6 +1099,9 @@ fn job_view(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme,
     }
     if let Some((c, p)) = rename_cmd {
         run_command(s, st, c, &p);
+    }
+    if let Some(on) = set_accept_edits {
+        run_command(s, st, "agent.setAcceptEdits", &json!({ "job": id.0, "on": on }));
     }
     if let Some(cmd) = action {
         run_command(s, st, cmd, &json!({ "job": id.0 }));
@@ -1089,6 +1115,9 @@ fn job_view(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme,
     let reviewing = job.mode == AgentMode::Review && (!job.review.is_empty() || job.status == JobStatus::Reviewing);
     if reviewing {
         review(ui, s, st, theme, id);
+        ui.separator();
+    } else if !job.checkpoints.is_empty() {
+        turns(ui, s, st, theme, id);
         ui.separator();
     }
     let follow_h = 34.0;
@@ -1365,6 +1394,175 @@ fn review(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, i
     if let Some((c, p)) = cmd {
         run_command(s, st, c, &p);
     }
+}
+
+// ------------------------------------------------------------------------- turns
+
+/// The checkpoints of an Auto or Ask job: what each turn changed, with Rewind.
+fn turns(ui: &mut egui::Ui, s: &mut Session, st: &mut UiState, theme: &Theme, id: JobId) {
+    let Some(job) = s.agents.job(id) else { return };
+    let list = job.checkpoints.clone();
+    let blocked = if job.is_running() {
+        Some("Stop the agent first")
+    } else if job.checkpoint_busy() {
+        Some("Rewinding…")
+    } else if !job.pending_approvals().is_empty() {
+        Some("Answer the agent's approvals first")
+    } else {
+        None
+    };
+    let can_undo = job.can_undo_rewind();
+    let mut cmd: Option<(&str, Value)> = None;
+    let open = st.agent.turn_open.filter(|(j, t)| *j == id && list.iter().any(|c| c.turn == *t)).map(|(_, t)| t);
+    egui::CollapsingHeader::new(RichText::new(format!("Turns · {}", list.len())).strong())
+        .id_salt(("agent-turns", id.0))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Files are snapshotted before and after every turn (hidden git refs).")
+                        .small()
+                        .color(theme.text_muted),
+                );
+                if can_undo {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(blocked.is_none(), egui::Button::new("↶ Undo Rewind").small())
+                            .on_hover_text("Put the files back as they were just before the last rewind")
+                            .on_disabled_hover_text(blocked.unwrap_or_default())
+                            .clicked()
+                        {
+                            cmd = Some(("agent.checkpoint.undoRewind", json!({ "job": id.0 })));
+                        }
+                    });
+                }
+            });
+            ScrollArea::vertical().id_salt(("agent-turns-list", id.0)).max_height(150.0).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    for c in list.iter().rev() {
+                        ui.horizontal(|ui| {
+                            let selected = open == Some(c.turn);
+                            let state = if c.before.is_none() && c.error.is_none() {
+                                " · recording…".to_string()
+                            } else if c.after.is_none() && c.error.is_none() {
+                                " · running".to_string()
+                            } else {
+                                match c.files.len() {
+                                    0 => " · no file changes".to_string(),
+                                    1 => " · 1 file".to_string(),
+                                    n => format!(" · {n} files"),
+                                }
+                            };
+                            let color = if c.rewound { theme.text_disabled } else { theme.text };
+                            let text = RichText::new(format!("Turn {}{state}", c.turn)).color(color);
+                            if ui.add(egui::Button::selectable(selected, text)).clicked() {
+                                st.agent.turn_open = if selected { None } else { Some((id, c.turn)) };
+                                st.agent.turn_file = None;
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(&c.prompt).small().color(theme.text_muted)).truncate(),
+                            )
+                            .on_hover_text(&c.prompt);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if c.rewound {
+                                    ui.label(RichText::new("rewound").small().color(theme.text_muted));
+                                }
+                                if c.before.is_some()
+                                    && ui
+                                        .add_enabled(blocked.is_none(), egui::Button::new("↺ Rewind").small())
+                                        .on_hover_text(format!(
+                                            "Put the project's files back to how they were before turn {} \
+                                             (the current files are snapshotted first, so this can be undone)",
+                                            c.turn
+                                        ))
+                                        .on_disabled_hover_text(blocked.unwrap_or_default())
+                                        .clicked()
+                                {
+                                    cmd = Some(("agent.checkpoint.rewind", json!({ "job": id.0, "turn": c.turn })));
+                                }
+                            });
+                        });
+                        if let Some(e) = c.error.as_ref().filter(|_| open == Some(c.turn)) {
+                            ui.label(RichText::new(e).small().color(theme.warning));
+                        }
+                    }
+                },
+            );
+            if let Some(c) = open.and_then(|t| list.iter().find(|c| c.turn == t)) {
+                turn_files(ui, s, st, theme, id, c);
+            }
+        });
+    if let Some((c, p)) = cmd {
+        run_command(s, st, c, &p);
+    }
+}
+
+/// The files one turn changed, and the diff of the chosen one.
+fn turn_files(
+    ui: &mut egui::Ui,
+    s: &mut Session,
+    st: &mut UiState,
+    theme: &Theme,
+    id: JobId,
+    c: &codecraft_engine::agent_checkpoints::TurnCheckpoint,
+) {
+    if c.files.is_empty() {
+        return;
+    }
+    let shown = st.agent.turn_file.clone().filter(|r| c.files.iter().any(|f| &f.rel == r)).or_else(|| {
+        c.files.iter().find(|f| f.change != ChangeKind::Deleted).or(c.files.first()).map(|f| f.rel.clone())
+    });
+    ScrollArea::vertical().id_salt(("agent-turn-files", id.0, c.turn)).max_height(110.0).auto_shrink([false, true]).show(
+        ui,
+        |ui| {
+            for f in &c.files {
+                ui.horizontal(|ui| {
+                    let (badge, color) = change_badge(theme, f.change);
+                    ui.label(RichText::new(badge).monospace().strong().color(color));
+                    let selected = shown.as_ref() == Some(&f.rel);
+                    let name = RichText::new(f.rel.to_string_lossy()).color(theme.text);
+                    if ui.add(egui::Button::selectable(selected, name).truncate()).clicked() {
+                        st.agent.turn_file = Some(f.rel.clone());
+                    }
+                });
+            }
+        },
+    );
+    let Some(rel) = shown else { return };
+    let loaded = s.agents.job(id).and_then(|j| j.turn_diff(c.turn, &rel)).cloned();
+    let Some(d) = loaded else {
+        // Starts the load (once; repeated calls while it loads are free).
+        let _ = s.execute("agent.checkpoint.diff", &json!({ "job": id.0, "turn": c.turn, "path": rel }));
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(12.0));
+            ui.label(RichText::new("Loading the diff…").small().color(theme.text_muted));
+        });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        return;
+    };
+    if d.binary {
+        ui.label(RichText::new("Binary or large file.").color(theme.text_muted));
+        return;
+    }
+    let font = FontId::monospace((s.ws.settings.editor_font_size - 2.0).max(9.0));
+    let mut opts = DiffOptions {
+        side_by_side: st.agent.side_by_side,
+        context: 3,
+        max_height: (ui.available_height() * 0.45).clamp(120.0, 600.0),
+    };
+    diff_view::show_interactive(
+        ui,
+        theme,
+        &font,
+        ("turn", id.0, c.turn, rel.to_string_lossy().as_ref()),
+        d.old.as_deref().unwrap_or(""),
+        d.new.as_deref().unwrap_or(""),
+        &mut opts,
+        true,
+        &[],
+    );
+    st.agent.side_by_side = opts.side_by_side;
 }
 
 // ------------------------------------------------------------------------- activity feed

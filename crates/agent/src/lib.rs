@@ -20,6 +20,7 @@
 
 pub mod acp;
 pub mod backend;
+pub mod checkpoint;
 pub mod cli;
 pub mod diff;
 pub mod event;

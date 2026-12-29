@@ -1228,6 +1228,7 @@ fn detected(s: &mut Session, root: &Path, purpose: Purpose, list: &mut Vec<Propo
                 include_file: false,
                 include_selection: false,
             sandbox: None,
+            accept_edits: false,
             };
             let saved = current(s);
             reconcile(list, &saved);

@@ -73,6 +73,20 @@ struct Nav {
     jump: bool,
 }
 
+/// Find in diff (per widget): rows whose text contains `query`, ignoring case.
+#[derive(Clone, Debug, Default)]
+struct Find {
+    query: String,
+    /// The current match (index into the matches).
+    current: usize,
+    /// Matches found on the last frame (for the toolbar label).
+    count: usize,
+    /// Scroll to the current match on the next frame.
+    jump: bool,
+    /// Focus the field on the next frame (⌘F over the diff).
+    focus: bool,
+}
+
 struct Cached {
     key: u64,
     hunks: Vec<Hunk>,
@@ -144,7 +158,7 @@ pub fn show(
 ) {
     let id = Id::new(("diff-view", id_salt));
     let cached = hunks(ui, id, old, new, opts.context, false);
-    body(ui, theme, font, id, &cached, opts, &[], None, None);
+    body(ui, theme, font, id, &cached, opts, &[], None, None, None);
 }
 
 /// Draw the diff with buttons on each change; with `toolbar`, also navigation and view settings
@@ -169,6 +183,8 @@ pub fn show_interactive(
     let cached = hunks(ui, id, old, new, context, prefs.ignore_whitespace);
     let nav_id = id.with("nav");
     let mut nav: Nav = ui.ctx().data(|d| d.get_temp(nav_id)).unwrap_or_default();
+    let find_id = id.with("find");
+    let mut find: Find = ui.ctx().data(|d| d.get_temp(find_id)).unwrap_or_default();
     let count = cached.changes.len();
     nav.current = nav.current.min(count.saturating_sub(1));
     let top = ui.cursor().min;
@@ -205,6 +221,8 @@ pub fn show_interactive(
                 .on_hover_text("Lines that differ only in spaces, tabs or line endings are not changes");
             ui.toggle_value(&mut prefs.all_lines, egui::RichText::new("All lines").small())
                 .on_hover_text("Show the whole file, not just the lines around each change");
+            ui.separator();
+            find_field(ui, theme, &mut find);
         });
         if before.ignore_whitespace != prefs.ignore_whitespace || before.all_lines != prefs.all_lines {
             ui.ctx().data_mut(|d| d.insert_persisted(prefs_id(), prefs));
@@ -214,9 +232,23 @@ pub fn show_interactive(
     let ignore_whitespace = prefs.ignore_whitespace;
     let context = if prefs.all_lines { ALL_LINES } else { opts.context };
     let cached = hunks(ui, id, old, new, context, ignore_whitespace);
-    let click = body(ui, theme, font, id, &cached, opts, actions, toolbar.then_some(&mut nav), Some(top));
+    let click = body(
+        ui,
+        theme,
+        font,
+        id,
+        &cached,
+        opts,
+        actions,
+        toolbar.then_some(&mut nav),
+        Some(top),
+        toolbar.then_some(&mut find),
+    );
     if toolbar {
-        ui.ctx().data_mut(|d| d.insert_temp(nav_id, nav));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(nav_id, nav);
+            d.insert_temp(find_id, find);
+        });
     }
     click.map(|(change, action)| DiffClick { change, action, ignore_whitespace })
 }
@@ -234,6 +266,7 @@ fn body(
     actions: &[DiffAction],
     mut nav: Option<&mut Nav>,
     top: Option<egui::Pos2>,
+    mut find: Option<&mut Find>,
 ) -> Option<(usize, usize)> {
     if cached.hunks.is_empty() {
         ui.label(egui::RichText::new("No differences.").color(theme.text_muted));
@@ -287,6 +320,17 @@ fn body(
     let char_w = ui.fonts_mut(|f| f.glyph_width(font, '0'));
     let gutter = char_w * digits as f32 + 8.0;
     let current = nav.as_ref().map(|n| n.current);
+    // Rows matching the find query, and the current one.
+    let matches: Vec<usize> = match find.as_deref() {
+        Some(f) if !f.query.is_empty() => matching_rows(&rows, &f.query),
+        _ => Vec::new(),
+    };
+    let mut current_match = None;
+    if let Some(f) = find.as_deref_mut() {
+        f.count = matches.len();
+        f.current = f.current.min(matches.len().saturating_sub(1));
+        current_match = matches.get(f.current).copied();
+    }
     let mut scroll =
         ScrollArea::vertical().id_salt(id.with("scroll")).max_height(opts.max_height).auto_shrink([false, true]);
     if let Some(n) = nav.as_deref_mut()
@@ -294,6 +338,14 @@ fn body(
     {
         n.jump = false;
         if let Some(row) = first.get(n.current).copied().flatten() {
+            scroll = scroll.vertical_scroll_offset((row.saturating_sub(2) as f32 * row_h).max(0.0));
+        }
+    }
+    if let Some(f) = find.as_deref_mut()
+        && f.jump
+    {
+        f.jump = false;
+        if let Some(row) = current_match {
             scroll = scroll.vertical_scroll_offset((row.saturating_sub(2) as f32 * row_h).max(0.0));
         }
     }
@@ -331,6 +383,15 @@ fn body(
                             paint_line(ui, theme, font, r, &[line.new], gutter, line, false);
                         }
                     }
+                }
+                let row_index = start + k;
+                if matches.binary_search(&row_index).is_ok() {
+                    let (w, color) = if current_match == Some(row_index) {
+                        (2.0, theme.find_match_current)
+                    } else {
+                        (1.0, theme.find_match)
+                    };
+                    ui.painter().rect_stroke(rect.shrink(1.0), 2.0, egui::Stroke::new(w, color), egui::StrokeKind::Inside);
                 }
                 let Some(c) = *change else { continue };
                 if current == Some(c) {
@@ -375,9 +436,65 @@ fn body(
                 n.jump = true;
                 ui.ctx().request_repaint();
             }
+            if let Some(f) = find
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            {
+                f.focus = true;
+                ui.ctx().request_repaint();
+            }
         }
     }
     clicked
+}
+
+/// The find field of the toolbar: Enter / ⇧Enter move between matches, Escape clears.
+fn find_field(ui: &mut Ui, theme: &Theme, find: &mut Find) {
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut find.query)
+            .hint_text("Find in diff")
+            .desired_width(130.0)
+            .font(egui::TextStyle::Small),
+    );
+    if std::mem::take(&mut find.focus) {
+        resp.request_focus();
+    }
+    if resp.changed() {
+        find.current = 0;
+        find.jump = true;
+    }
+    let (enter, shift, escape) =
+        ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
+    if resp.lost_focus() && escape {
+        find.query.clear();
+    } else if resp.lost_focus() && enter && find.count > 0 {
+        let n = find.count;
+        find.current = if shift { (find.current + n - 1) % n } else { (find.current + 1) % n };
+        find.jump = true;
+        resp.request_focus();
+    }
+    if !find.query.is_empty() {
+        let label = match find.count {
+            0 => "no matches".to_string(),
+            n => format!("{} of {n}", find.current.min(n - 1) + 1),
+        };
+        let color = if find.count == 0 { theme.warning } else { theme.text_muted };
+        ui.label(egui::RichText::new(label).small().color(color)).on_hover_text("Enter: next match · ⇧Enter: previous");
+    }
+}
+
+/// Indices of the rows whose text contains `query` (ignoring case), ascending.
+fn matching_rows(rows: &[(Row<'_>, Option<usize>)], query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    let has = |l: &Option<&DiffLine>| l.is_some_and(|l| l.text.to_lowercase().contains(&q));
+    rows.iter()
+        .enumerate()
+        .filter(|(_, (row, _))| match row {
+            Row::Header(_) => false,
+            Row::Line(l) => l.text.to_lowercase().contains(&q),
+            Row::Pair(a, b) => has(a) || has(b),
+        })
+        .map(|(i, _)| i)
+        .collect()
 }
 
 fn paint_text(ui: &Ui, x: f32, rect: Rect, text: &str, font: &FontId, color: Color32) {
@@ -444,4 +561,30 @@ fn paint_line(
 
 fn expand_tabs(s: &str) -> String {
     if s.contains('\t') { s.replace('\t', "    ") } else { s.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(tag: LineTag, text: &str) -> DiffLine {
+        DiffLine { tag, old: None, new: None, text: text.into(), segments: Vec::new() }
+    }
+
+    #[test]
+    fn find_matches_rows_ignoring_case_and_skips_headers() {
+        let a = line(LineTag::Equal, "fn Alpha() {}");
+        let b = line(LineTag::Insert, "let beta = 1;");
+        let c = line(LineTag::Delete, "ALPHA");
+        let rows = vec![
+            (Row::Header("@@ alpha @@".into()), None),
+            (Row::Line(&a), None),
+            (Row::Line(&b), Some(0)),
+            (Row::Pair(Some(&c), None), Some(1)),
+            (Row::Pair(None, None), None),
+        ];
+        assert_eq!(matching_rows(&rows, "alpha"), vec![1, 3]);
+        assert_eq!(matching_rows(&rows, "BETA"), vec![2]);
+        assert!(matching_rows(&rows, "gamma").is_empty());
+    }
 }

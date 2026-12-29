@@ -39,7 +39,9 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "{backend: \"claude\"|\"codex\"|\"grok\"|\"antigravity\"|\"prime\"|\"deepseek\", mode: \"auto\"|\"ask\"|\"review\", prompt: string, \
              attachments?: [path], cwd?: path, title?: string, includeActiveFile?: bool (default true), \
              includeSelection?: bool (default true), sandbox?: bool (run Auto/Review jobs in the OS sandbox: \
-             writes only to the working tree, no keys or credentials; default: the agents setting)} → {job, session} \
+             writes only to the working tree, no keys or credentials; default: the agents setting), \
+             acceptEdits?: bool (Ask mode: allow file edits inside the project without a card; commands still \
+             ask; `git push` and opening pull requests always ask)} → {job, session} \
              (`session`: the saved session's id, see agent.sessions.*)",
             Context::Global,
             always,
@@ -62,6 +64,28 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
                 s.agents.chat_inbox.push(snippet);
                 s.ws.layout.show(codecraft_workspace::ToolWindowId::Agent);
                 Ok(json!({ "queued": s.agents.chat_inbox.len() }))
+            },
+        ),
+        spec(
+            "agent.setAcceptEdits",
+            "Accept Agent Edits Automatically",
+            None,
+            "{job: int, on: bool} — Ask jobs: allow file edits inside the project without a card (commands, edits \
+             outside the project, `git push` and pull requests still ask); takes effect with the next request",
+            Context::Global,
+            always,
+            |s, p| {
+                let id = job(p)?;
+                let on = p
+                    .get("on")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| CommandError::BadParams("`on` must be a boolean".into()))?;
+                let j = s.agents.job_mut(id).ok_or_else(|| CommandError::BadParams(format!("no agent job {}", id.0)))?;
+                if on && j.mode != AgentMode::Ask {
+                    return Err(CommandError::Failed("only Ask jobs ask before edits".into()));
+                }
+                j.accept_edits = on;
+                Ok(json!({ "acceptEdits": on }))
             },
         ),
         spec("agent.stop", "Stop Agent Job", None, "{job: int}", Context::Global, always, |s, p| {
@@ -197,7 +221,8 @@ pub(crate) fn specs() -> Vec<CommandSpec> {
             "Agent Settings",
             None,
             "{scrubApiKeys?: bool, worktreesDir?: path, binaries?: {backend: path}, acp?: {backend: [program, args…]}, \
-             sandbox?: bool (run Auto/Review jobs in the OS sandbox by default)} → the settings",
+             sandbox?: bool (run Auto/Review jobs in the OS sandbox by default), checkpoints?: bool (snapshot the \
+             files around every turn of Auto/Ask jobs, see agent.checkpoints; default true)} → the settings",
             Context::Global,
             always,
             settings,
@@ -252,6 +277,7 @@ fn start(s: &mut Session, p: &Value) -> CmdResult {
         include_file: bool_or(p, "includeActiveFile", true),
         include_selection: bool_or(p, "includeSelection", true),
         sandbox: p.get("sandbox").and_then(Value::as_bool),
+        accept_edits: bool_or(p, "acceptEdits", false),
     };
     let id = agents::start(s, req)?;
     let session = s.agents.job(id).and_then(|j| j.session_key.clone());
@@ -322,6 +348,10 @@ fn settings(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(v) = p.get("sandbox") {
         s.agents.settings.sandbox =
             v.as_bool().ok_or_else(|| CommandError::BadParams("sandbox must be a boolean".into()))?;
+    }
+    if let Some(v) = p.get("checkpoints") {
+        s.agents.settings.checkpoints =
+            v.as_bool().ok_or_else(|| CommandError::BadParams("checkpoints must be a boolean".into()))?;
     }
     if let Some(v) = p.get("worktreesDir") {
         s.agents.settings.worktrees_dir = match v {

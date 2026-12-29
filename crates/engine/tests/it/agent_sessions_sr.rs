@@ -240,6 +240,8 @@ fn saved(id: &str, title: &str, backend: Backend, status: JobStatus, updated_ms:
         worktree_path: None,
         changed_files: Vec::new(),
         review: Vec::new(),
+        checkpoints: Vec::new(),
+        accept_edits: false,
         error: None,
         dropped: 0,
         activity: vec![

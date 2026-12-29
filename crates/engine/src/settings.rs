@@ -417,6 +417,13 @@ pub const SETTINGS: &[SettingDef] = &[
     ),
     def("color_scheme", "Scheme", PAGE_COLOR_SCHEME, "Editor colour scheme; empty = the theme's", Kind::ColorScheme),
     def(
+        "diff_colorblind",
+        "Colour-blind friendly diffs",
+        PAGE_COLOR_SCHEME,
+        "Added and removed lines in blue and orange instead of green and red",
+        Kind::Bool,
+    ),
+    def(
         "user_schemes",
         "User schemes",
         PAGE_COLOR_SCHEME,
